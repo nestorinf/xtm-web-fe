@@ -1,0 +1,111 @@
+import { useState } from 'react'
+import { useNavigate, Link } from 'react-router-dom'
+import { useAuthStore } from '../stores/authStore'
+import { useLibraryStore } from '../stores/libraryStore'
+
+const Icon = ({ name, className = '' }: { name: string; className?: string }) => (
+  <span className={`material-icons ${className}`}>{name}</span>
+)
+const CONTROL_CHARS_REGEX = /[\u0000-\u001F\u007F]/
+
+export default function Login() {
+  const [email, setEmail] = useState('')
+  const [password, setPassword] = useState('')
+  const [showPass, setShowPass] = useState(false)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
+  const login = useAuthStore(s => s.login)
+  const fetchLibrary = useLibraryStore(s => s.fetchLibrary)
+  const navigate = useNavigate()
+
+  const handleLogin = async (e: React.FormEvent) => {
+    e.preventDefault()
+    const normalizedEmail = email.trim().toLowerCase()
+    if (!normalizedEmail || !password) { setError('Completa todos los campos'); return }
+    if (CONTROL_CHARS_REGEX.test(normalizedEmail) || CONTROL_CHARS_REGEX.test(password)) {
+      setError('Entrada inválida en formulario')
+      return
+    }
+    setLoading(true)
+    setError('')
+    try {
+      const { mustChangePassword } = await login(normalizedEmail, password)
+      await fetchLibrary()
+      if (mustChangePassword) navigate('/change-password')
+      else navigate('/')
+    } catch (err: any) {
+      setError(err.message)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  return (
+    <div className="min-h-screen theme-app-bg flex flex-col items-center justify-center px-6 relative overflow-hidden">
+      <div className="absolute inset-0 theme-auth-overlay" />
+
+      {/* Logo */}
+      <div className="mb-6 text-center relative z-10 fade-in-up">
+        <div className="flex items-center justify-center space-x-2 mb-2">
+
+          <span className="text-3xl font-extrabold tracking-widest bg-clip-text text-transparent bg-gradient-to-r from-xtreme-green to-xtreme-blue">
+            XTM
+          </span>
+        </div>
+      </div>
+
+      <div className="relative z-10 mb-6 flex items-center gap-2 text-xs uppercase tracking-widest theme-pill rounded-full px-3 py-1.5">
+
+        <Icon name="headphones" className="text-xtreme-blue text-base" />
+        <span>Bienvenido de nuevo</span>
+      </div>
+
+      {/* Card */}
+      <div className="w-full max-w-sm rounded-3xl p-7 relative z-10 fade-in-up liquid-glass-strong">
+        <h2 className="text-xl font-bold mb-6">Iniciar sesión</h2>
+
+        <form onSubmit={handleLogin} className="space-y-4">
+          <div>
+            <label className="text-xs theme-text-muted font-semibold uppercase tracking-wider">Email</label>
+            <input
+              type="email" value={email} onChange={e => setEmail(e.target.value)}
+              placeholder="tu@email.com"
+              className="mt-1 w-full theme-surface border rounded-xl px-4 py-3 text-sm outline-none focus:border-xtreme-green transition-colors"
+            />
+          </div>
+          <div>
+            <label className="text-xs theme-text-muted font-semibold uppercase tracking-wider">Contraseña</label>
+            <div className="relative mt-1">
+              <input
+                type={showPass ? 'text' : 'password'} value={password} onChange={e => setPassword(e.target.value)}
+                placeholder="••••••••"
+                className="w-full theme-surface border rounded-xl px-4 py-3 pr-12 text-sm outline-none focus:border-xtreme-green transition-colors"
+              />
+              <button type="button" className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-500"
+                onClick={() => setShowPass(v => !v)}>
+                <Icon name={showPass ? 'visibility_off' : 'visibility'} className="text-lg" />
+              </button>
+            </div>
+          </div>
+          {error && <p className="text-red-400 text-sm">{error}</p>}
+          <button type="submit" disabled={loading}
+            className="w-full btn-base btn-primary py-3.5 rounded-xl flex items-center justify-center space-x-2 disabled:opacity-50 transition-opacity mt-2 shadow-[0_10px_20px_rgba(164,212,108,0.28)]">
+            {loading ? (
+              <div className="flex items-center gap-2">
+                <div className="w-5 h-5 border-2 border-black border-t-transparent rounded-full animate-spin" />
+                <span className="text-sm">Entrando...</span>
+              </div>
+            ) : (
+              <span>Entrar</span>
+            )}
+          </button>
+        </form>
+
+        <p className="text-center theme-text-muted text-sm mt-6">
+          ¿Sin cuenta?{' '}
+          <Link to="/register" className="text-xtreme-green font-semibold hover:underline">Regístrate</Link>
+        </p>
+      </div>
+    </div>
+  )
+}

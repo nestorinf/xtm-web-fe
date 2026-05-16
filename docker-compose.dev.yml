@@ -1,0 +1,18 @@
+services:
+  xtreme-bike-frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile.development
+    ports:
+      - "5173:5173"
+    volumes:
+      - .:/app
+      - /app/node_modules
+    environment:
+      - VITE_API_URL=/api
+    networks:
+      - xtreme-network
+
+networks:
+  xtreme-network:
+    external: true
