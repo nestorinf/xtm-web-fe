@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import { persist } from 'zustand/middleware'
 import { useAuthStore } from './authStore'
 import { getApiUrl } from '../config'
 import { getEffectiveTrackBpm } from '../utils/bpmStore'
@@ -182,6 +183,11 @@ const getTokenHeader = () => {
   return token ? { Authorization: `Bearer ${token}` } : {}
 }
 
+const hasActiveSession = () => {
+  const auth = useAuthStore.getState()
+  return Boolean(auth.isAuthenticated && auth.token)
+}
+
 const isOfflineMode = () => typeof navigator !== 'undefined' && !navigator.onLine
 
 const sortPinnedFirst = <T extends { isPinned?: boolean; pinnedAt?: string }>(items: T[]) =>
@@ -238,6 +244,19 @@ const formatDurationRawFromSeconds = (seconds: number): string => {
   return `${m}:${String(s).padStart(2, '0')}`
 }
 
+const LIBRARY_CACHE_KEY = 'xtreme_library_cache_v1'
+const LIBRARY_FETCH_TIMEOUT_MS = 7000
+
+const fetchWithTimeout = async (input: RequestInfo | URL, init?: RequestInit, timeoutMs = LIBRARY_FETCH_TIMEOUT_MS) => {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    return await fetch(input, { ...(init || {}), signal: controller.signal })
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 const readAudioDurationRaw = (file: File): Promise<string> =>
   new Promise((resolve) => {
     const url = URL.createObjectURL(file)
@@ -263,7 +282,9 @@ const buildDurationMapByFileName = async (files: File[]) => {
   return Object.fromEntries(pairs.filter(([, durationRaw]) => !!durationRaw))
 }
 
-export const useLibraryStore = create<LibraryState>()((set, get) => ({
+export const useLibraryStore = create<LibraryState>()(
+  persist(
+    (set, get) => ({
   likedSongs: [],
   playlists: [],
   uploadedPlaylists: [],
@@ -279,13 +300,14 @@ export const useLibraryStore = create<LibraryState>()((set, get) => ({
 
   fetchLibrary: async () => {
     if (isOfflineMode()) return
+    if (!hasActiveSession()) return
     const headers = useAuthStore.getState().getHeaders()
     set({ loading: true })
     try {
       const [likesRes, plRes, uploadedRes] = await Promise.all([
-        fetch(getApiUrl('/library/likes'), { headers }),
-        fetch(getApiUrl('/library/playlists'), { headers }),
-        fetch(getApiUrl('/library/uploaded-playlists'), { headers }),
+        fetchWithTimeout(getApiUrl('/library/likes'), { headers }),
+        fetchWithTimeout(getApiUrl('/library/playlists'), { headers }),
+        fetchWithTimeout(getApiUrl('/library/uploaded-playlists'), { headers }),
       ])
       const [likesData, plData, uploadedData] = await Promise.all([
         likesRes.json(),
@@ -309,27 +331,31 @@ export const useLibraryStore = create<LibraryState>()((set, get) => ({
 
   fetchUsers: async () => {
     if (isOfflineMode()) return
+    if (!hasActiveSession()) return
     const headers = useAuthStore.getState().getHeaders()
-    const res = await fetch(getApiUrl('/library/users'), { headers })
+    const res = await fetchWithTimeout(getApiUrl('/library/users'), { headers })
     const data = await res.json()
     if (res.ok) set({ users: data.data || [] })
   },
 
   fetchNotifications: async () => {
     if (isOfflineMode()) return
+    if (!hasActiveSession()) return
     const headers = useAuthStore.getState().getHeaders()
-    const res = await fetch(getApiUrl('/library/notifications'), { headers })
+    const res = await fetchWithTimeout(getApiUrl('/library/notifications'), { headers })
     const data = await res.json()
     if (res.ok) set({ notifications: data.data || [] })
   },
 
   markNotificationRead: async (id) => {
+    if (!hasActiveSession()) return
     const headers = useAuthStore.getState().getHeaders()
     await fetch(getApiUrl(`/library/notifications/${id}/read`), { method: 'POST', headers })
     set((s) => ({ notifications: s.notifications.filter((n) => n.id !== id) }))
   },
 
   respondShare: async (shareId, action) => {
+    if (!hasActiveSession()) return
     const headers = useAuthStore.getState().getHeaders()
     await fetch(getApiUrl(`/library/shares/${shareId}/respond`), {
       method: 'POST',
@@ -342,14 +368,27 @@ export const useLibraryStore = create<LibraryState>()((set, get) => ({
 
   fetchSharedPlaylists: async () => {
     if (isOfflineMode()) return
+    if (!hasActiveSession()) return
     const headers = useAuthStore.getState().getHeaders()
-    const res = await fetch(getApiUrl('/library/shared/playlists'), { headers })
+    const res = await fetchWithTimeout(getApiUrl('/library/shared/playlists'), { headers })
     const data = await res.json()
     if (res.ok) set({ sharedPlaylists: sortPinnedFirst(data.data || []) })
   },
 
   setSharedPlaylistPinned: async (shareId, isPinned) => {
     const headers = useAuthStore.getState().getHeaders()
+    if (isPinned) {
+      const currentlyPinned = get().sharedPlaylists.filter((p) => p.isPinned && p.id !== shareId)
+      await Promise.all(
+        currentlyPinned.map((p) =>
+          fetch(getApiUrl(`/library/shared/playlists/${p.id}/pin`), {
+            method: 'PATCH',
+            headers,
+            body: JSON.stringify({ isPinned: false }),
+          }).catch(() => null)
+        )
+      )
+    }
     const res = await fetch(getApiUrl(`/library/shared/playlists/${shareId}/pin`), {
       method: 'PATCH',
       headers,
@@ -359,7 +398,13 @@ export const useLibraryStore = create<LibraryState>()((set, get) => ({
     const nowIso = new Date().toISOString()
     set((s) => ({
       sharedPlaylists: sortPinnedFirst(
-        s.sharedPlaylists.map((p) => (p.id === shareId ? { ...p, isPinned, pinnedAt: isPinned ? nowIso : undefined } : p))
+        s.sharedPlaylists.map((p) =>
+          p.id === shareId
+            ? { ...p, isPinned, pinnedAt: isPinned ? nowIso : undefined }
+            : isPinned
+              ? { ...p, isPinned: false, pinnedAt: undefined }
+              : p
+        )
       ),
     }))
   },
@@ -367,7 +412,7 @@ export const useLibraryStore = create<LibraryState>()((set, get) => ({
   fetchUploadedPlaylists: async () => {
     if (isOfflineMode()) return
     const headers = useAuthStore.getState().getHeaders()
-    const res = await fetch(getApiUrl('/library/uploaded-playlists'), { headers })
+    const res = await fetchWithTimeout(getApiUrl('/library/uploaded-playlists'), { headers })
     const data = await res.json()
     if (res.ok) set({ uploadedPlaylists: sortPinnedFirst(data.data || []) })
   },
@@ -375,7 +420,7 @@ export const useLibraryStore = create<LibraryState>()((set, get) => ({
   fetchDjSoldPlaylists: async () => {
     if (isOfflineMode()) return
     const headers = useAuthStore.getState().getHeaders()
-    const res = await fetch(getApiUrl('/library/dj-sold/playlists'), { headers })
+    const res = await fetchWithTimeout(getApiUrl('/library/dj-sold/playlists'), { headers })
     const data = await res.json().catch(() => ({}))
     if (res.ok) set({ djSoldPlaylists: sortPinnedFirst(data.data || []) })
   },
@@ -383,7 +428,7 @@ export const useLibraryStore = create<LibraryState>()((set, get) => ({
   fetchDjSharedPlaylists: async () => {
     if (isOfflineMode()) return
     const headers = useAuthStore.getState().getHeaders()
-    const res = await fetch(getApiUrl('/library/dj-sold/shared'), { headers })
+    const res = await fetchWithTimeout(getApiUrl('/library/dj-sold/shared'), { headers })
     const data = await res.json().catch(() => ({}))
     if (res.ok) set({ djSharedPlaylists: data.data || [] })
   },
@@ -566,6 +611,18 @@ export const useLibraryStore = create<LibraryState>()((set, get) => ({
 
   setUploadedPlaylistPinned: async (uploadedPlaylistId, isPinned) => {
     const headers = useAuthStore.getState().getHeaders()
+    if (isPinned) {
+      const currentlyPinned = get().uploadedPlaylists.filter((p) => p.isPinned && p.id !== uploadedPlaylistId)
+      await Promise.all(
+        currentlyPinned.map((p) =>
+          fetch(getApiUrl(`/library/uploaded-playlists/${p.id}/pin`), {
+            method: 'PATCH',
+            headers,
+            body: JSON.stringify({ isPinned: false }),
+          }).catch(() => null)
+        )
+      )
+    }
     const res = await fetch(getApiUrl(`/library/uploaded-playlists/${uploadedPlaylistId}/pin`), {
       method: 'PATCH',
       headers,
@@ -575,12 +632,19 @@ export const useLibraryStore = create<LibraryState>()((set, get) => ({
     const nowIso = new Date().toISOString()
     set((s) => ({
       uploadedPlaylists: sortPinnedFirst(
-        s.uploadedPlaylists.map((p) => (p.id === uploadedPlaylistId ? { ...p, isPinned, pinnedAt: isPinned ? nowIso : undefined } : p))
+        s.uploadedPlaylists.map((p) =>
+          p.id === uploadedPlaylistId
+            ? { ...p, isPinned, pinnedAt: isPinned ? nowIso : undefined }
+            : isPinned
+              ? { ...p, isPinned: false, pinnedAt: undefined }
+              : p
+        )
       ),
     }))
   },
 
   toggleLike: async (track) => {
+    if (!hasActiveSession()) return
     const headers = useAuthStore.getState().getHeaders()
     const liked = get().isLiked(track.id)
     if (liked) {
@@ -606,6 +670,7 @@ export const useLibraryStore = create<LibraryState>()((set, get) => ({
   },
 
   createPlaylist: async (name, firstTrack, isPublic = false) => {
+    if (!hasActiveSession()) return
     const headers = useAuthStore.getState().getHeaders()
     const res = await fetch(getApiUrl('/library/playlists'), {
       method: 'POST',
@@ -638,6 +703,18 @@ export const useLibraryStore = create<LibraryState>()((set, get) => ({
 
   setPlaylistPinned: async (playlistId, isPinned) => {
     const headers = useAuthStore.getState().getHeaders()
+    if (isPinned) {
+      const currentlyPinned = get().playlists.filter((p) => p.isPinned && p.id !== playlistId)
+      await Promise.all(
+        currentlyPinned.map((p) =>
+          fetch(getApiUrl(`/library/playlists/${p.id}/pin`), {
+            method: 'PATCH',
+            headers,
+            body: JSON.stringify({ isPinned: false }),
+          }).catch(() => null)
+        )
+      )
+    }
     const res = await fetch(getApiUrl(`/library/playlists/${playlistId}/pin`), {
       method: 'PATCH',
       headers,
@@ -647,7 +724,13 @@ export const useLibraryStore = create<LibraryState>()((set, get) => ({
     const nowIso = new Date().toISOString()
     set((s) => ({
       playlists: sortPinnedFirst(
-        s.playlists.map((p) => (p.id === playlistId ? { ...p, isPinned, pinnedAt: isPinned ? nowIso : undefined } : p))
+        s.playlists.map((p) =>
+          p.id === playlistId
+            ? { ...p, isPinned, pinnedAt: isPinned ? nowIso : undefined }
+            : isPinned
+              ? { ...p, isPinned: false, pinnedAt: undefined }
+              : p
+        )
       ),
     }))
   },
@@ -903,4 +986,17 @@ export const useLibraryStore = create<LibraryState>()((set, get) => ({
       sharedPlaylists: [],
       loading: false,
     }),
-}))
+    }),
+    {
+      name: LIBRARY_CACHE_KEY,
+      partialize: (state) => ({
+        likedSongs: state.likedSongs,
+        playlists: state.playlists,
+        uploadedPlaylists: state.uploadedPlaylists,
+        djSoldPlaylists: state.djSoldPlaylists,
+        djSharedPlaylists: state.djSharedPlaylists,
+        sharedPlaylists: state.sharedPlaylists,
+      }),
+    }
+  )
+)

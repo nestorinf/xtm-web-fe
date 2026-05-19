@@ -9,6 +9,9 @@ const Icon = ({ name, className = '' }: { name: string; className?: string }) =>
   <span className={`material-icons ${className}`}>{name}</span>
 )
 
+const HOME_TOP_TRACKS_CACHE_KEY = 'xtreme_home_top_tracks_cache_v1'
+const HOME_FETCH_TIMEOUT_MS = 6000
+
 export default function Home() {
   const liked = useLibraryStore(s => s.likedSongs)
   const playlists = useLibraryStore(s => s.playlists)
@@ -28,19 +31,40 @@ export default function Home() {
     .slice(0, 6)
 
   useEffect(() => {
+    try {
+      const raw = localStorage.getItem(HOME_TOP_TRACKS_CACHE_KEY)
+      if (!raw) return
+      const parsed = JSON.parse(raw)
+      if (Array.isArray(parsed)) setTopTracks(parsed)
+    } catch {}
+  }, [])
+
+  useEffect(() => {
     let cancelled = false
+    const controller = new AbortController()
+    const timer = window.setTimeout(() => controller.abort(), HOME_FETCH_TIMEOUT_MS)
     ; (async () => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return
       try {
-        const res = await fetch(getApiUrl('/library/stats/top-tracks'), { headers: getHeaders() })
+        const res = await fetch(getApiUrl('/library/stats/top-tracks'), {
+          headers: getHeaders(),
+          signal: controller.signal,
+        })
         const data = await res.json().catch(() => ({}))
         if (!res.ok || cancelled) return
-        setTopTracks(Array.isArray(data.data) ? data.data : [])
+        const next = Array.isArray(data.data) ? data.data : []
+        setTopTracks(next)
+        try {
+          localStorage.setItem(HOME_TOP_TRACKS_CACHE_KEY, JSON.stringify(next))
+        } catch {}
       } catch {
-        if (!cancelled) setTopTracks([])
+        // keep cached snapshot when offline/network fails
       }
     })()
     return () => {
       cancelled = true
+      window.clearTimeout(timer)
+      controller.abort()
     }
   }, [getHeaders])
 

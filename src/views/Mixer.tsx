@@ -23,6 +23,7 @@ const KEYS = ['1A', '2A', '3A', '4A', '5A', '6A', '7A', '8A', '1B', '2B', '3B', 
 const TRANSITIONS = ['Auto', 'Fade', 'Rise', 'Blend']
 const TABS = ['Volumen', 'EQ', 'Efectos'] as const
 const CROSSFADE_OPTIONS = [5, 10, 15, 20, 25, 30, 40]
+const DEFAULT_MIX_CROSSFADE_SEC = 5
 const DEFAULT_BPM = 120
 const MIN_CLIP_SEC = 5
 const SAVED_MIXES_CACHE_KEY = 'xtreme_saved_mixes_cache_v1'
@@ -64,6 +65,7 @@ type SavedMix = {
   id: string
   name: string
   isClipMix?: boolean
+  clipSourceMixId?: number | null
   clipCrossfadeSec?: number
   updatedAt?: string
   renderStatus?: 'NONE' | 'PROCESSING' | 'READY' | 'FAILED'
@@ -232,6 +234,7 @@ export default function Mixer() {
   const [showUpdateMix, setShowUpdateMix] = useState(false)
   const [updateMixId, setUpdateMixId] = useState<string>('')
   const [updateTrackIds, setUpdateTrackIds] = useState<Record<string, boolean>>({})
+  const [clearQueueAfterUpdate, setClearQueueAfterUpdate] = useState(false)
   const [showCreateMix, setShowCreateMix] = useState(false)
   const [createMixName, setCreateMixName] = useState('')
   const [createMixSelection, setCreateMixSelection] = useState<Record<string, boolean>>({})
@@ -242,6 +245,7 @@ export default function Mixer() {
   const [clipDrafts, setClipDrafts] = useState<Record<string, ClipTrackDraft>>({})
   const [clipSourceTracks, setClipSourceTracks] = useState<ClipSourceTrack[]>([])
   const [editingClipMixId, setEditingClipMixId] = useState<string | null>(null)
+  const [clipSourceMixIdDraft, setClipSourceMixIdDraft] = useState<number | null>(null)
   const [clipCrossfadeSecDraft, setClipCrossfadeSecDraft] = useState(10)
   const [clipNewTrackIds, setClipNewTrackIds] = useState<Record<string, boolean>>({})
   const [liveClipPreview, setLiveClipPreview] = useState(false)
@@ -561,6 +565,43 @@ export default function Mixer() {
     showToast(`Mix sonando: ${mix.name}`)
   }
 
+  const getAssociatedClipMix = (baseMix: SavedMix): SavedMix | null => {
+    const expectedName = `Recorte de ${baseMix.name}`.trim().toLowerCase()
+    const clipCandidates = savedMixes.filter((mix) => mix.isClipMix)
+    const strictBySource = clipCandidates
+      .filter((mix) => Number(mix.clipSourceMixId) === Number(baseMix.id))
+      .sort((a, b) => new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime())
+    if (strictBySource.length) return strictBySource[0]
+    const baseIds = new Set(
+      baseMix.tracks.flatMap((track) => [String(track.id || ''), String(track.ytId || '')].filter(Boolean))
+    )
+    const scored = clipCandidates
+      .map((mix) => {
+        const overlap = mix.tracks.reduce((acc, track) => {
+          const ids = [String(track.id || ''), String(track.ytId || '')].filter(Boolean)
+          return ids.some((id) => baseIds.has(id)) ? acc + 1 : acc
+        }, 0)
+        const lowerName = (mix.name || '').trim().toLowerCase()
+        const exact = lowerName === expectedName
+        const prefixed = lowerName.startsWith(expectedName)
+        return {
+          mix,
+          overlap,
+          exact,
+          prefixed,
+          ts: new Date(mix.updatedAt || 0).getTime(),
+        }
+      })
+      .filter(({ overlap, prefixed }) => overlap > 0 || prefixed)
+      .sort((a, b) => {
+        if (b.overlap !== a.overlap) return b.overlap - a.overlap
+        if (Number(b.exact) !== Number(a.exact)) return Number(b.exact) - Number(a.exact)
+        if (Number(b.prefixed) !== Number(a.prefixed)) return Number(b.prefixed) - Number(a.prefixed)
+        return b.ts - a.ts
+      })
+    return scored[0]?.mix || null
+  }
+
   const openCreateMixModal = () => {
     const items: CreateMixItem[] = []
     queue.forEach((track, index) => {
@@ -610,6 +651,7 @@ export default function Mixer() {
       }
     })
     setEditingClipMixId(null)
+    setClipSourceMixIdDraft(null)
     setClipSourceTracks(sourceTracks)
     setClipNewTrackIds({})
     setLiveClipPreview(false)
@@ -619,29 +661,47 @@ export default function Mixer() {
     setShowClipBuilder(true)
   }
 
-  const openClipBuilderFromSavedMix = (mix: SavedMix, focusTrackId?: string) => {
+  const openClipBuilderFromSavedMix = (mix: SavedMix, focusTrackId?: string, seedClipMix?: SavedMix | null) => {
     if (!mix.tracks.length) return showToast('Este mix no tiene canciones')
-    const savedTracks = mix.tracks.map((track) => toTrackFromSaved(track))
-    const savedKeySet = new Set(savedTracks.map((track) => `${track.id}::${track.url || ''}`))
+    const baseMixTracks = mix.tracks.map((track) => toTrackFromSaved(track))
+    const savedKeySet = new Set(baseMixTracks.map((track) => `${track.id}::${track.url || ''}`))
     const queueNow = useLocalStore.getState().mixerQueue
     const queuedExtras = queueNow.filter((track) => {
       const key = `${track.id}::${track.url || ''}`
-      return !savedKeySet.has(key) && !savedTracks.some((saved) => saved.id === track.id)
+      return !savedKeySet.has(key) && !baseMixTracks.some((saved) => saved.id === track.id)
     })
-    const baseSourceTracks = makeClipSourceTracks([...savedTracks, ...queuedExtras])
+    const baseSourceTracks = makeClipSourceTracks([...baseMixTracks, ...queuedExtras])
     const sourceTracks = focusTrackId
       ? [
         ...baseSourceTracks.filter((track) => track.trackId === focusTrackId || track.id === focusTrackId),
         ...baseSourceTracks.filter((track) => !(track.trackId === focusTrackId || track.id === focusTrackId)),
       ]
       : baseSourceTracks
+    const seedTracks = (seedClipMix?.tracks || []).map((track) => toTrackFromSaved(track))
+    const seedByTrackId = new Map<string, Track>()
+    const seedByTitle = new Map<string, Track>()
+    seedTracks.forEach((track) => {
+      const key = track.trackId || track.id
+      if (key && !seedByTrackId.has(key)) seedByTrackId.set(key, track)
+      const titleKey = (track.title || '').trim().toLowerCase()
+      if (titleKey && !seedByTitle.has(titleKey)) seedByTitle.set(titleKey, track)
+    })
+
     const newRecord: Record<string, boolean> = {}
     const extraSet = new Set(queuedExtras.map((track) => `${track.id}::${track.url || ''}`))
     const base: Record<string, ClipTrackDraft> = {}
     sourceTracks.forEach((track) => {
       const durationSec = getTrackDurationSec(track)
-      const start = Math.max(0, Math.floor(track.clipStartSec || 0))
-      const endDefault = Number.isFinite(track.clipEndSec) ? Number(track.clipEndSec) : Math.min(durationSec, start + 60)
+      const seed =
+        seedByTrackId.get(track.trackId || track.id) ||
+        seedByTitle.get((track.title || '').trim().toLowerCase())
+      const seededStart = typeof (seed as any)?.clipStartSec === 'number' ? Number((seed as any).clipStartSec) : track.clipStartSec || 0
+      const seededEndRaw =
+        typeof (seed as any)?.clipEndSec === 'number'
+          ? Number((seed as any).clipEndSec)
+          : (Number.isFinite(track.clipEndSec as number) ? Number(track.clipEndSec) : Math.min(durationSec, Number(seededStart || 0) + 60))
+      const start = Math.max(0, Math.floor(seededStart || 0))
+      const endDefault = Number.isFinite(seededEndRaw) ? Number(seededEndRaw) : Math.min(durationSec, start + 60)
       base[track.__clipUid] = {
         selected: true,
         startSec: Math.min(start, Math.max(0, durationSec - MIN_CLIP_SEC)),
@@ -651,13 +711,24 @@ export default function Mixer() {
     })
     // Only edit-in-place when the source is already a clip mix.
     // For a normal mix, clipping must create a different mix (the original stays untouched).
-    setEditingClipMixId(mix.isClipMix ? mix.id : null)
+    setEditingClipMixId(seedClipMix?.id || (mix.isClipMix ? mix.id : null))
+    setClipSourceMixIdDraft(
+      seedClipMix?.clipSourceMixId
+        ? Number(seedClipMix.clipSourceMixId)
+        : mix.isClipMix
+          ? (Number.isFinite(mix.clipSourceMixId as number) ? Number(mix.clipSourceMixId) : null)
+          : Number(mix.id)
+    )
     setClipSourceTracks(sourceTracks)
     setClipNewTrackIds(newRecord)
     setLiveClipPreview(false)
-    setClipCrossfadeSecDraft(Number.isFinite(mix.clipCrossfadeSec) ? Number(mix.clipCrossfadeSec) : (crossfadeSec || 10))
+    setClipCrossfadeSecDraft(
+      Number.isFinite(seedClipMix?.clipCrossfadeSec as number)
+        ? Number(seedClipMix?.clipCrossfadeSec)
+        : (Number.isFinite(mix.clipCrossfadeSec) ? Number(mix.clipCrossfadeSec) : (crossfadeSec || 10))
+    )
     setClipDrafts(base)
-    setClipMixName(mix.isClipMix ? mix.name : `Recorte de ${mix.name}`)
+    setClipMixName(seedClipMix?.name || (mix.isClipMix ? mix.name : `Recorte de ${mix.name}`))
     setShowClipBuilder(true)
   }
 
@@ -675,6 +746,7 @@ export default function Mixer() {
           id: editingClipMixId || undefined,
           name: clipMixName.trim() || `Recorte ${new Date().toLocaleDateString()}`,
           isClipMix: true,
+          clipSourceMixId: clipSourceMixIdDraft ?? undefined,
           clipCrossfadeSec: clipCrossfadeSecDraft,
           tracks: clippedTracks,
         }),
@@ -687,6 +759,7 @@ export default function Mixer() {
       setQueue((prev) => prev.filter((track) => !clippedTrackKeys.has(getQueueTrackKey(track))))
       setShowClipBuilder(false)
       setEditingClipMixId(null)
+      setClipSourceMixIdDraft(null)
       setClipSourceTracks([])
       setClipNewTrackIds({})
       setLiveClipPreview(false)
@@ -940,6 +1013,7 @@ export default function Mixer() {
     const targetMixId = currentSavedMix?.isClipMix ? undefined : currentMixId
 
     try {
+      const safeCrossfadeSec = crossfadeSec > 0 ? crossfadeSec : DEFAULT_MIX_CROSSFADE_SEC
       const token = useAuthStore.getState().token
       const visibilityPayload = targetMixId ? {} : { isPublic: saveMixPublic }
       let res = await fetch(getApiUrl('/mixer'), {
@@ -950,6 +1024,7 @@ export default function Mixer() {
           name: finalName,
           tracks: queue,
           isClipMix: false,
+          clipCrossfadeSec: safeCrossfadeSec,
           ...visibilityPayload,
         })
       })
@@ -963,6 +1038,7 @@ export default function Mixer() {
             tracks: queue,
             isClipMix: false,
             isPublic: saveMixPublic,
+            clipCrossfadeSec: safeCrossfadeSec,
           }),
         })
       }
@@ -982,6 +1058,7 @@ export default function Mixer() {
     if (!queue.length) return showToast('No hay canciones para actualizar')
     if (!savedMixes.length) return showToast('No tienes mixes guardados para actualizar')
     const baseMixId = currentMixId || savedMixes[0]?.id || ''
+    setClearQueueAfterUpdate(false)
     setUpdateMixId(baseMixId)
     const selected: Record<string, boolean> = {}
     queue.forEach((track) => {
@@ -1021,19 +1098,72 @@ export default function Mixer() {
     const selectedTracks = queue.filter((track) => updateTrackIds[track.id])
     if (!selectedTracks.length) return showToast('Selecciona al menos una canción')
 
+    const existingMixTracks = (targetMix.tracks || []).map((track) => toTrackFromSaved(track))
+    const tracksForUpdate = clearQueueAfterUpdate
+      ? [...existingMixTracks, ...selectedTracks]
+      : selectedTracks
+
     try {
       const token = useAuthStore.getState().token
       const res = await fetch(getApiUrl('/mixer'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ id: targetMix.id, name: targetMix.name, tracks: selectedTracks }),
+        body: JSON.stringify({
+          id: targetMix.id,
+          name: targetMix.name,
+          tracks: tracksForUpdate,
+          isClipMix: !!targetMix.isClipMix,
+          clipCrossfadeSec: Number.isFinite(targetMix.clipCrossfadeSec as number) && Number(targetMix.clipCrossfadeSec) > 0
+            ? Number(targetMix.clipCrossfadeSec)
+            : (crossfadeSec > 0 ? crossfadeSec : DEFAULT_MIX_CROSSFADE_SEC),
+        }),
       })
       if (!res.ok) throw new Error('No se pudo actualizar')
+      const json = await res.json().catch(() => null)
+      const serverMix = json?.data as SavedMix | undefined
+      const updatedMix: SavedMix = serverMix || {
+        ...targetMix,
+        tracks: tracksForUpdate.map((track) => ({
+          id: track.trackId || track.id,
+          ytId: track.id,
+          title: track.title,
+          channel: track.channel || '',
+          thumbnail: track.thumbnail || '',
+          url: track.url,
+          durationRaw: track.durationRaw || '',
+          bpm: getEffectiveTrackBpm(track, DEFAULT_BPM),
+          keyring: (track as any).key || '1A',
+          clipStartSec: track.clipStartSec,
+          clipEndSec: track.clipEndSec,
+        })),
+      }
+
+      setSavedMixes((prev) => [updatedMix, ...prev.filter((mix) => mix.id !== updatedMix.id)])
+      setPlayingMix((prev) => {
+        if (!prev || prev.id !== updatedMix.id || updatedMix.isClipMix) return prev
+        const updatedTracks = updatedMix.tracks.map((track) => ({
+          ...toTrackFromSaved(track),
+          bpm: getEffectiveTrackBpm(track, DEFAULT_BPM),
+          key: track.keyring || '1A',
+        }))
+        return {
+          ...prev,
+          name: updatedMix.name,
+          isClipMix: updatedMix.isClipMix,
+          tracks: updatedTracks,
+        }
+      })
+
       const selectedTrackIds = new Set(selectedTracks.map((track) => track.id))
-      setQueue((prev) => prev.filter((track) => !selectedTrackIds.has(track.id)))
-      setCurrentMix(targetMix.id, targetMix.name)
+      if (clearQueueAfterUpdate) {
+        setQueue([])
+      } else {
+        setQueue((prev) => prev.filter((track) => !selectedTrackIds.has(track.id)))
+      }
+      setCurrentMix(updatedMix.id, updatedMix.name)
       setShowUpdateMix(false)
-      showToast(`Mix actualizado: ${targetMix.name}`)
+      setClearQueueAfterUpdate(false)
+      showToast(`Mix actualizado: ${updatedMix.name}`)
     } catch {
       showToast('Error al actualizar el mix')
     }
@@ -1167,6 +1297,7 @@ export default function Mixer() {
     cancelClipPreviewRender()
     setShowClipBuilder(false)
     setEditingClipMixId(null)
+    setClipSourceMixIdDraft(null)
     setClipSourceTracks([])
     setClipNewTrackIds({})
     setLiveClipPreview(false)
@@ -1387,9 +1518,9 @@ export default function Mixer() {
         <div className="px-4 mb-3">
           <h3 className="text-sm font-bold uppercase mt-2 tracking-wider text-gray-400 mb-2">Mixes guardados</h3>
           <div className={`transition-all duration-300 ease-out ${showAllSavedMixes ? 'opacity-100' : 'opacity-100'}`}>
-            {savedMixes.filter((mix) => !mix.isClipMix).slice(0, showAllSavedMixes ? undefined : 3).map((mix) => (
-              <div key={mix.id} className="rounded-2xl mb-2 border border-white/10 bg-[#0f1728] shadow-[inset_0_1px_0_rgba(255,255,255,0.05),8px_10px_24px_rgba(0,0,0,0.35),-8px_-8px_18px_rgba(28,45,76,0.2)] transition-all duration-200">
-                <div className="flex items-center gap-3 p-3">
+          {savedMixes.filter((mix) => !mix.isClipMix).slice(0, showAllSavedMixes ? undefined : 3).map((mix) => (
+            <div key={mix.id} className="rounded-2xl mb-2 border border-white/10 bg-[#0f1728] shadow-[inset_0_1px_0_rgba(255,255,255,0.05),8px_10px_24px_rgba(0,0,0,0.35),-8px_-8px_18px_rgba(28,45,76,0.2)] transition-all duration-200">
+              <div className="flex items-center gap-3 p-3">
                   <button
                     onClick={() => setExpandedSavedMixId((prev) => (prev === mix.id ? null : mix.id))}
                     className="w-11 h-11 rounded-lg bg-[#1f2937] flex items-center justify-center"
@@ -1416,15 +1547,49 @@ export default function Mixer() {
                   >
                     <Icon name="play_arrow" className="text-[30px]" />
                   </button>
-                  <ActionsDropdown
-                    open={openActionsMenuId === `saved-mix:${mix.id}`}
-                    onToggle={() => setOpenActionsMenuId((prev) => (prev === `saved-mix:${mix.id}` ? null : `saved-mix:${mix.id}`))}
+                <ActionsDropdown
+                  open={openActionsMenuId === `saved-mix:${mix.id}`}
+                  onToggle={() => setOpenActionsMenuId((prev) => (prev === `saved-mix:${mix.id}` ? null : `saved-mix:${mix.id}`))}
+                >
+                  <button
+                    onClick={() => {
+                      setOpenActionsMenuId(null)
+                      if (!queue.length) return showToast('No hay canciones en DJ Mix para agregar')
+                      setClearQueueAfterUpdate(true)
+                      setUpdateMixId(mix.id)
+                      const selected: Record<string, boolean> = {}
+                      queue.forEach((track) => {
+                        selected[track.id] = true
+                      })
+                      setUpdateTrackIds(selected)
+                      setShowUpdateMix(true)
+                    }}
+                    className="w-full text-left theme-pressable text-xtreme-blue flex items-center gap-2"
                   >
-                    {!mix.isClipMix && (
+                    <Icon name="library_add" className="text-xtreme-blue" />
+                    <span>Agregar canción</span>
+                  </button>
+                  {(() => {
+                    const associatedClip = getAssociatedClipMix(mix)
+                    if (!associatedClip) return null
+                    return (
                       <button
                         onClick={() => {
                           setOpenActionsMenuId(null)
-                          window.setTimeout(() => openClipBuilderFromSavedMix(mix), 0)
+                          window.setTimeout(() => openClipBuilderFromSavedMix(mix, undefined, associatedClip), 0)
+                        }}
+                        className="w-full text-left theme-pressable text-xtreme-green flex items-center gap-2"
+                      >
+                        <Icon name="edit" className="text-xtreme-green" />
+                        <span>Editar recorte</span>
+                      </button>
+                    )
+                  })()}
+                  {!mix.isClipMix && (
+                    <button
+                      onClick={() => {
+                        setOpenActionsMenuId(null)
+                        window.setTimeout(() => openClipBuilderFromSavedMix(mix), 0)
                         }}
                         className="w-full text-left theme-pressable text-xtreme-green flex items-center gap-2"
                       >
@@ -2139,21 +2304,27 @@ export default function Mixer() {
           <div className="relative theme-modal-panel rounded-2xl w-full max-w-md p-5 text-white max-h-[80vh] overflow-y-auto no-scrollbar">
             <h3 className="font-black text-xl mb-2 text-center text-xtreme-green">Actualizar Mix</h3>
             <p className="text-sm text-gray-400 text-center mb-4">
-              Selecciona a qué mix guardado enviar las canciones.
+              {clearQueueAfterUpdate
+                ? `Agregar canciones al mix: ${selectedUpdateMix?.name || ''}`
+                : 'Selecciona a qué mix guardado enviar las canciones.'}
             </p>
 
-            <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Mix destino</label>
-            <select
-              value={updateMixId}
-              onChange={(e) => setUpdateMixId(e.target.value)}
-              className="mt-1 mb-4 w-full bg-[#111] px-3 py-2.5 rounded-xl border border-gray-800 focus:border-xtreme-green outline-none"
-            >
-              {savedMixes.map((mix) => (
-                <option key={mix.id} value={mix.id} className="bg-black text-white">
-                  {mix.name}
-                </option>
-              ))}
-            </select>
+            {!clearQueueAfterUpdate && (
+              <>
+                <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Mix destino</label>
+                <select
+                  value={updateMixId}
+                  onChange={(e) => setUpdateMixId(e.target.value)}
+                  className="mt-1 mb-4 w-full bg-[#111] px-3 py-2.5 rounded-xl border border-gray-800 focus:border-xtreme-green outline-none"
+                >
+                  {savedMixes.map((mix) => (
+                    <option key={mix.id} value={mix.id} className="bg-black text-white">
+                      {mix.name}
+                    </option>
+                  ))}
+                </select>
+              </>
+            )}
 
             {!!selectedUpdateMix?.isClipMix && newQueueTracksForSelectedMix.length > 0 && (
               <div className="mb-4 rounded-xl border border-amber-500/60 bg-amber-500/10 px-3 py-2">
@@ -2167,33 +2338,50 @@ export default function Mixer() {
             )}
 
             <p className="text-xs text-gray-400 font-semibold uppercase tracking-wider mb-2">Canciones a actualizar</p>
-            <div className="space-y-1 mb-4 max-h-[38vh] overflow-y-auto no-scrollbar">
+            <div className="space-y-2 mb-4 max-h-[42vh] overflow-y-auto no-scrollbar">
               {queue.map((track) => (
-                <label
+                <button
+                  type="button"
                   key={track.id}
-                  className={`flex items-center gap-2 p-2 rounded-lg cursor-pointer border ${selectedUpdateMix?.isClipMix && isQueueTrackNewForSelectedMix(track)
-                    ? 'border-amber-500/60 bg-amber-500/10 hover:bg-amber-500/15'
-                    : 'border-transparent hover:bg-[#222]'
-                    }`}
+                  onClick={() =>
+                    setUpdateTrackIds((prev) => ({ ...prev, [track.id]: !prev[track.id] }))
+                  }
+                  className={`w-full flex items-center gap-2 px-2 py-2.5 rounded-2xl cursor-pointer transition-colors border border-white/10 theme-surface text-left ${
+                    selectedUpdateMix?.isClipMix && isQueueTrackNewForSelectedMix(track)
+                      ? 'ring-1 ring-amber-500/60'
+                      : 'theme-pressable'
+                  }`}
                 >
-                  <input
-                    type="checkbox"
-                    checked={!!updateTrackIds[track.id]}
-                    onChange={(e) =>
-                      setUpdateTrackIds((prev) => ({ ...prev, [track.id]: e.target.checked }))
+                  <div className="w-6 text-center shrink-0">
+                    {updateTrackIds[track.id]
+                      ? <Icon name="check_box" className="text-xtreme-green text-[18px]" />
+                      : <Icon name="check_box_outline_blank" className="text-gray-500 text-[18px]" />
                     }
-                  />
-                  <span className="text-sm truncate">{track.title}</span>
-                  {selectedUpdateMix?.isClipMix && isQueueTrackNewForSelectedMix(track) && (
-                    <span className="ml-auto text-[10px] font-bold text-amber-300">Nueva</span>
+                  </div>
+                  {track.thumbnail ? (
+                    <img src={track.thumbnail} alt={track.title} className="w-10 h-10 rounded object-cover shrink-0" />
+                  ) : (
+                    <div className="w-10 h-10 rounded bg-[#1f2937] flex items-center justify-center shrink-0">
+                      <Icon name="music_note" className="text-gray-400 text-sm" />
+                    </div>
                   )}
-                </label>
+                  <div className="flex-1 min-w-0">
+                    <p className="text-[14px] font-semibold truncate">{track.title}</p>
+                    <p className="text-xs text-gray-500 truncate">{track.channel || 'Sin canal'} · {formatTrackMeta(track)}</p>
+                  </div>
+                  {selectedUpdateMix?.isClipMix && isQueueTrackNewForSelectedMix(track) && (
+                    <span className="ml-1 text-[10px] font-bold text-amber-300 shrink-0">Nueva</span>
+                  )}
+                </button>
               ))}
             </div>
 
             <div className="flex gap-2">
               <button
-                onClick={() => setShowUpdateMix(false)}
+                onClick={() => {
+                  setShowUpdateMix(false)
+                  setClearQueueAfterUpdate(false)
+                }}
                 className="flex-1 py-2.5 rounded-xl theme-chip-ghost font-bold"
               >
                 Cancelar

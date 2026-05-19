@@ -12,6 +12,7 @@ interface AuthUser {
   scopes: string[]
   mustChangePassword: boolean
   djApproved?: boolean
+  subscriptionActive?: boolean
 }
 type AuthRole = AuthUser['role']
 
@@ -51,6 +52,10 @@ interface AuthState {
   login: (email: string, password: string) => Promise<{ mustChangePassword: boolean }>
   register: (data: { name: string; lastName: string; email: string; cedula: string; requestedRole: 'INSTRUCTOR' | 'DJ' }) => Promise<void>
   changePassword: (currentPassword: string, newPassword: string, username?: string) => Promise<void>
+  requestPasswordRecovery: (email: string) => Promise<string>
+  validatePasswordRecoveryToken: (token: string) => Promise<{ valid: boolean; emailHint?: string; expiresAt?: string }>
+  resetPasswordWithToken: (token: string, newPassword: string, confirmPassword: string) => Promise<void>
+  refreshMe: () => Promise<void>
   updateUsername: (username: string) => Promise<void>
   logout: () => void
   getHeaders: () => Record<string, string>
@@ -118,6 +123,51 @@ export const useAuthStore = create<AuthState>()(
               : null
           }))
         }
+      },
+
+      requestPasswordRecovery: async (email) => {
+        const res = await fetch(getApiUrl('/auth/password-recovery/request'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email }),
+        })
+        const data = await res.json()
+        if (!res.ok) throw new Error(data.error || 'No se pudo enviar el link de recuperación')
+        return data.message || 'Si el correo existe, enviamos un link de recuperación'
+      },
+
+      validatePasswordRecoveryToken: async (token) => {
+        const url = `${getApiUrl('/auth/password-recovery/validate')}?token=${encodeURIComponent(token)}`
+        const res = await fetch(url)
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) throw new Error(data.error || 'El link de recuperación es inválido o expiró')
+        return {
+          valid: !!data.valid,
+          emailHint: data.emailHint,
+          expiresAt: data.expiresAt,
+        }
+      },
+
+      resetPasswordWithToken: async (token, newPassword, confirmPassword) => {
+        const res = await fetch(getApiUrl('/auth/password-recovery/reset'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token, newPassword, confirmPassword }),
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) throw new Error(data.error || 'No se pudo restablecer la contraseña')
+      },
+
+      refreshMe: async () => {
+        const token = get().token
+        if (!token) return
+        const res = await fetch(getApiUrl('/auth/me'), {
+          headers: get().getHeaders(),
+        }).catch(() => null)
+        if (!res?.ok) return
+        const data = await res.json().catch(() => null)
+        if (!data) return
+        set((s) => ({ user: patchUserFromToken(s.token, data) }))
       },
 
       updateUsername: async (username) => {

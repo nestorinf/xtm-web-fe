@@ -72,6 +72,7 @@ type SavedMix = {
   id: string
   name: string
   isClipMix?: boolean
+  clipSourceMixId?: number | null
   clipCrossfadeSec?: number
   updatedAt?: string
   renderStatus?: 'NONE' | 'PROCESSING' | 'READY' | 'FAILED'
@@ -245,11 +246,11 @@ const normalizeCollectionView = (view: CollectionView): CollectionView => ({
   subtitle: view.subtitle || '',
   groups: Array.isArray(view.groups)
     ? view.groups.map((group) => ({
-        ...group,
-        id: String(group.id || ''),
-        name: group.name || 'Canciones',
-        tracks: Array.isArray(group.tracks) ? group.tracks : [],
-      }))
+      ...group,
+      id: String(group.id || ''),
+      name: group.name || 'Canciones',
+      tracks: Array.isArray(group.tracks) ? group.tracks : [],
+    }))
     : [],
 })
 
@@ -262,6 +263,7 @@ export default function Library() {
   const togglePlay = usePlayerStore((s) => s.togglePlay)
   const isPlayerExpanded = usePlayerStore((s) => s.isExpanded)
   const updateCurrentClipBounds = usePlayerStore((s) => s.updateCurrentClipBounds)
+  const setCrossfadeSec = usePlayerStore((s) => s.setCrossfadeSec)
 
   const likedSongs = useLibraryStore((s) => s.likedSongs)
   const playlists = useLibraryStore((s) => s.playlists)
@@ -340,6 +342,7 @@ export default function Library() {
   const [uploadingDjSoldPlaylistId, setUploadingDjSoldPlaylistId] = useState<string | null>(null)
   const [syncingDjSoldPlaylistId, setSyncingDjSoldPlaylistId] = useState<string | null>(null)
   const [deletingDjSoldPlaylistId, setDeletingDjSoldPlaylistId] = useState<string | null>(null)
+  const hasMiniPlayer = !!currentTrack && !isPlayerExpanded
   const [uploadSubmitting, setUploadSubmitting] = useState(false)
   const [syncProgressByDraftId, setSyncProgressByDraftId] = useState<Record<string, number>>({})
   const [cachedTrackIds, setCachedTrackIds] = useState<Record<string, boolean>>({})
@@ -477,7 +480,7 @@ export default function Library() {
   useEffect(() => {
     try {
       localStorage.setItem(SAVED_MIXES_CACHE_KEY, JSON.stringify(savedMixes))
-    } catch {}
+    } catch { }
   }, [savedMixes])
 
   useEffect(() => {
@@ -861,6 +864,7 @@ export default function Library() {
       openSharedPlaylistId?: string
       openDjSharedId?: string
       openDjPlaylistId?: string
+      openProfileEdit?: boolean
     }
     const cameFromRouteState =
       !!state.openLikedCollection ||
@@ -891,6 +895,24 @@ export default function Library() {
     })
   }
 
+  const clearRouteOpenState = () => {
+    navigate(location.pathname, { replace: true, state: {} })
+  }
+
+  const openProfileEditor = () => {
+    // Ensure profile editor behaves as a single global sheet in this view.
+    setActiveCollection(null)
+    setShareTarget(null)
+    setDjSharePanel(null)
+    setDjShareUsers([])
+    setShowUpload(false)
+    setShowCreate(false)
+    setMixClipOpen(false)
+    setOpenActionsMenuId(null)
+    setShowProfileEdit(false)
+    requestAnimationFrame(() => setShowProfileEdit(true))
+  }
+
   useEffect(() => {
     const state = (location.state || {}) as {
       openLikedCollection?: boolean
@@ -898,6 +920,13 @@ export default function Library() {
       openSharedPlaylistId?: string
       openDjSharedId?: string
       openDjPlaylistId?: string
+      openProfileEdit?: boolean
+    }
+    if (state.openProfileEdit) {
+      setProfileUsername((useAuthStore.getState().user?.username || '').toLowerCase())
+      openProfileEditor()
+      clearRouteOpenState()
+      return
     }
     if (state.openLikedCollection && likedSongs.length) {
       openCollection({
@@ -907,7 +936,7 @@ export default function Library() {
         subtitle: `${likedSongs.length} canciones`,
         groups: [{ id: 'liked', name: 'Me gusta', tracks: likedSongs }],
       })
-      window.history.replaceState({}, document.title)
+      clearRouteOpenState()
       return
     }
 
@@ -922,7 +951,7 @@ export default function Library() {
           subtitle: `${pl.tracks.length} canciones`,
           groups: [{ id: pl.id, name: pl.name, tracks: pl.tracks }],
         })
-        window.history.replaceState({}, document.title)
+        clearRouteOpenState()
       }
     }
 
@@ -937,7 +966,7 @@ export default function Library() {
           subtitle: `${shared.tracks.length} canciones · Compartida`,
           groups: [{ id: shared.id, name: shared.name, tracks: shared.tracks || [] }],
         })
-        window.history.replaceState({}, document.title)
+        clearRouteOpenState()
         return
       }
     }
@@ -958,11 +987,28 @@ export default function Library() {
           subtitle: `${djShared.tracks.length} canciones · DJ ${djShared.djUser.username || djShared.djUser.name}`,
           groups: [{ id: djShared.id, name: djShared.name, tracks: djShared.tracks }],
         })
-        window.history.replaceState({}, document.title)
+        clearRouteOpenState()
         return
       }
     }
   }, [location.state, likedSongs, playlists, sharedPlaylists, djSharedPlaylists])
+
+  useEffect(() => {
+    if (!shareTarget) return
+    setShowProfileEdit(false)
+  }, [shareTarget])
+
+  useEffect(() => {
+    if (!showProfileEdit) return
+    // If profile is opened, force-close any other active sheet/modal.
+    setShareTarget(null)
+    setDjSharePanel(null)
+    setDjShareUsers([])
+    setShowUpload(false)
+    setShowCreate(false)
+    setMixClipOpen(false)
+    setOpenActionsMenuId(null)
+  }, [showProfileEdit])
 
   const getTrackPersistKey = (collectionKind: CollectionView['kind'], track: Track) => {
     if (collectionKind === 'uploaded' || collectionKind === 'mix') return track.trackId || track.id
@@ -1086,6 +1132,7 @@ export default function Library() {
   const loadSavedMix = (mix: SavedMix, startTrackId?: string) => {
     const renderedTrack = toRenderedTrackFromMix(mix)
     if (renderedTrack) {
+      setCrossfadeSec(0)
       play({ ...renderedTrack }, [{ ...renderedTrack }])
       showToast(`Recorte sonando: ${mix.name}`)
       return
@@ -1099,6 +1146,11 @@ export default function Library() {
     }))
     const targetId = startTrackId || mixTracks[0]?.id
     const trackToPlay = targetId ? mixTracks.find((track) => track.id === targetId) : null
+    if (Number.isFinite(mix.clipCrossfadeSec)) {
+      setCrossfadeSec(Number(mix.clipCrossfadeSec))
+    } else {
+      setCrossfadeSec(0)
+    }
     if (trackToPlay) {
       play({ ...trackToPlay }, mixTracks)
     }
@@ -1130,6 +1182,10 @@ export default function Library() {
       return
     }
     if (filter === 'Subidas' || filter === 'Mixes' || filter === 'Compartidas' || filter === 'Pistas de DJ') {
+      if (filter === 'Pistas de DJ' && authUser?.role === 'INSTRUCTOR') {
+        showToast('Como instructor solo puedes ver las pistas que te comparten DJs')
+        return
+      }
       setUploadTarget('uploaded')
       setShowUpload(true)
       return
@@ -1144,7 +1200,7 @@ export default function Library() {
     if (filter === 'Me Gusta') return 'Subir para Me Gusta'
     if (filter === 'Mixes') return 'Subir para Mix'
     if (filter === 'Compartidas') return 'Subir para compartir'
-    if (filter === 'Pistas de DJ') return 'Subir para DJ'
+    if (filter === 'Pistas de DJ') return 'Solo lectura'
     return 'Crear'
   }
 
@@ -1472,6 +1528,20 @@ export default function Library() {
   const pinMix = async (mixId: string, isPinned: boolean) => {
     try {
       const headers = useAuthStore.getState().getHeaders()
+      if (isPinned) {
+        const target = savedMixes.find((mix) => mix.id === mixId)
+        const targetIsClipMix = !!target?.isClipMix
+        const pinned = savedMixes.filter((mix) => mix.isPinned && mix.id !== mixId && !!mix.isClipMix === targetIsClipMix)
+        await Promise.all(
+          pinned.map((mix) =>
+            fetch(getApiUrl(`/mixer/${mix.id}/pin`), {
+              method: 'PATCH',
+              headers,
+              body: JSON.stringify({ isPinned: false }),
+            }).catch(() => null)
+          )
+        )
+      }
       const res = await fetch(getApiUrl(`/mixer/${mixId}/pin`), {
         method: 'PATCH',
         headers,
@@ -1480,7 +1550,15 @@ export default function Library() {
       if (!res.ok) throw new Error('No se pudo fijar mix')
       const nowIso = new Date().toISOString()
       setSavedMixes((prev) =>
-        applySavedMixOrder(prev.map((mix) => (mix.id === mixId ? { ...mix, isPinned, pinnedAt: isPinned ? nowIso : undefined } : mix)))
+        applySavedMixOrder(
+          prev.map((mix) =>
+            mix.id === mixId
+              ? { ...mix, isPinned, pinnedAt: isPinned ? nowIso : undefined }
+              : isPinned
+                ? { ...mix, isPinned: false, pinnedAt: undefined }
+                : mix
+          )
+        )
       )
       showToast(isPinned ? 'Mix fijado' : 'Mix desfijado')
     } catch {
@@ -1491,6 +1569,18 @@ export default function Library() {
   const setDjSoldPinned = async (playlistId: string, isPinned: boolean) => {
     try {
       const token = useAuthStore.getState().token
+      if (isPinned) {
+        const pinned = djSoldPlaylists.filter((pl) => pl.isPinned && pl.id !== playlistId)
+        await Promise.all(
+          pinned.map((pl) =>
+            fetch(getApiUrl(`/library/dj-sold/playlists/${pl.id}/pin`), {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+              body: JSON.stringify({ isPinned: false }),
+            }).catch(() => null)
+          )
+        )
+      }
       const res = await fetch(getApiUrl(`/library/dj-sold/playlists/${playlistId}/pin`), {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
@@ -1499,7 +1589,13 @@ export default function Library() {
       if (!res.ok) throw new Error('pin-failed')
       setDjSoldPlaylists((prev) =>
         prev
-          .map((pl) => (pl.id === playlistId ? { ...pl, isPinned, pinnedAt: isPinned ? new Date().toISOString() : undefined } : pl))
+          .map((pl) =>
+            pl.id === playlistId
+              ? { ...pl, isPinned, pinnedAt: isPinned ? new Date().toISOString() : undefined }
+              : isPinned
+                ? { ...pl, isPinned: false, pinnedAt: undefined }
+                : pl
+          )
           .sort((a, b) => {
             const pinCmp = Number(!!b.isPinned) - Number(!!a.isPinned)
             if (pinCmp !== 0) return pinCmp
@@ -1598,24 +1694,39 @@ export default function Library() {
     )
     const relatedClipMixes = isMixCollection
       ? (() => {
-          const matches = savedMixes.filter(
-            (mix) => mix.isClipMix && normalize(mix.name).startsWith(normalize(`recorte de ${activeCollection.title}`))
-          )
-          // Keep only the most recent mix per normalized clip name to avoid duplicated cards.
-          const byName = new Map<string, SavedMix>()
-          matches.forEach((mix) => {
-            const key = normalize(mix.name || '')
-            const prev = byName.get(key)
-            if (!prev) {
-              byName.set(key, mix)
-              return
-            }
-            const mixUpdated = new Date(mix.updatedAt || 0).getTime()
-            const prevUpdated = new Date(prev.updatedAt || 0).getTime()
-            if (mixUpdated >= prevUpdated) byName.set(key, mix)
+        const sourceMixId = Number(activeCollection.sourceId)
+        const strictBySource = savedMixes
+          .filter((mix) => mix.isClipMix && Number(mix.clipSourceMixId) === sourceMixId)
+          .sort((a, b) => new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime())
+        if (strictBySource.length) return strictBySource
+        const baseTrackIds = new Set(
+          allTracks.flatMap((track) => [String(track.trackId || ''), String(track.id || '')].filter(Boolean))
+        )
+        const getOverlapCount = (mix: SavedMix) => {
+          let count = 0
+          mix.tracks.forEach((track) => {
+            const ids = [String(track.id || ''), String(track.ytId || '')].filter(Boolean)
+            if (ids.some((id) => baseTrackIds.has(id))) count += 1
           })
-          return Array.from(byName.values())
-        })()
+          return count
+        }
+        const namePrefix = normalize(`recorte de ${activeCollection.title}`)
+        return savedMixes
+          .filter((mix) => mix.isClipMix)
+          .map((mix) => ({
+            mix,
+            overlap: getOverlapCount(mix),
+            prefixMatch: normalize(mix.name || '').startsWith(namePrefix),
+            updatedAtTs: new Date(mix.updatedAt || 0).getTime(),
+          }))
+          .filter(({ overlap, prefixMatch }) => overlap > 0 || prefixMatch)
+          .sort((a, b) => {
+            if (b.overlap !== a.overlap) return b.overlap - a.overlap
+            if (Number(b.prefixMatch) !== Number(a.prefixMatch)) return Number(b.prefixMatch) - Number(a.prefixMatch)
+            return b.updatedAtTs - a.updatedAtTs
+          })
+          .map(({ mix }) => mix)
+      })()
       : []
     const primaryRelatedClipMix = relatedClipMixes[0] || null
     const outOfMixEditableTracks = primaryRelatedClipMix
@@ -1630,23 +1741,23 @@ export default function Library() {
     const clipCandidateTracks =
       canClipCurrentMix && mixClipOpen ? [...allTracks, ...outOfMixEditableTracks] : allTracks
     const outOfMixTracksSection = (primaryRelatedClipMix?.tracks || [])
-        .filter((track) => {
-          const clipTrackIds = [String(track.id || ''), String(track.ytId || '')].filter(Boolean)
-          if (!clipTrackIds.length) return false
-          return !clipTrackIds.some((id) => baseMixTrackIds.has(id))
-        })
-        .map((track, index) => ({
-          key: `${primaryRelatedClipMix?.id || 'clip'}:${track.id || track.ytId || track.title}:${index}`,
-          title: track.title,
-          channel: track.channel || 'Sin canal',
-          durationRaw: track.durationRaw || '',
-          clipStartSec: Number.isFinite(track.clipStartSec) ? Number(track.clipStartSec) : 0,
-          clipEndSec: Number.isFinite(track.clipEndSec) ? Number(track.clipEndSec) : null,
-          fromMix: primaryRelatedClipMix?.name || '',
-          clipMixId: primaryRelatedClipMix?.id || '',
-          trackRefId: String(track.ytId || track.id || ''),
-          playableTrack: toTrackFromSavedMixTrack(track),
-        }))
+      .filter((track) => {
+        const clipTrackIds = [String(track.id || ''), String(track.ytId || '')].filter(Boolean)
+        if (!clipTrackIds.length) return false
+        return !clipTrackIds.some((id) => baseMixTrackIds.has(id))
+      })
+      .map((track, index) => ({
+        key: `${primaryRelatedClipMix?.id || 'clip'}:${track.id || track.ytId || track.title}:${index}`,
+        title: track.title,
+        channel: track.channel || 'Sin canal',
+        durationRaw: track.durationRaw || '',
+        clipStartSec: Number.isFinite(track.clipStartSec) ? Number(track.clipStartSec) : 0,
+        clipEndSec: Number.isFinite(track.clipEndSec) ? Number(track.clipEndSec) : null,
+        fromMix: primaryRelatedClipMix?.name || '',
+        clipMixId: primaryRelatedClipMix?.id || '',
+        trackRefId: String(track.ytId || track.id || ''),
+        playableTrack: toTrackFromSavedMixTrack(track),
+      }))
     const canReorderActiveCollection =
       safeGroups.length === 1 &&
       !collectionQuery.trim() &&
@@ -1766,6 +1877,7 @@ export default function Library() {
             id: existingClipMix?.id || undefined,
             name: existingClipMix?.name || `Recorte de ${activeCollection.title}`,
             isClipMix: true,
+            clipSourceMixId: Number(activeCollection.sourceId),
             clipCrossfadeSec: mixClipCrossfadeSec,
             tracks: clipped,
           }),
@@ -1873,474 +1985,471 @@ export default function Library() {
               <Icon name={currentTrack?.id === allTracks[0]?.id && isPlaying ? 'pause' : 'play_arrow'} className="text-[24px]" />
             </button>
             {activeCollection.kind !== 'mix' && (
-            <div className="relative group">
-              <button
-                onClick={() => {
-                  if (activeCollection.kind === 'draft' && activeCollection.sourceId) {
-                    openDraftAppendFiles(activeCollection.sourceId)
-                    return
-                  }
-                  if (activeCollection.kind === 'uploaded' && activeCollection.sourceId) {
-                    openAppendFiles(activeCollection.sourceId)
-                    return
-                  }
-                  if (activeCollection.kind === 'shared' && activeCollection.sourceId && activeCollection.id.startsWith('dj_sold_')) {
-                    openAppendFiles(activeCollection.sourceId, 'dj_sold')
-                    return
-                  }
-                  if (activeCollection.kind === 'playlist') {
-                    navigate('/search')
-                    return
-                  }
-                  if (activeCollection.kind === 'liked') {
-                    navigate('/search')
-                    return
-                  }
-                  showToast('Esta sección no permite subir archivos')
-                }}
-                className="w-12 h-12 rounded-full bg-xtreme-green text-black flex items-center justify-center shadow-[0_0_14px_rgba(164,212,108,0.24)]"
-                title="subir cancion"
-              >
-                <Icon name="add" className="text-[24px]" />
-              </button>
-              <span className="pointer-events-none absolute -top-9 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-md bg-black/80 px-2 py-1 text-[10px] text-white opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
-                subir cancion
-              </span>
-            </div>
+              <div className="relative group">
+                <button
+                  onClick={() => {
+                    if (activeCollection.kind === 'draft' && activeCollection.sourceId) {
+                      openDraftAppendFiles(activeCollection.sourceId)
+                      return
+                    }
+                    if (activeCollection.kind === 'uploaded' && activeCollection.sourceId) {
+                      openAppendFiles(activeCollection.sourceId)
+                      return
+                    }
+                    if (activeCollection.kind === 'shared' && activeCollection.sourceId && activeCollection.id.startsWith('dj_sold_')) {
+                      openAppendFiles(activeCollection.sourceId, 'dj_sold')
+                      return
+                    }
+                    if (activeCollection.kind === 'playlist') {
+                      navigate('/search')
+                      return
+                    }
+                    if (activeCollection.kind === 'liked') {
+                      navigate('/search')
+                      return
+                    }
+                    showToast('Esta sección no permite subir archivos')
+                  }}
+                  className="w-12 h-12 rounded-full bg-xtreme-green text-black flex items-center justify-center shadow-[0_0_14px_rgba(164,212,108,0.24)]"
+                  title="subir cancion"
+                >
+                  <Icon name="add" className="text-[24px]" />
+                </button>
+                <span className="pointer-events-none absolute -top-9 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-md bg-black/80 px-2 py-1 text-[10px] text-white opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
+                  subir cancion
+                </span>
+              </div>
             )}
           </div>
         </div>
 
         <div className="flex-1 overflow-y-auto no-scrollbar pb-40">
-        <div className="px-3 mt-2">
-          {visibleGroups.length === 0 ? (
-            <div className="px-2 py-6">
-              <p className="text-sm text-gray-500">No hay canciones para mostrar.</p>
-            </div>
-          ) : (
-            <div className="space-y-4 list-end-safe">
-              {visibleGroups.map((group) => (
-                <section key={`${activeCollection.id}_${group.id}`} className="rounded-xl bg-transparent">
-                  <div className="px-2 pb-1">
-                    <h3 className="text-sm font-bold text-gray-300 truncate">{group.name}</h3>
-                    <p className="text-xs text-gray-500">{group.tracks.length} canciones</p>
-                  </div>
-                  <DndContext
-                    sensors={sensors}
-                    collisionDetection={closestCenter}
-                    onDragEnd={({ active, over }) => {
-                      if (!canReorderActiveCollection || !over) return
-                      void moveTrackInCollection(activeCollection, String(active.id), String(over.id))
-                    }}
-                  >
-                    <SortableContext
-                      items={group.tracks.map((song, index) => getTrackDragKey(activeCollection.kind, song, index))}
-                      strategy={verticalListSortingStrategy}
+          <div className="px-3 mt-2">
+            {visibleGroups.length === 0 ? (
+              <div className="px-2 py-6">
+                <p className="text-sm text-gray-500">No hay canciones para mostrar.</p>
+              </div>
+            ) : (
+              <div className="space-y-4 list-end-safe">
+                {visibleGroups.map((group) => (
+                  <section key={`${activeCollection.id}_${group.id}`} className="rounded-xl bg-transparent">
+                    <div className="px-2 pb-1">
+                      <h3 className="text-sm font-bold text-gray-300 truncate">{group.name}</h3>
+                      <p className="text-xs text-gray-500">{group.tracks.length} canciones</p>
+                    </div>
+                    <DndContext
+                      sensors={sensors}
+                      collisionDetection={closestCenter}
+                      onDragEnd={({ active, over }) => {
+                        if (!canReorderActiveCollection || !over) return
+                        void moveTrackInCollection(activeCollection, String(active.id), String(over.id))
+                      }}
                     >
-                      {group.tracks.map((song, songIndex) => {
-                        const songKey = getTrackDragKey(activeCollection.kind, song, songIndex)
-                        return (
-                          <SortableRow key={`${group.id}_${songKey}`} id={songKey}>
-                            {({ attributes, listeners }) => (
-                              <>
-                                <div
-                                  onClick={() => (currentTrack?.id === song.id ? togglePlay() : play(song, group.tracks))}
-                                  className="flex items-center gap-3 p-2.5 rounded-xl cursor-pointer theme-pressable transition-colors"
-                                >
-                                  {canReorderActiveCollection && (
-                                    <button
-                                      onClick={(e) => e.stopPropagation()}
-                                      className="text-gray-500 touch-manipulation"
-                                      title="Mantén presionado para ordenar"
-                                      {...attributes}
-                                      {...listeners}
-                                    >
-                                      <Icon name="drag_indicator" className="text-lg" />
-                                    </button>
-                                  )}
-                                  {song.thumbnail ? (
-                                    <img src={song.thumbnail} alt={song.title} className="w-11 h-11 rounded object-cover shrink-0 theme-soft" />
-                                  ) : (
-                                    <div className="w-11 h-11 rounded shrink-0 theme-soft flex items-center justify-center">
-                                      <Icon name="music_note" className="text-gray-400" />
-                                    </div>
-                                  )}
-                                <div className="flex-1 min-w-0">
-                                  <p className={`text-[15px] font-semibold truncate ${currentTrack?.id === song.id ? 'text-xtreme-green' : 'text-white'}`}>
-                                    {song.title}
-                                  </p>
-                                  <p className="text-xs text-gray-400 truncate">{song.channel || 'Sin canal'} · {formatTrackMeta(song)}</p>
-                                </div>
-                                <button
-                                  onClick={(e) => {
-                                    e.preventDefault()
-                                    e.stopPropagation()
-                                    if (canClipCurrentMix && mixClipOpen) {
-                                      const previewDraft = mixClipDrafts[song.id]
-                                      const previewDuration = Math.max(MIN_CLIP_SEC + 1, parseDurationSec(song.durationRaw || '0:30'))
-                                      const previewRawStart = previewDraft
-                                        ? Math.max(0, Math.min(previewDuration, Number(previewDraft.startSec || 0)))
-                                        : 0
-                                      const previewRawEnd = previewDraft
-                                        ? Math.max(0, Math.min(previewDuration, Number(previewDraft.endSec || previewDuration)))
-                                        : previewDuration
-                                      const previewStart = Math.min(previewRawStart, previewRawEnd)
-                                      const previewEnd = Math.max(previewRawStart, previewRawEnd)
-                                      const previewTrack: Track = {
-                                        ...song,
-                                        id: `clip-preview:${song.id}`,
-                                        clipStartSec: previewStart,
-                                        clipEndSec: previewEnd,
-                                      }
-                                      const isSamePreviewPlaying =
-                                        currentTrack?.id === previewTrack.id &&
-                                        Number(currentTrack?.clipStartSec || 0) === Number(previewStart) &&
-                                        Number(currentTrack?.clipEndSec || 0) === Number(previewEnd || 0)
-                                      if (isSamePreviewPlaying) {
-                                        togglePlay()
-                                        return
-                                      }
-                                      play(previewTrack, [previewTrack])
-                                      return
-                                    }
-
-                                    if (currentTrack?.id === song.id) {
-                                      togglePlay()
-                                      return
-                                    }
-                                    play(song, allTracks)
-                                  }}
-                                  className="w-9 h-9 rounded-full bg-[#202226] hover:bg-[#2a2f38] text-white flex items-center justify-center transition-transform active:scale-95"
-                                  title="Reproducir / Pausar"
-                                >
-                                  <Icon
-                                    name={
-                                      (currentTrack?.id === song.id || currentTrack?.id === `clip-preview:${song.id}`) && isPlaying
-                                        ? 'pause'
-                                        : 'play_arrow'
-                                    }
-                                    className="text-[22px]"
-                                  />
-                                </button>
-                                <ActionsDropdown
-                                  open={openActionsMenuId === `collection-track:${activeCollection.id}:${group.id}:${songKey}`}
-                                  onToggle={() =>
-                                      setOpenActionsMenuId((prev) =>
-                                        prev === `collection-track:${activeCollection.id}:${group.id}:${songKey}`
-                                          ? null
-                                          : `collection-track:${activeCollection.id}:${group.id}:${songKey}`
-                                      )
-                                    }
+                      <SortableContext
+                        items={group.tracks.map((song, index) => getTrackDragKey(activeCollection.kind, song, index))}
+                        strategy={verticalListSortingStrategy}
+                      >
+                        {group.tracks.map((song, songIndex) => {
+                          const songKey = getTrackDragKey(activeCollection.kind, song, songIndex)
+                          return (
+                            <SortableRow key={`${group.id}_${songKey}`} id={songKey}>
+                              {({ attributes, listeners }) => (
+                                <>
+                                  <div
+                                    onClick={() => (currentTrack?.id === song.id ? togglePlay() : play(song, group.tracks))}
+                                    className="flex items-center gap-3 p-2.5 rounded-xl cursor-pointer theme-pressable transition-colors"
                                   >
-                                    <button
-                                      onClick={async (e) => {
-                                        e.preventDefault()
-                                        e.stopPropagation()
-                                        setOpenActionsMenuId(null)
-                                        try {
-                                          await ensureTrackCached(song)
-                                        } catch {
-                                          showToast('No se pudo descargar')
-                                        }
-                                      }}
-                                      className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
-                                    >
-                                      <Icon name="download" className="text-white" />
-                                      <span>Descargar</span>
-                                    </button>
-                                    {activeCollection.kind !== 'draft' && (
+                                    {canReorderActiveCollection && (
                                       <button
-                                        onClick={(e) => {
-                                          e.preventDefault()
-                                          e.stopPropagation()
-                                          setOpenActionsMenuId(null)
-                                          void toggleLike(song)
-                                        }}
-                                        className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
+                                        onClick={(e) => e.stopPropagation()}
+                                        className="text-gray-500 touch-manipulation"
+                                        title="Mantén presionado para ordenar"
+                                        {...attributes}
+                                        {...listeners}
                                       >
-                                        <Icon name={isLiked(song.id) ? 'favorite' : 'favorite_border'} className={isLiked(song.id) ? 'text-xtreme-green' : 'text-gray-300'} />
-                                        <span>{isLiked(song.id) ? 'Quitar de Me Gusta' : 'Guardar en Me Gusta'}</span>
+                                        <Icon name="drag_indicator" className="text-lg" />
                                       </button>
                                     )}
-                                    {activeCollection.kind !== 'draft' && (
-                                      <button
-                                        onClick={(e) => {
-                                          e.preventDefault()
-                                          e.stopPropagation()
-                                          setOpenActionsMenuId(null)
-                                          sendToDjMix(song.trackId || song.id)
-                                        }}
-                                        className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
-                                      >
-                                        <Icon name="graphic_eq" className="text-xtreme-blue" />
-                                        <span>Enviar a DJ Mix</span>
-                                      </button>
+                                    {song.thumbnail ? (
+                                      <img src={song.thumbnail} alt={song.title} className="w-11 h-11 rounded object-cover shrink-0 theme-soft" />
+                                    ) : (
+                                      <div className="w-11 h-11 rounded shrink-0 theme-soft flex items-center justify-center">
+                                        <Icon name="music_note" className="text-gray-400" />
+                                      </div>
                                     )}
-                                    {activeCollection.kind === 'mix' && activeCollection.sourceId && !activeCollection.isClipMix && (
-                                      <button
-                                        onClick={(e) => {
-                                          e.preventDefault()
-                                          e.stopPropagation()
-                                          setOpenActionsMenuId(null)
-                                          if (!mixClipOpen) {
-                                            initMixClipDrafts()
-                                            setMixClipOpen(true)
-                                          }
-                                          setMixClipDrafts((prev) => {
-                                            const base = prev[song.id] || {
-                                              selected: true,
-                                              expanded: false,
-                                              startSec: 0,
-                                              endSec: Math.max(MIN_CLIP_SEC + 1, parseDurationSec(song.durationRaw || '0:30')),
-                                            }
-                                            return {
-                                              ...prev,
-                                              [song.id]: { ...base, expanded: true, selected: true },
-                                            }
-                                          })
-                                        }}
-                                        className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
-                                      >
-                                        <Icon name="content_cut" className="text-xtreme-green" />
-                                        <span>Recortar</span>
-                                      </button>
-                                    )}
+                                    <div className="flex-1 min-w-0">
+                                      <p className={`text-[15px] font-semibold truncate ${currentTrack?.id === song.id ? 'text-xtreme-green' : 'text-white'}`}>
+                                        {song.title}
+                                      </p>
+                                      <p className="text-xs text-gray-400 truncate">{song.channel || 'Sin canal'} · {formatTrackMeta(song)}</p>
+                                    </div>
                                     <button
                                       onClick={(e) => {
                                         e.preventDefault()
                                         e.stopPropagation()
-                                        setOpenActionsMenuId(null)
-                                        showEditBpm(song.trackId || song.id, getEffectiveTrackBpm(song, DEFAULT_BPM))
+                                        if (canClipCurrentMix && mixClipOpen) {
+                                          const previewDraft = mixClipDrafts[song.id]
+                                          const previewDuration = Math.max(MIN_CLIP_SEC + 1, parseDurationSec(song.durationRaw || '0:30'))
+                                          const previewRawStart = previewDraft
+                                            ? Math.max(0, Math.min(previewDuration, Number(previewDraft.startSec || 0)))
+                                            : 0
+                                          const previewRawEnd = previewDraft
+                                            ? Math.max(0, Math.min(previewDuration, Number(previewDraft.endSec || previewDuration)))
+                                            : previewDuration
+                                          const previewStart = Math.min(previewRawStart, previewRawEnd)
+                                          const previewEnd = Math.max(previewRawStart, previewRawEnd)
+                                          const previewTrack: Track = {
+                                            ...song,
+                                            id: `clip-preview:${song.id}`,
+                                            clipStartSec: previewStart,
+                                            clipEndSec: previewEnd,
+                                          }
+                                          const isSamePreviewPlaying =
+                                            currentTrack?.id === previewTrack.id &&
+                                            Number(currentTrack?.clipStartSec || 0) === Number(previewStart) &&
+                                            Number(currentTrack?.clipEndSec || 0) === Number(previewEnd || 0)
+                                          if (isSamePreviewPlaying) {
+                                            togglePlay()
+                                            return
+                                          }
+                                          play(previewTrack, [previewTrack])
+                                          return
+                                        }
+
+                                        if (currentTrack?.id === song.id) {
+                                          togglePlay()
+                                          return
+                                        }
+                                        play(song, allTracks)
                                       }}
-                                      className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
+                                      className="w-9 h-9 rounded-full bg-[#202226] hover:bg-[#2a2f38] text-white flex items-center justify-center transition-transform active:scale-95"
+                                      title="Reproducir / Pausar"
                                     >
-                                      <Icon name="speed" className="text-gray-300" />
-                                      <span>Editar BPM</span>
+                                      <Icon
+                                        name={
+                                          (currentTrack?.id === song.id || currentTrack?.id === `clip-preview:${song.id}`) && isPlaying
+                                            ? 'pause'
+                                            : 'play_arrow'
+                                        }
+                                        className="text-[22px]"
+                                      />
                                     </button>
-                                    {(['liked', 'playlist', 'uploaded', 'mix', 'draft'].includes(activeCollection.kind) ||
-                                      (activeCollection.kind === 'shared' && activeCollection.id.startsWith('dj_sold_'))) &&
-                                      !activeCollection.isClipMix && (
+                                    <ActionsDropdown
+                                      open={openActionsMenuId === `collection-track:${activeCollection.id}:${group.id}:${songKey}`}
+                                      onToggle={() =>
+                                        setOpenActionsMenuId((prev) =>
+                                          prev === `collection-track:${activeCollection.id}:${group.id}:${songKey}`
+                                            ? null
+                                            : `collection-track:${activeCollection.id}:${group.id}:${songKey}`
+                                        )
+                                      }
+                                    >
+                                      <button
+                                        onClick={async (e) => {
+                                          e.preventDefault()
+                                          e.stopPropagation()
+                                          setOpenActionsMenuId(null)
+                                          try {
+                                            await ensureTrackCached(song)
+                                          } catch {
+                                            showToast('No se pudo descargar')
+                                          }
+                                        }}
+                                        className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
+                                      >
+                                        <Icon name="download" className="text-white" />
+                                        <span>Descargar</span>
+                                      </button>
+                                      {activeCollection.kind !== 'draft' && (
                                         <button
                                           onClick={(e) => {
                                             e.preventDefault()
                                             e.stopPropagation()
                                             setOpenActionsMenuId(null)
-                                            void removeTrackFromActiveCollection(song)
+                                            void toggleLike(song)
                                           }}
-                                          className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable text-red-300 flex items-center gap-2"
+                                          className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
                                         >
-                                          <Icon name="delete" className="text-red-300" />
-                                          <span>Eliminar canción</span>
+                                          <Icon name={isLiked(song.id) ? 'favorite' : 'favorite_border'} className={isLiked(song.id) ? 'text-xtreme-green' : 'text-gray-300'} />
+                                          <span>{isLiked(song.id) ? 'Quitar de Me Gusta' : 'Guardar en Me Gusta'}</span>
                                         </button>
                                       )}
-                                  </ActionsDropdown>
-                                </div>
-                                {canClipCurrentMix && mixClipOpen && (() => {
-                                  const draft = mixClipDrafts[song.id] || { selected: true, expanded: false, startSec: 0, endSec: 30 }
-                                  const duration = Math.max(MIN_CLIP_SEC + 1, parseDurationSec(song.durationRaw || '0:30'))
-                                  const start = Math.max(0, Math.min(duration, draft.startSec))
-                                  const end = Math.max(0, Math.min(duration, draft.endSec))
-                                  return (
-                                    <div className="ml-8 mt-2 mb-1 rounded-xl theme-surface border border-white/10 p-2.5">
-                                    <div
-                                      role="button"
-                                      tabIndex={0}
-                                      onClick={(e) => {
-                                        e.stopPropagation()
-                                        setMixClipDrafts((prev) => ({
-                                          ...prev,
-                                          [song.id]: { ...draft, expanded: !draft.expanded },
-                                        }))
-                                      }}
-                                      onKeyDown={(e) => {
-                                        if (e.key !== 'Enter' && e.key !== ' ') return
-                                        e.preventDefault()
-                                        e.stopPropagation()
-                                        setMixClipDrafts((prev) => ({
-                                          ...prev,
-                                          [song.id]: { ...draft, expanded: !draft.expanded },
-                                        }))
-                                      }}
-                                      className="w-full text-left flex items-center justify-between theme-pressable rounded-lg px-2 py-2"
-                                    >
-                                      <span className="text-xs font-semibold">Recortar esta canción</span>
-                                      <Icon name={draft.expanded ? 'expand_less' : 'expand_more'} className="text-gray-300" />
-                                    </div>
-                                      {draft.expanded && (
-                                        <div className="pt-2">
-                                          <div className="flex items-center gap-2 mb-2">
-                                            <input
-                                              type="checkbox"
-                                              checked={draft.selected}
-                                              onChange={(e) =>
-                                                setMixClipDrafts((prev) => ({
-                                                  ...prev,
-                                                  [song.id]: { ...draft, selected: e.target.checked },
-                                                }))
-                                              }
-                                              className="accent-xtreme-green"
-                                            />
-                                            <span className="text-xs text-gray-400">Incluir en recorte</span>
-                                          </div>
-                                          <label className="block text-[11px] text-gray-400 mb-1">Inicio {formatSec(start)}</label>
-                                          <input
-                                            type="range"
-                                            min={0}
-                                          max={duration}
-                                          value={start}
-                                          step="any"
-                                          onChange={(e) =>
-                                            {
-                                              const s = Number(e.target.value || 0)
-                                              setMixClipDrafts((prev) => ({ ...prev, [song.id]: { ...draft, startSec: s, endSec: draft.endSec } }))
-                                              if (currentTrack?.id === `clip-preview:${song.id}`) {
-                                                updateCurrentClipBounds(`clip-preview:${song.id}`, s, Number(draft.endSec || duration))
-                                                seekActiveClipPreviewBoundary(`clip-preview:${song.id}`, s)
-                                              }
-                                            }
-                                          }
-                                          className="w-full accent-xtreme-green mb-2"
-                                        />
-                                        <label className="block text-[11px] text-gray-400 mb-1">Fin {formatSec(end)}</label>
-                                        <input
-                                          type="range"
-                                          min={0}
-                                          max={duration}
-                                          value={end}
-                                          step="any"
-                                          onChange={(e) =>
-                                            {
-                                              const nextEnd = Number(e.target.value || duration)
-                                              setMixClipDrafts((prev) => ({ ...prev, [song.id]: { ...draft, startSec: draft.startSec, endSec: nextEnd } }))
-                                              if (currentTrack?.id === `clip-preview:${song.id}`) {
-                                                updateCurrentClipBounds(`clip-preview:${song.id}`, Number(draft.startSec || 0), nextEnd)
-                                                seekActiveClipPreviewBoundary(`clip-preview:${song.id}`, Math.max(0, nextEnd - 0.01))
-                                              }
-                                            }
-                                          }
-                                          className="w-full accent-xtreme-blue"
-                                        />
-                                        </div>
+                                      {activeCollection.kind !== 'draft' && (
+                                        <button
+                                          onClick={(e) => {
+                                            e.preventDefault()
+                                            e.stopPropagation()
+                                            setOpenActionsMenuId(null)
+                                            sendToDjMix(song.trackId || song.id)
+                                          }}
+                                          className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
+                                        >
+                                          <Icon name="graphic_eq" className="text-xtreme-blue" />
+                                          <span>Enviar a DJ Mix</span>
+                                        </button>
                                       )}
-                                    </div>
-                                  )
-                                })()}
-                              </>
-                            )}
-                          </SortableRow>
-                        )
-                      })}
-                    </SortableContext>
-                  </DndContext>
-                </section>
-              ))}
-            </div>
-          )}
-        </div>
+                                      {activeCollection.kind === 'mix' && activeCollection.sourceId && !activeCollection.isClipMix && (
+                                        <button
+                                          onClick={(e) => {
+                                            e.preventDefault()
+                                            e.stopPropagation()
+                                            setOpenActionsMenuId(null)
+                                            if (!mixClipOpen) {
+                                              initMixClipDrafts()
+                                              setMixClipOpen(true)
+                                            }
+                                            setMixClipDrafts((prev) => {
+                                              const base = prev[song.id] || {
+                                                selected: true,
+                                                expanded: false,
+                                                startSec: 0,
+                                                endSec: Math.max(MIN_CLIP_SEC + 1, parseDurationSec(song.durationRaw || '0:30')),
+                                              }
+                                              return {
+                                                ...prev,
+                                                [song.id]: { ...base, expanded: true, selected: true },
+                                              }
+                                            })
+                                          }}
+                                          className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
+                                        >
+                                          <Icon name="content_cut" className="text-xtreme-green" />
+                                          <span>Recortar</span>
+                                        </button>
+                                      )}
+                                      <button
+                                        onClick={(e) => {
+                                          e.preventDefault()
+                                          e.stopPropagation()
+                                          setOpenActionsMenuId(null)
+                                          showEditBpm(song.trackId || song.id, getEffectiveTrackBpm(song, DEFAULT_BPM))
+                                        }}
+                                        className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
+                                      >
+                                        <Icon name="speed" className="text-gray-300" />
+                                        <span>Editar BPM</span>
+                                      </button>
+                                      {(['liked', 'playlist', 'uploaded', 'mix', 'draft'].includes(activeCollection.kind) ||
+                                        (activeCollection.kind === 'shared' && activeCollection.id.startsWith('dj_sold_'))) &&
+                                        !activeCollection.isClipMix && (
+                                          <button
+                                            onClick={(e) => {
+                                              e.preventDefault()
+                                              e.stopPropagation()
+                                              setOpenActionsMenuId(null)
+                                              void removeTrackFromActiveCollection(song)
+                                            }}
+                                            className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable text-red-300 flex items-center gap-2"
+                                          >
+                                            <Icon name="delete" className="text-red-300" />
+                                            <span>Eliminar canción</span>
+                                          </button>
+                                        )}
+                                    </ActionsDropdown>
+                                  </div>
+                                  {canClipCurrentMix && mixClipOpen && (() => {
+                                    const draft = mixClipDrafts[song.id] || { selected: true, expanded: false, startSec: 0, endSec: 30 }
+                                    const duration = Math.max(MIN_CLIP_SEC + 1, parseDurationSec(song.durationRaw || '0:30'))
+                                    const start = Math.max(0, Math.min(duration, draft.startSec))
+                                    const end = Math.max(0, Math.min(duration, draft.endSec))
+                                    return (
+                                      <div className="ml-8 mt-2 mb-1 rounded-xl theme-surface border border-white/10 p-2.5">
+                                        <div
+                                          role="button"
+                                          tabIndex={0}
+                                          onClick={(e) => {
+                                            e.stopPropagation()
+                                            setMixClipDrafts((prev) => ({
+                                              ...prev,
+                                              [song.id]: { ...draft, expanded: !draft.expanded },
+                                            }))
+                                          }}
+                                          onKeyDown={(e) => {
+                                            if (e.key !== 'Enter' && e.key !== ' ') return
+                                            e.preventDefault()
+                                            e.stopPropagation()
+                                            setMixClipDrafts((prev) => ({
+                                              ...prev,
+                                              [song.id]: { ...draft, expanded: !draft.expanded },
+                                            }))
+                                          }}
+                                          className="w-full text-left flex items-center justify-between theme-pressable rounded-lg px-2 py-2"
+                                        >
+                                          <span className="text-xs font-semibold">Recortar esta canción</span>
+                                          <Icon name={draft.expanded ? 'expand_less' : 'expand_more'} className="text-gray-300" />
+                                        </div>
+                                        {draft.expanded && (
+                                          <div className="pt-2">
+                                            <div className="flex items-center gap-2 mb-2">
+                                              <input
+                                                type="checkbox"
+                                                checked={draft.selected}
+                                                onChange={(e) =>
+                                                  setMixClipDrafts((prev) => ({
+                                                    ...prev,
+                                                    [song.id]: { ...draft, selected: e.target.checked },
+                                                  }))
+                                                }
+                                                className="accent-xtreme-green"
+                                              />
+                                              <span className="text-xs text-gray-400">Incluir en recorte</span>
+                                            </div>
+                                            <label className="block text-[11px] text-gray-400 mb-1">Inicio {formatSec(start)}</label>
+                                            <input
+                                              type="range"
+                                              min={0}
+                                              max={duration}
+                                              value={start}
+                                              step="any"
+                                              onChange={(e) => {
+                                                const s = Number(e.target.value || 0)
+                                                setMixClipDrafts((prev) => ({ ...prev, [song.id]: { ...draft, startSec: s, endSec: draft.endSec } }))
+                                                if (currentTrack?.id === `clip-preview:${song.id}`) {
+                                                  updateCurrentClipBounds(`clip-preview:${song.id}`, s, Number(draft.endSec || duration))
+                                                  seekActiveClipPreviewBoundary(`clip-preview:${song.id}`, s)
+                                                }
+                                              }
+                                              }
+                                              className="w-full accent-xtreme-green mb-2"
+                                            />
+                                            <label className="block text-[11px] text-gray-400 mb-1">Fin {formatSec(end)}</label>
+                                            <input
+                                              type="range"
+                                              min={0}
+                                              max={duration}
+                                              value={end}
+                                              step="any"
+                                              onChange={(e) => {
+                                                const nextEnd = Number(e.target.value || duration)
+                                                setMixClipDrafts((prev) => ({ ...prev, [song.id]: { ...draft, startSec: draft.startSec, endSec: nextEnd } }))
+                                                if (currentTrack?.id === `clip-preview:${song.id}`) {
+                                                  updateCurrentClipBounds(`clip-preview:${song.id}`, Number(draft.startSec || 0), nextEnd)
+                                                  seekActiveClipPreviewBoundary(`clip-preview:${song.id}`, Math.max(0, nextEnd - 0.01))
+                                                }
+                                              }
+                                              }
+                                              className="w-full accent-xtreme-blue"
+                                            />
+                                          </div>
+                                        )}
+                                      </div>
+                                    )
+                                  })()}
+                                </>
+                              )}
+                            </SortableRow>
+                          )
+                        })}
+                      </SortableContext>
+                    </DndContext>
+                  </section>
+                ))}
+              </div>
+            )}
+          </div>
 
-        {canClipCurrentMix && mixClipOpen && outOfMixEditableTracks.length > 0 && (
-          <div className="px-4 mt-1 mb-3">
-            {/* <h3 className="text-sm font-bold uppercase tracking-wider text-gray-400 mb-2">Fuera del Mix</h3> */}
-            <div className="space-y-2 list-end-safe">
-              {outOfMixEditableTracks.map((song) => {
-                const draft = mixClipDrafts[song.id] || { selected: true, expanded: false, startSec: 0, endSec: 30 }
-                const duration = Math.max(MIN_CLIP_SEC + 1, parseDurationSec(song.durationRaw || '0:30'))
-                const start = Math.max(0, Math.min(duration, draft.startSec))
-                const end = Math.max(0, Math.min(duration, draft.endSec))
-                return (
-                  <div key={`outmix-edit:${song.id}`} className="rounded-xl ">
-                    <div className="flex items-center gap-3 p-2.5 rounded-xl theme-pressable transition-colors">
-                      <button className="text-gray-500 touch-manipulation" title="Fuera del mix">
-                        <Icon name="drag_indicator" className="text-lg" />
-                      </button>
-                      {song.thumbnail ? (
-                        <img src={song.thumbnail} alt={song.title} className="w-11 h-11 rounded object-cover shrink-0 theme-soft" />
-                      ) : (
-                        <div className="w-11 h-11 rounded shrink-0 theme-soft flex items-center justify-center">
-                          <Icon name="music_note" className="text-gray-400" />
-                        </div>
-                      )}
-                      <div className="flex-1 min-w-0">
-                        <p className={`text-[15px] font-semibold truncate ${currentTrack?.id === song.id ? 'text-xtreme-green' : 'text-white'}`}>
-                          {song.title}
-                        </p>
-                        <p className="text-xs text-gray-400 truncate">{song.channel || 'Sin canal'} · {formatTrackMeta(song)}</p>
-                      </div>
-                      <button
-                        onClick={() => {
-                          const previewTrack: Track = {
-                            ...song,
-                            id: `clip-preview:${song.id}`,
-                            clipStartSec: start,
-                            clipEndSec: end,
-                          }
-                          const samePreviewTrack =
-                            currentTrack?.id === previewTrack.id &&
-                            Number(currentTrack?.clipStartSec || 0) === Number(start) &&
-                            Number(currentTrack?.clipEndSec || 0) === Number(end)
-                          if (samePreviewTrack && isPlaying) {
-                            togglePlay()
-                            return
-                          }
-                          play(previewTrack, [previewTrack])
-                        }}
-                        className="w-9 h-9 rounded-full bg-[#202226] hover:bg-[#2a2f38] text-white flex items-center justify-center transition-transform active:scale-95"
-                        title="Reproducir / Pausar"
-                      >
-                        <Icon name={currentTrack?.id === `clip-preview:${song.id}` && isPlaying ? 'pause' : 'play_arrow'} className="text-[22px]" />
-                      </button>
-                      <button
-                        onClick={() =>
-                          setMixClipDrafts((prev) => ({
-                            ...prev,
-                            [song.id]: { ...draft, selected: false },
-                          }))
-                        }
-                        className="w-8 h-8 rounded-full theme-chip-ghost flex items-center justify-center"
-                        title="Eliminar del recorte"
-                      >
-                        <Icon name="delete" className="text-[16px] text-red-400" />
-                      </button>
-                    </div>
-                    <div className="ml-8 mt-2 mb-1 rounded-xl  border border-amber-500/60 bg-amber-500/10' p-2.5">
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          setMixClipDrafts((prev) => ({
-                            ...prev,
-                            [song.id]: { ...draft, expanded: !draft.expanded },
-                          }))
-                        }}
-                        className="w-full text-left flex items-center justify-between theme-pressable rounded-lg px-2 py-2"
-                      >
-                        <span className="text-xs font-semibold">Recortar esta canción</span>
-                        <Icon name={draft.expanded ? 'expand_less' : 'expand_more'} className="text-gray-300" />
-                      </button>
-                      {draft.expanded && (
-                        <div className="pt-2">
-                          <div className="flex items-center gap-2 mb-2">
-                            <input
-                              type="checkbox"
-                              checked={draft.selected}
-                              onChange={(e) =>
-                                setMixClipDrafts((prev) => ({
-                                  ...prev,
-                                  [song.id]: { ...draft, selected: e.target.checked },
-                                }))
-                              }
-                              className="accent-xtreme-green"
-                            />
-                            <span className="text-xs text-gray-300">Incluir en recorte</span>
+          {canClipCurrentMix && mixClipOpen && outOfMixEditableTracks.length > 0 && (
+            <div className="px-4 mt-1 mb-3">
+              {/* <h3 className="text-sm font-bold uppercase tracking-wider text-gray-400 mb-2">Fuera del Mix</h3> */}
+              <div className="space-y-2 list-end-safe">
+                {outOfMixEditableTracks.map((song) => {
+                  const draft = mixClipDrafts[song.id] || { selected: true, expanded: false, startSec: 0, endSec: 30 }
+                  const duration = Math.max(MIN_CLIP_SEC + 1, parseDurationSec(song.durationRaw || '0:30'))
+                  const start = Math.max(0, Math.min(duration, draft.startSec))
+                  const end = Math.max(0, Math.min(duration, draft.endSec))
+                  return (
+                    <div key={`outmix-edit:${song.id}`} className="rounded-xl ">
+                      <div className="flex items-center gap-3 p-2.5 rounded-xl theme-pressable transition-colors">
+                        <button className="text-gray-500 touch-manipulation" title="Fuera del mix">
+                          <Icon name="drag_indicator" className="text-lg" />
+                        </button>
+                        {song.thumbnail ? (
+                          <img src={song.thumbnail} alt={song.title} className="w-11 h-11 rounded object-cover shrink-0 theme-soft" />
+                        ) : (
+                          <div className="w-11 h-11 rounded shrink-0 theme-soft flex items-center justify-center">
+                            <Icon name="music_note" className="text-gray-400" />
                           </div>
-                          <label className="block text-[11px] text-gray-300 mb-1">Inicio {formatSec(start)}</label>
-                          <input
-                            type="range"
-                            min={0}
-                            max={duration}
-                            value={start}
-                            step="any"
-                            onChange={(e) =>
-                              {
+                        )}
+                        <div className="flex-1 min-w-0">
+                          <p className={`text-[15px] font-semibold truncate ${currentTrack?.id === song.id ? 'text-xtreme-green' : 'text-white'}`}>
+                            {song.title}
+                          </p>
+                          <p className="text-xs text-gray-400 truncate">{song.channel || 'Sin canal'} · {formatTrackMeta(song)}</p>
+                        </div>
+                        <button
+                          onClick={() => {
+                            const previewTrack: Track = {
+                              ...song,
+                              id: `clip-preview:${song.id}`,
+                              clipStartSec: start,
+                              clipEndSec: end,
+                            }
+                            const samePreviewTrack =
+                              currentTrack?.id === previewTrack.id &&
+                              Number(currentTrack?.clipStartSec || 0) === Number(start) &&
+                              Number(currentTrack?.clipEndSec || 0) === Number(end)
+                            if (samePreviewTrack && isPlaying) {
+                              togglePlay()
+                              return
+                            }
+                            play(previewTrack, [previewTrack])
+                          }}
+                          className="w-9 h-9 rounded-full bg-[#202226] hover:bg-[#2a2f38] text-white flex items-center justify-center transition-transform active:scale-95"
+                          title="Reproducir / Pausar"
+                        >
+                          <Icon name={currentTrack?.id === `clip-preview:${song.id}` && isPlaying ? 'pause' : 'play_arrow'} className="text-[22px]" />
+                        </button>
+                        <button
+                          onClick={() =>
+                            setMixClipDrafts((prev) => ({
+                              ...prev,
+                              [song.id]: { ...draft, selected: false },
+                            }))
+                          }
+                          className="w-8 h-8 rounded-full theme-chip-ghost flex items-center justify-center"
+                          title="Eliminar del recorte"
+                        >
+                          <Icon name="delete" className="text-[16px] text-red-400" />
+                        </button>
+                      </div>
+                      <div className="ml-8 mt-2 mb-1 rounded-xl  border border-amber-500/60 bg-amber-500/10' p-2.5">
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            setMixClipDrafts((prev) => ({
+                              ...prev,
+                              [song.id]: { ...draft, expanded: !draft.expanded },
+                            }))
+                          }}
+                          className="w-full text-left flex items-center justify-between theme-pressable rounded-lg px-2 py-2"
+                        >
+                          <span className="text-xs font-semibold">Recortar esta canción</span>
+                          <Icon name={draft.expanded ? 'expand_less' : 'expand_more'} className="text-gray-300" />
+                        </button>
+                        {draft.expanded && (
+                          <div className="pt-2">
+                            <div className="flex items-center gap-2 mb-2">
+                              <input
+                                type="checkbox"
+                                checked={draft.selected}
+                                onChange={(e) =>
+                                  setMixClipDrafts((prev) => ({
+                                    ...prev,
+                                    [song.id]: { ...draft, selected: e.target.checked },
+                                  }))
+                                }
+                                className="accent-xtreme-green"
+                              />
+                              <span className="text-xs text-gray-300">Incluir en recorte</span>
+                            </div>
+                            <label className="block text-[11px] text-gray-300 mb-1">Inicio {formatSec(start)}</label>
+                            <input
+                              type="range"
+                              min={0}
+                              max={duration}
+                              value={start}
+                              step="any"
+                              onChange={(e) => {
                                 const s = Number(e.target.value || 0)
                                 setMixClipDrafts((prev) => ({ ...prev, [song.id]: { ...draft, startSec: s, endSec: draft.endSec } }))
                                 if (currentTrack?.id === `clip-preview:${song.id}`) {
@@ -2348,18 +2457,17 @@ export default function Library() {
                                   seekActiveClipPreviewBoundary(`clip-preview:${song.id}`, s)
                                 }
                               }
-                            }
-                            className="w-full accent-xtreme-green mb-2"
-                          />
-                          <label className="block text-[11px] text-gray-300 mb-1">Fin {formatSec(end)}</label>
-                          <input
-                            type="range"
-                            min={0}
-                            max={duration}
-                            value={end}
-                            step="any"
-                            onChange={(e) =>
-                              {
+                              }
+                              className="w-full accent-xtreme-green mb-2"
+                            />
+                            <label className="block text-[11px] text-gray-300 mb-1">Fin {formatSec(end)}</label>
+                            <input
+                              type="range"
+                              min={0}
+                              max={duration}
+                              value={end}
+                              step="any"
+                              onChange={(e) => {
                                 const nextEnd = Number(e.target.value || duration)
                                 setMixClipDrafts((prev) => ({ ...prev, [song.id]: { ...draft, startSec: draft.startSec, endSec: nextEnd } }))
                                 if (currentTrack?.id === `clip-preview:${song.id}`) {
@@ -2367,169 +2475,169 @@ export default function Library() {
                                   seekActiveClipPreviewBoundary(`clip-preview:${song.id}`, Math.max(0, nextEnd - 0.01))
                                 }
                               }
-                            }
-                            className="w-full accent-xtreme-blue"
-                          />
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
-          </div>
-        )}
-
-        {isMixCollection && relatedClipMixes.length > 0 && (
-          <div className="px-4 mt-1 mb-3">
-            <h3 className="text-sm font-bold uppercase tracking-wider text-gray-400 mb-2">Recortes</h3>
-            <div className="space-y-1 list-end-safe">
-              {relatedClipMixes.map((clipMix) => {
-                const clipTracks = getTracksForMixPlayback(clipMix)
-                const hasOutOfMixTracks = (clipMix.tracks || []).some((track) => {
-                  const clipTrackIds = [String(track.id || ''), String(track.ytId || '')].filter(Boolean)
-                  if (!clipTrackIds.length) return false
-                  return !clipTrackIds.some((id) => baseMixTrackIds.has(id))
-                })
-                return (
-                  <div
-                    key={`clipmix:${clipMix.id}`}
-                    className={`rounded-xl theme-pressable ${hasOutOfMixTracks ? 'border border-amber-500/60 bg-amber-500/10' : ''}`}
-                  >
-                    <div className="flex items-center gap-3 p-3">
-                      <button
-                        onClick={() => openSavedMixCollection(clipMix)}
-                        className="w-11 h-11 rounded-lg theme-soft flex items-center justify-center"
-                      >
-                        <Icon name="content_cut" className="text-xtreme-green" />
-                      </button>
-                      <button onClick={() => openSavedMixCollection(clipMix)} className="flex-1 min-w-0 text-left">
-                        <p className="font-semibold truncate">{clipMix.name}</p>
-                        <p className="text-xs text-gray-400">{clipTracks.length} canciones</p>
-                        {hasOutOfMixTracks && (
-                          <p className="text-[11px] text-amber-300 mt-1">Incluye canciones fuera del mix</p>
+                              }
+                              className="w-full accent-xtreme-blue"
+                            />
+                          </div>
                         )}
-                      </button>
-                      <button
-                        onClick={() => loadSavedMix(clipMix)}
-                        className="w-11 h-11 rounded-full bg-[#202226] hover:bg-[#2a2f38] text-white flex items-center justify-center transition-transform active:scale-95"
-                      >
-                        <Icon name="play_arrow" className="text-[30px]" />
-                      </button>
+                      </div>
                     </div>
-                  </div>
-                )
-              })}
-            </div>
-          </div>
-        )}
-        {isMixCollection && outOfMixTracksSection.length > 0 && (
-          <div className="px-4 mt-1 mb-3">
-            <h3 className="text-sm font-bold uppercase tracking-wider text-amber-300 mb-2">Fuera del Mix</h3>
-            <div className="space-y-1 list-end-safe">
-              {outOfMixTracksSection.map((track) => (
-                <div
-                  key={track.key}
-                  className="w-full rounded-xl border border-amber-500/70 bg-amber-500/10 theme-pressable text-left"
-                >
-                  <div className="p-3 flex items-center gap-2">
-                    <div className="w-7 h-7 rounded-full border border-amber-400/70 bg-amber-500/15 flex items-center justify-center shrink-0">
-                      <Icon name="warning_amber" className="text-[16px] text-amber-300" />
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <p className="text-sm font-semibold truncate">{track.title}</p>
-                      <p className="text-xs text-gray-400 truncate">
-                        {track.channel}
-                        {track.durationRaw ? ` · ${track.durationRaw}` : ''}
-                        {Number.isFinite(track.clipEndSec as number)
-                          ? ` · Recorte ${formatSec(track.clipStartSec || 0)}-${formatSec(track.clipEndSec as number)}`
-                          : ''}
-                        {' · '}
-                        {track.fromMix}
-                      </p>
-                    </div>
-                    <button
-                      onClick={() => play(track.playableTrack, [track.playableTrack])}
-                      className="w-9 h-9 rounded-full bg-[#202226] hover:bg-[#2a2f38] text-white flex items-center justify-center transition-transform active:scale-95"
-                      title="Reproducir completa"
-                    >
-                      <Icon name="play_arrow" className="text-[22px]" />
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-        {canClipCurrentMix && mixClipOpen && (
-          <div className="px-4 mt-2 mb-4">
-            <div className="rounded-2xl theme-surface border border-white/10 p-3">
-              <div className="flex items-center justify-between mb-2">
-                <p className="text-xs text-gray-400">Transición (Crossfade)</p>
-                <button
-                  onClick={() => setMixClipOpen(false)}
-                  className="w-8 h-8 rounded-full theme-chip-ghost flex items-center justify-center"
-                  title="Cerrar recorte"
-                >
-                  <Icon name="close" className="text-[16px]" />
-                </button>
+                  )
+                })}
               </div>
-              <div className="flex flex-wrap gap-2 mt-2 mb-3">
-                {[5, 10, 15, 20, 25, 30, 40].map((sec) => (
-                  <button
-                    key={sec}
-                    onClick={() => setMixClipCrossfadeSec(sec)}
-                    className={`px-3 py-1.5 rounded-full text-xs font-bold ${mixClipCrossfadeSec === sec ? 'theme-chip-active' : 'theme-chip-ghost'}`}
+            </div>
+          )}
+
+          {isMixCollection && relatedClipMixes.length > 0 && (
+            <div className="px-4 mt-1 mb-3">
+              <h3 className="text-sm font-bold uppercase tracking-wider text-gray-400 mb-2">Recortes</h3>
+              <div className="space-y-1 list-end-safe">
+                {relatedClipMixes.map((clipMix) => {
+                  const clipTracks = getTracksForMixPlayback(clipMix)
+                  const hasOutOfMixTracks = (clipMix.tracks || []).some((track) => {
+                    const clipTrackIds = [String(track.id || ''), String(track.ytId || '')].filter(Boolean)
+                    if (!clipTrackIds.length) return false
+                    return !clipTrackIds.some((id) => baseMixTrackIds.has(id))
+                  })
+                  return (
+                    <div
+                      key={`clipmix:${clipMix.id}`}
+                      className={`rounded-xl theme-pressable ${hasOutOfMixTracks ? 'border border-amber-500/60 bg-amber-500/10' : ''}`}
+                    >
+                      <div className="flex items-center gap-3 p-3">
+                        <button
+                          onClick={() => openSavedMixCollection(clipMix)}
+                          className="w-11 h-11 rounded-lg theme-soft flex items-center justify-center"
+                        >
+                          <Icon name="content_cut" className="text-xtreme-green" />
+                        </button>
+                        <button onClick={() => openSavedMixCollection(clipMix)} className="flex-1 min-w-0 text-left">
+                          <p className="font-semibold truncate">{clipMix.name}</p>
+                          <p className="text-xs text-gray-400">{clipTracks.length} canciones</p>
+                          {hasOutOfMixTracks && (
+                            <p className="text-[11px] text-amber-300 mt-1">Incluye canciones fuera del mix</p>
+                          )}
+                        </button>
+                        <button
+                          onClick={() => loadSavedMix(clipMix)}
+                          className="w-11 h-11 rounded-full bg-[#202226] hover:bg-[#2a2f38] text-white flex items-center justify-center transition-transform active:scale-95"
+                        >
+                          <Icon name="play_arrow" className="text-[30px]" />
+                        </button>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
+          )}
+          {isMixCollection && outOfMixTracksSection.length > 0 && (
+            <div className="px-4 mt-1 mb-3">
+              <h3 className="text-sm font-bold uppercase tracking-wider text-amber-300 mb-2">Fuera del Mix</h3>
+              <div className="space-y-1 list-end-safe">
+                {outOfMixTracksSection.map((track) => (
+                  <div
+                    key={track.key}
+                    className="w-full rounded-xl border border-amber-500/70 bg-amber-500/10 theme-pressable text-left"
                   >
-                    {sec}s
-                  </button>
+                    <div className="p-3 flex items-center gap-2">
+                      <div className="w-7 h-7 rounded-full border border-amber-400/70 bg-amber-500/15 flex items-center justify-center shrink-0">
+                        <Icon name="warning_amber" className="text-[16px] text-amber-300" />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <p className="text-sm font-semibold truncate">{track.title}</p>
+                        <p className="text-xs text-gray-400 truncate">
+                          {track.channel}
+                          {track.durationRaw ? ` · ${track.durationRaw}` : ''}
+                          {Number.isFinite(track.clipEndSec as number)
+                            ? ` · Recorte ${formatSec(track.clipStartSec || 0)}-${formatSec(track.clipEndSec as number)}`
+                            : ''}
+                          {' · '}
+                          {track.fromMix}
+                        </p>
+                      </div>
+                      <button
+                        onClick={() => play(track.playableTrack, [track.playableTrack])}
+                        className="w-9 h-9 rounded-full bg-[#202226] hover:bg-[#2a2f38] text-white flex items-center justify-center transition-transform active:scale-95"
+                        title="Reproducir completa"
+                      >
+                        <Icon name="play_arrow" className="text-[22px]" />
+                      </button>
+                    </div>
+                  </div>
                 ))}
               </div>
-              <div className="grid grid-cols-2 gap-2 mb-3">
-                <button
-                  onClick={() =>
-                    setMixClipDrafts((prev) => {
-                      const next = { ...prev }
-                      allTracks.forEach((song) => {
-                        const duration = Math.max(MIN_CLIP_SEC + 1, parseDurationSec(song.durationRaw || '0:30'))
-                        const draft = next[song.id] || { selected: true, expanded: false, startSec: 0, endSec: Math.min(30, duration) }
-                        next[song.id] = { ...draft, selected: true }
+            </div>
+          )}
+          {canClipCurrentMix && mixClipOpen && (
+            <div className="px-4 mt-2 mb-4">
+              <div className="rounded-2xl theme-surface border border-white/10 p-3">
+                <div className="flex items-center justify-between mb-2">
+                  <p className="text-xs text-gray-400">Transición (Crossfade)</p>
+                  <button
+                    onClick={() => setMixClipOpen(false)}
+                    className="w-8 h-8 rounded-full theme-chip-ghost flex items-center justify-center"
+                    title="Cerrar recorte"
+                  >
+                    <Icon name="close" className="text-[16px]" />
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-2 mt-2 mb-3">
+                  {[5, 10, 15, 20, 25, 30, 40].map((sec) => (
+                    <button
+                      key={sec}
+                      onClick={() => setMixClipCrossfadeSec(sec)}
+                      className={`px-3 py-1.5 rounded-full text-xs font-bold ${mixClipCrossfadeSec === sec ? 'theme-chip-active' : 'theme-chip-ghost'}`}
+                    >
+                      {sec}s
+                    </button>
+                  ))}
+                </div>
+                <div className="grid grid-cols-2 gap-2 mb-3">
+                  <button
+                    onClick={() =>
+                      setMixClipDrafts((prev) => {
+                        const next = { ...prev }
+                        allTracks.forEach((song) => {
+                          const duration = Math.max(MIN_CLIP_SEC + 1, parseDurationSec(song.durationRaw || '0:30'))
+                          const draft = next[song.id] || { selected: true, expanded: false, startSec: 0, endSec: Math.min(30, duration) }
+                          next[song.id] = { ...draft, selected: true }
+                        })
+                        return next
                       })
-                      return next
-                    })
-                  }
-                  className="h-10 w-full rounded-xl text-sm font-semibold theme-chip-ghost"
-                >
-                  Seleccionar todas
-                </button>
-                <button
-                  onClick={() =>
-                    setMixClipDrafts((prev) => {
-                      const next = { ...prev }
-                      allTracks.forEach((song) => {
-                        const duration = Math.max(MIN_CLIP_SEC + 1, parseDurationSec(song.durationRaw || '0:30'))
-                        const draft = next[song.id] || { selected: true, expanded: false, startSec: 0, endSec: Math.min(30, duration) }
-                        next[song.id] = { ...draft, selected: false }
+                    }
+                    className="h-10 w-full rounded-xl text-sm font-semibold theme-chip-ghost"
+                  >
+                    Seleccionar todas
+                  </button>
+                  <button
+                    onClick={() =>
+                      setMixClipDrafts((prev) => {
+                        const next = { ...prev }
+                        allTracks.forEach((song) => {
+                          const duration = Math.max(MIN_CLIP_SEC + 1, parseDurationSec(song.durationRaw || '0:30'))
+                          const draft = next[song.id] || { selected: true, expanded: false, startSec: 0, endSec: Math.min(30, duration) }
+                          next[song.id] = { ...draft, selected: false }
+                        })
+                        return next
                       })
-                      return next
-                    })
-                  }
-                  className="h-10 w-full rounded-xl text-sm font-semibold theme-chip-ghost"
-                >
-                  Limpiar selección
-                </button>
-              </div>
-              <div className="grid grid-cols-2 gap-2">
-                <button onClick={() => void renderClipPreview()} disabled={mixClipRendering || mixClipSubmitting} className="h-10 w-full rounded-xl text-sm font-semibold btn-base btn-secondary">
-                  {mixClipRendering ? 'Renderizando...' : 'Vista previa'}
-                </button>
-                <button onClick={() => void saveClipAsNewMix()} disabled={mixClipSubmitting || mixClipRendering} className="h-10 w-full rounded-xl text-sm font-semibold btn-base btn-primary">
-                  {mixClipSubmitting ? 'Guardando...' : 'Guardar'}
-                </button>
+                    }
+                    className="h-10 w-full rounded-xl text-sm font-semibold theme-chip-ghost"
+                  >
+                    Limpiar selección
+                  </button>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <button onClick={() => void renderClipPreview()} disabled={mixClipRendering || mixClipSubmitting} className="h-10 w-full rounded-xl text-sm font-semibold btn-base btn-secondary">
+                    {mixClipRendering ? 'Renderizando...' : 'Vista previa'}
+                  </button>
+                  <button onClick={() => void saveClipAsNewMix()} disabled={mixClipSubmitting || mixClipRendering} className="h-10 w-full rounded-xl text-sm font-semibold btn-base btn-primary">
+                    {mixClipSubmitting ? 'Guardando...' : 'Guardar'}
+                  </button>
+                </div>
               </div>
             </div>
-          </div>
-        )}
+          )}
         </div>
 
         {toast && (
@@ -2577,32 +2685,8 @@ export default function Library() {
 
   return (
     <div className="theme-app-bg min-h-screen pb-28">
-      <div className="sticky top-0 liquid-glass z-10 px-4 pt-4 pb-3 flex items-center justify-between">
+      <div className="sticky top-0 liquid-glass z-10 px-4 pt-4 pb-3 flex items-center">
         <h1 className="text-2xl font-bold">Tu Biblioteca</h1>
-        <div className="flex items-center gap-2">
-          <button onClick={() => {
-            setProfileUsername((authUser?.username || '').toLowerCase())
-            setShowProfileEdit(true)
-          }} className="theme-soft theme-pressable px-3 py-1.5 rounded-lg text-xs font-bold">
-            Editar perfil
-          </button>
-          <button
-            onClick={() => {
-              if (isDj) {
-                setUploadTarget('dj_sold')
-                setShowUpload(true)
-                return
-              }
-              setShowUpload(true)
-            }}
-            className="theme-soft theme-pressable px-3 py-1.5 rounded-lg text-xs font-bold"
-          >
-            {isDj ? 'Crear Pista' : 'Subir playlist'}
-          </button>
-          <button onClick={() => setShowCreate(true)} className="text-white">
-            <Icon name="add" className="text-2xl" />
-          </button>
-        </div>
       </div>
 
       <div className="flex space-x-2 px-4 py-3 overflow-x-auto no-scrollbar">
@@ -2628,16 +2712,18 @@ export default function Library() {
           </button>
         ))}
       </div>
-      {filter !== 'Todos' && !['Me Gusta', 'Mixes', 'Compartidas'].includes(filter) && (
-        <div className="px-4 pb-2">
-          <button
-            onClick={openCreateForCurrentFilter}
-            className="w-full h-10 rounded-xl btn-base btn-secondary text-sm font-bold transition-colors"
-          >
-            {getFilterActionLabel()}
-          </button>
-        </div>
-      )}
+      {filter !== 'Todos'
+        && !['Me Gusta', 'Mixes', 'Compartidas'].includes(filter)
+        && !(filter === 'Pistas de DJ' && authUser?.role === 'INSTRUCTOR') && (
+          <div className="px-4 pb-2">
+            <button
+              onClick={openCreateForCurrentFilter}
+              className="w-full h-10 rounded-xl btn-base btn-secondary text-sm font-bold transition-colors"
+            >
+              {getFilterActionLabel()}
+            </button>
+          </div>
+        )}
 
       <div className="px-4 pb-3">
         <div className="flex items-center gap-2">
@@ -2986,8 +3072,8 @@ export default function Library() {
               </button>
             </div>
           ))}
-            <div className={viewMode === 'grid' ? 'grid grid-cols-2 gap-2' : 'space-y-1'}>
-              {uploadedPlaylists.filter((pl) => collectionMatchesQuery(pl.name, pl.tracks)).map((pl) => {
+          <div className={viewMode === 'grid' ? 'grid grid-cols-2 gap-2' : 'space-y-1'}>
+            {uploadedPlaylists.filter((pl) => collectionMatchesQuery(pl.name, pl.tracks)).map((pl) => {
               const visibleTracks = filterTracksByQuery(pl.tracks)
               return (
                 <LongPressPinRow
@@ -3819,232 +3905,232 @@ export default function Library() {
                     .filter((mix) => !mix.isClipMix)
                     .filter((mix) => collectionMatchesQuery(mix.name, getTracksForMixPlayback(mix)))
                     .map((mix) => {
-                    const mixDisplayTracks = getTracksForMixPlayback(mix)
-                    const visibleMixTracks = mixDisplayTracks.filter((track) => trackMatchesQuery(track))
-                    return (
-                      <SortableRow key={mix.id} id={mix.id}>
-                        {({ attributes, listeners }) => (
-                          <LongPressPinRow isPinned={mix.isPinned} onPin={(isPinned) => pinMix(mix.id, isPinned)}>
-                            {viewMode === 'grid' ? (
-                              <div className="w-full rounded-xl p-4 text-left theme-surface theme-pressable min-h-[124px]">
-                                <div className="flex items-start justify-between mb-3">
-                                  <div className="w-12 h-12 rounded-lg theme-soft flex items-center justify-center">
-                                    <Icon name="folder" className="text-xtreme-green text-xl" />
-                                  </div>
-                                  <ActionsDropdown
-                                    open={openActionsMenuId === `mix:${mix.id}`}
-                                    onToggle={() =>
-                                      setOpenActionsMenuId((prev) => (prev === `mix:${mix.id}` ? null : `mix:${mix.id}`))
-                                    }
-                                  >
-                                    <button
-                                      onClick={() => {
-                                        setOpenActionsMenuId(null)
-                                        setShareTarget({ type: 'mix', id: mix.id, name: mix.name })
-                                      }}
-                                      className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
+                      const mixDisplayTracks = getTracksForMixPlayback(mix)
+                      const visibleMixTracks = mixDisplayTracks.filter((track) => trackMatchesQuery(track))
+                      return (
+                        <SortableRow key={mix.id} id={mix.id}>
+                          {({ attributes, listeners }) => (
+                            <LongPressPinRow isPinned={mix.isPinned} onPin={(isPinned) => pinMix(mix.id, isPinned)}>
+                              {viewMode === 'grid' ? (
+                                <div className="w-full rounded-xl p-4 text-left theme-surface theme-pressable min-h-[124px]">
+                                  <div className="flex items-start justify-between mb-3">
+                                    <div className="w-12 h-12 rounded-lg theme-soft flex items-center justify-center">
+                                      <Icon name="folder" className="text-xtreme-green text-xl" />
+                                    </div>
+                                    <ActionsDropdown
+                                      open={openActionsMenuId === `mix:${mix.id}`}
+                                      onToggle={() =>
+                                        setOpenActionsMenuId((prev) => (prev === `mix:${mix.id}` ? null : `mix:${mix.id}`))
+                                      }
                                     >
-                                      <Icon name="send" className="text-xtreme-green" />
-                                      <span>Compartir</span>
-                                    </button>
-                                    <button
-                                      onClick={async () => {
-                                        setOpenActionsMenuId(null)
-                                        const tracks = getTracksForMixPlayback(mix)
-                                        const pending = tracks.filter((track) => !cachedTrackIds[track.id])
-                                        if (!pending.length) return showToast('Mix ya disponible offline')
-                                        try {
-                                          await downloadManyTracksOffline(pending)
-                                          const updates: Record<string, boolean> = {}
-                                          for (const track of pending) {
-                                            // eslint-disable-next-line no-await-in-loop
-                                            updates[track.id] = await isTrackCached(track)
-                                          }
-                                          setCachedTrackIds((prev) => ({ ...prev, ...updates }))
-                                          const completed = pending.every((track) => updates[track.id])
-                                          showToast(completed ? 'Mix disponible offline' : 'Algunas canciones no se descargaron')
-                                        } catch {
-                                          showToast('No se pudo descargar offline')
-                                        }
-                                      }}
-                                      className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
-                                    >
-                                      <Icon name="download" className="text-white" />
-                                      <span>Descargar</span>
-                                    </button>
-                                    {!mix.isClipMix && (
                                       <button
                                         onClick={() => {
                                           setOpenActionsMenuId(null)
-                                          openSavedMixCollection(mix)
-                                          window.setTimeout(() => {
-                                            initMixClipDrafts()
-                                            setMixClipOpen(true)
-                                          }, 0)
+                                          setShareTarget({ type: 'mix', id: mix.id, name: mix.name })
                                         }}
                                         className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
                                       >
-                                        <Icon name="content_cut" className="text-xtreme-green" />
-                                        <span>Recortar</span>
+                                        <Icon name="send" className="text-xtreme-green" />
+                                        <span>Compartir</span>
                                       </button>
-                                    )}
-                                    <button
-                                      onClick={() => {
-                                        setOpenActionsMenuId(null)
-                                        void pinMix(mix.id, !mix.isPinned)
-                                      }}
-                                      className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
-                                    >
-                                      <Icon name={'push_pin'} className={mix.isPinned ? 'text-xtreme-green' : 'text-gray-400'} />
-                                      <span>{mix.isPinned ? 'Desfijar' : 'Fijar'}</span>
-                                    </button>
-                                    <button
-                                      onClick={async () => {
-                                        setOpenActionsMenuId(null)
-                                        const token = useAuthStore.getState().token
-                                        const res = await fetch(getApiUrl(`/mixer/${mix.id}`), {
-                                          method: 'DELETE',
-                                          headers: { Authorization: `Bearer ${token}` },
-                                        })
-                                        if (!res.ok) return showToast('No se pudo eliminar mix')
-                                        setSavedMixes((prev) => prev.filter((m) => m.id !== mix.id))
-                                        showToast('Mix eliminado')
-                                      }}
-                                      className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable text-red-300 flex items-center gap-2"
-                                    >
-                                      <Icon name="delete_outline" className="text-red-300" />
-                                      <span>Eliminar</span>
-                                    </button>
-                                  </ActionsDropdown>
-                                </div>
-                                <button
-                                  onClick={(e) => e.stopPropagation()}
-                                  className="mb-2 text-gray-400 hover:text-white touch-manipulation"
-                                  title="Ordenar carpeta"
-                                  {...attributes}
-                                  {...listeners}
-                                >
-                                  <Icon name="drag_indicator" className="text-lg" />
-                                </button>
-                                <button onClick={() => openSavedMixCollection(mix)} className="w-full text-left">
-                                  <p className="font-semibold truncate">{mix.name}</p>
-                                  <p className="text-xs text-gray-400">{visibleMixTracks.length} canciones</p>
-                                </button>
-                              </div>
-                            ) : (
-                              <div className="rounded-xl theme-pressable mb-1">
-                                <div className="flex items-center gap-3 p-3">
-                                  <button
-                                    onClick={() => openSavedMixCollection(mix)}
-                                    className="w-11 h-11 rounded-lg theme-soft flex items-center justify-center"
-                                  >
-                                    <Icon name="library_music" className="text-xtreme-green" />
-                                  </button>
-                                  <button onClick={() => openSavedMixCollection(mix)} className="flex-1 min-w-0 text-left">
-                                    <p className="font-semibold truncate flex items-center gap-1">
-                                      {mix.isClipMix && <Icon name="content_cut" className="text-sm text-xtreme-green" />}
-                                      <span className="truncate">{mix.name}</span>
-                                    </p>
-                                    <p className="text-xs text-gray-400">{visibleMixTracks.length} canciones</p>
-                                  </button>
+                                      <button
+                                        onClick={async () => {
+                                          setOpenActionsMenuId(null)
+                                          const tracks = getTracksForMixPlayback(mix)
+                                          const pending = tracks.filter((track) => !cachedTrackIds[track.id])
+                                          if (!pending.length) return showToast('Mix ya disponible offline')
+                                          try {
+                                            await downloadManyTracksOffline(pending)
+                                            const updates: Record<string, boolean> = {}
+                                            for (const track of pending) {
+                                              // eslint-disable-next-line no-await-in-loop
+                                              updates[track.id] = await isTrackCached(track)
+                                            }
+                                            setCachedTrackIds((prev) => ({ ...prev, ...updates }))
+                                            const completed = pending.every((track) => updates[track.id])
+                                            showToast(completed ? 'Mix disponible offline' : 'Algunas canciones no se descargaron')
+                                          } catch {
+                                            showToast('No se pudo descargar offline')
+                                          }
+                                        }}
+                                        className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
+                                      >
+                                        <Icon name="download" className="text-white" />
+                                        <span>Descargar</span>
+                                      </button>
+                                      {!mix.isClipMix && (
+                                        <button
+                                          onClick={() => {
+                                            setOpenActionsMenuId(null)
+                                            openSavedMixCollection(mix)
+                                            window.setTimeout(() => {
+                                              initMixClipDrafts()
+                                              setMixClipOpen(true)
+                                            }, 0)
+                                          }}
+                                          className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
+                                        >
+                                          <Icon name="content_cut" className="text-xtreme-green" />
+                                          <span>Recortar</span>
+                                        </button>
+                                      )}
+                                      <button
+                                        onClick={() => {
+                                          setOpenActionsMenuId(null)
+                                          void pinMix(mix.id, !mix.isPinned)
+                                        }}
+                                        className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
+                                      >
+                                        <Icon name={'push_pin'} className={mix.isPinned ? 'text-xtreme-green' : 'text-gray-400'} />
+                                        <span>{mix.isPinned ? 'Desfijar' : 'Fijar'}</span>
+                                      </button>
+                                      <button
+                                        onClick={async () => {
+                                          setOpenActionsMenuId(null)
+                                          const token = useAuthStore.getState().token
+                                          const res = await fetch(getApiUrl(`/mixer/${mix.id}`), {
+                                            method: 'DELETE',
+                                            headers: { Authorization: `Bearer ${token}` },
+                                          })
+                                          if (!res.ok) return showToast('No se pudo eliminar mix')
+                                          setSavedMixes((prev) => prev.filter((m) => m.id !== mix.id))
+                                          showToast('Mix eliminado')
+                                        }}
+                                        className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable text-red-300 flex items-center gap-2"
+                                      >
+                                        <Icon name="delete_outline" className="text-red-300" />
+                                        <span>Eliminar</span>
+                                      </button>
+                                    </ActionsDropdown>
+                                  </div>
                                   <button
                                     onClick={(e) => e.stopPropagation()}
-                                    className="text-gray-500 hover:text-white touch-manipulation"
+                                    className="mb-2 text-gray-400 hover:text-white touch-manipulation"
                                     title="Ordenar carpeta"
                                     {...attributes}
                                     {...listeners}
                                   >
                                     <Icon name="drag_indicator" className="text-lg" />
                                   </button>
-                                  <button
-                                    onClick={() => loadSavedMix(mix)}
-                                    className="w-11 h-11 rounded-full bg-[#202226] hover:bg-[#2a2f38] text-white flex items-center justify-center transition-transform active:scale-95"
-                                  >
-                                    <Icon name="play_arrow" className="text-[30px]" />
+                                  <button onClick={() => openSavedMixCollection(mix)} className="w-full text-left">
+                                    <p className="font-semibold truncate">{mix.name}</p>
+                                    <p className="text-xs text-gray-400">{visibleMixTracks.length} canciones</p>
                                   </button>
-                                  <ActionsDropdown
-                                    open={openActionsMenuId === `mix:${mix.id}`}
-                                    onToggle={() =>
-                                      setOpenActionsMenuId((prev) => (prev === `mix:${mix.id}` ? null : `mix:${mix.id}`))
-                                    }
-                                  >
+                                </div>
+                              ) : (
+                                <div className="rounded-xl theme-pressable mb-1">
+                                  <div className="flex items-center gap-3 p-3">
                                     <button
-                                      onClick={() => {
-                                        setOpenActionsMenuId(null)
-                                        setShareTarget({ type: 'mix', id: mix.id, name: mix.name })
-                                      }}
-                                      className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
+                                      onClick={() => openSavedMixCollection(mix)}
+                                      className="w-11 h-11 rounded-lg theme-soft flex items-center justify-center"
                                     >
-                                      <Icon name="send" className="text-xtreme-green" />
-                                      <span>Compartir</span>
+                                      <Icon name="library_music" className="text-xtreme-green" />
+                                    </button>
+                                    <button onClick={() => openSavedMixCollection(mix)} className="flex-1 min-w-0 text-left">
+                                      <p className="font-semibold truncate flex items-center gap-1">
+                                        {mix.isClipMix && <Icon name="content_cut" className="text-sm text-xtreme-green" />}
+                                        <span className="truncate">{mix.name}</span>
+                                      </p>
+                                      <p className="text-xs text-gray-400">{visibleMixTracks.length} canciones</p>
                                     </button>
                                     <button
-                                      onClick={async () => {
-                                        setOpenActionsMenuId(null)
-                                        const tracks = getTracksForMixPlayback(mix)
-                                        const pending = tracks.filter((track) => !cachedTrackIds[track.id])
-                                        if (!pending.length) return showToast('Mix ya disponible offline')
-                                        try {
-                                          await downloadManyTracksOffline(pending)
-                                          const updates: Record<string, boolean> = {}
-                                          for (const track of pending) {
-                                            // eslint-disable-next-line no-await-in-loop
-                                            updates[track.id] = await isTrackCached(track)
-                                          }
-                                          setCachedTrackIds((prev) => ({ ...prev, ...updates }))
-                                          const completed = pending.every((track) => updates[track.id])
-                                          showToast(completed ? 'Mix disponible offline' : 'Algunas canciones no se descargaron')
-                                        } catch {
-                                          showToast('No se pudo descargar offline')
-                                        }
-                                      }}
-                                      className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
+                                      onClick={(e) => e.stopPropagation()}
+                                      className="text-gray-500 hover:text-white touch-manipulation"
+                                      title="Ordenar carpeta"
+                                      {...attributes}
+                                      {...listeners}
                                     >
-                                      <Icon name="download" className="text-white" />
-                                      <span>Descargar</span>
+                                      <Icon name="drag_indicator" className="text-lg" />
                                     </button>
-                                    {!mix.isClipMix && (
+                                    <button
+                                      onClick={() => loadSavedMix(mix)}
+                                      className="w-11 h-11 rounded-full bg-[#202226] hover:bg-[#2a2f38] text-white flex items-center justify-center transition-transform active:scale-95"
+                                    >
+                                      <Icon name="play_arrow" className="text-[30px]" />
+                                    </button>
+                                    <ActionsDropdown
+                                      open={openActionsMenuId === `mix:${mix.id}`}
+                                      onToggle={() =>
+                                        setOpenActionsMenuId((prev) => (prev === `mix:${mix.id}` ? null : `mix:${mix.id}`))
+                                      }
+                                    >
                                       <button
                                         onClick={() => {
                                           setOpenActionsMenuId(null)
-                                          openSavedMixCollection(mix)
-                                          window.setTimeout(() => {
-                                            initMixClipDrafts()
-                                            setMixClipOpen(true)
-                                          }, 0)
+                                          setShareTarget({ type: 'mix', id: mix.id, name: mix.name })
                                         }}
                                         className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
                                       >
-                                        <Icon name="content_cut" className="text-xtreme-green" />
-                                        <span>Recortar</span>
+                                        <Icon name="send" className="text-xtreme-green" />
+                                        <span>Compartir</span>
                                       </button>
-                                    )}
-                                    <button
-                                      onClick={() => {
-                                        setOpenActionsMenuId(null)
-                                        void pinMix(mix.id, !mix.isPinned)
-                                      }}
-                                      className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
-                                    >
-                                      <Icon name={'push_pin'} className={mix.isPinned ? 'text-xtreme-green' : 'text-gray-400'} />
-                                      <span>{mix.isPinned ? 'Desfijar' : 'Fijar'}</span>
-                                    </button>
-                                    <button
-                                      onClick={() => void deleteSavedMix(mix.id)}
-                                      className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable text-red-300 flex items-center gap-2"
-                                    >
-                                      <Icon name="delete_outline" className="text-red-300" />
-                                      <span>Eliminar</span>
-                                    </button>
-                                  </ActionsDropdown>
+                                      <button
+                                        onClick={async () => {
+                                          setOpenActionsMenuId(null)
+                                          const tracks = getTracksForMixPlayback(mix)
+                                          const pending = tracks.filter((track) => !cachedTrackIds[track.id])
+                                          if (!pending.length) return showToast('Mix ya disponible offline')
+                                          try {
+                                            await downloadManyTracksOffline(pending)
+                                            const updates: Record<string, boolean> = {}
+                                            for (const track of pending) {
+                                              // eslint-disable-next-line no-await-in-loop
+                                              updates[track.id] = await isTrackCached(track)
+                                            }
+                                            setCachedTrackIds((prev) => ({ ...prev, ...updates }))
+                                            const completed = pending.every((track) => updates[track.id])
+                                            showToast(completed ? 'Mix disponible offline' : 'Algunas canciones no se descargaron')
+                                          } catch {
+                                            showToast('No se pudo descargar offline')
+                                          }
+                                        }}
+                                        className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
+                                      >
+                                        <Icon name="download" className="text-white" />
+                                        <span>Descargar</span>
+                                      </button>
+                                      {!mix.isClipMix && (
+                                        <button
+                                          onClick={() => {
+                                            setOpenActionsMenuId(null)
+                                            openSavedMixCollection(mix)
+                                            window.setTimeout(() => {
+                                              initMixClipDrafts()
+                                              setMixClipOpen(true)
+                                            }, 0)
+                                          }}
+                                          className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
+                                        >
+                                          <Icon name="content_cut" className="text-xtreme-green" />
+                                          <span>Recortar</span>
+                                        </button>
+                                      )}
+                                      <button
+                                        onClick={() => {
+                                          setOpenActionsMenuId(null)
+                                          void pinMix(mix.id, !mix.isPinned)
+                                        }}
+                                        className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
+                                      >
+                                        <Icon name={'push_pin'} className={mix.isPinned ? 'text-xtreme-green' : 'text-gray-400'} />
+                                        <span>{mix.isPinned ? 'Desfijar' : 'Fijar'}</span>
+                                      </button>
+                                      <button
+                                        onClick={() => void deleteSavedMix(mix.id)}
+                                        className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable text-red-300 flex items-center gap-2"
+                                      >
+                                        <Icon name="delete_outline" className="text-red-300" />
+                                        <span>Eliminar</span>
+                                      </button>
+                                    </ActionsDropdown>
+                                  </div>
                                 </div>
-                              </div>
-                            )}
-                          </LongPressPinRow>
-                        )}
-                      </SortableRow>
-                    )
-                  })}
+                              )}
+                            </LongPressPinRow>
+                          )}
+                        </SortableRow>
+                      )
+                    })}
                 </div>
               </SortableContext>
             </DndContext>
@@ -4366,9 +4452,12 @@ export default function Library() {
       )}
 
       {showProfileEdit && (
-        <div className="fixed inset-0 z-[130] flex flex-col justify-end">
+        <div className="fixed inset-0 z-[200] flex flex-col justify-end">
           <div className="absolute inset-0 bg-black/60" onClick={() => setShowProfileEdit(false)} />
-          <div className="relative liquid-glass-strong rounded-t-2xl mb-[calc(max(env(safe-area-inset-bottom),8px)+66px)] p-5 pb-[calc(max(env(safe-area-inset-bottom),12px)+24px)] max-h-[calc(100dvh-140px)] overflow-y-auto no-scrollbar overscroll-contain">
+          <div
+            className="relative liquid-glass-strong rounded-t-2xl p-5 pb-[calc(max(env(safe-area-inset-bottom),10px)+65px)] max-h-[calc(100dvh-140px)] overflow-y-auto no-scrollbar overscroll-contain"
+            style={{ marginBottom: hasMiniPlayer ? 'calc(max(env(safe-area-inset-bottom),0px) + 65px)' : 'max(env(safe-area-inset-bottom), 0px)' }}
+          >
             <h3 className="font-bold text-lg mb-1">Editar perfil</h3>
             <p className="text-xs text-gray-400 mb-4">Usuario: {authUser?.name} {authUser?.lastName}</p>
             <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Rol</label>
@@ -4400,7 +4489,10 @@ export default function Library() {
               setDjShareUsers([])
             }}
           />
-          <div className="relative liquid-glass-strong rounded-t-2xl p-5 pb-[calc(max(env(safe-area-inset-bottom),12px)+76px)] max-h-[70vh] overflow-y-auto no-scrollbar overscroll-contain">
+          <div
+            className="relative liquid-glass-strong rounded-t-2xl p-5 pb-[calc(max(env(safe-area-inset-bottom),10px)+65px)] max-h-[70vh] overflow-y-auto no-scrollbar overscroll-contain"
+            style={{ marginBottom: hasMiniPlayer ? 'calc(max(env(safe-area-inset-bottom),0px) + 65px)' : 'max(env(safe-area-inset-bottom), 0px)' }}
+          >
             <h3 className="font-bold text-lg mb-1">Aprobaciones de "{djSharePanel.playlistName}"</h3>
             <p className="text-xs text-gray-400 mb-3">Aprueba con check para permitir reproducción al instructor.</p>
             {djSharePanelLoading ? (
@@ -4464,7 +4556,7 @@ export default function Library() {
       )}
 
       {shareTarget && (
-        <div className="fixed inset-0 z-[130] flex flex-col justify-end">
+        <div className="fixed inset-0 z-[220] flex flex-col justify-end">
           <div
             className="absolute inset-0 bg-black/70"
             onClick={() => {
@@ -4472,7 +4564,10 @@ export default function Library() {
               setShareUserQuery('')
             }}
           />
-          <div className="relative liquid-glass-strong rounded-t-2xl mb-[calc(max(env(safe-area-inset-bottom),8px)+66px)] p-5 pb-[calc(max(env(safe-area-inset-bottom),12px)+24px)] max-h-[calc(100dvh-140px)] overflow-y-auto no-scrollbar overscroll-contain">
+          <div
+            className="relative liquid-glass-strong rounded-t-2xl p-5 pb-[calc(max(env(safe-area-inset-bottom),10px)+65px)] max-h-[calc(100dvh-140px)] overflow-y-auto no-scrollbar overscroll-contain"
+            style={{ marginBottom: hasMiniPlayer ? 'calc(max(env(safe-area-inset-bottom),0px) + 65px)' : 'max(env(safe-area-inset-bottom), 0px)' }}
+          >
             <h3 className="font-bold text-lg mb-1">Compartir "{shareTarget.name}"</h3>
             <p className="text-xs text-gray-400 mb-3">Busca un usuario y selecciónalo para enviar de una vez.</p>
             <div className="mb-4 h-11 rounded-xl bg-[#1d2230]/70 border border-white/10 px-3 flex items-center gap-2">
@@ -4502,6 +4597,7 @@ export default function Library() {
                 <Icon name="send" className="text-xtreme-green" />
               </button>
             ))}
+            <div className="h-10" />
             {!shareUserQuery.trim() && <p className="text-sm text-gray-500">Escribe para buscar usuarios.</p>}
             {shareUserQuery.trim() && filteredShareUsers.length === 0 && <p className="text-sm text-gray-500">No hay coincidencias.</p>}
           </div>

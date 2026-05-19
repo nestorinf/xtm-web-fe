@@ -26,6 +26,7 @@ const parseDuration = (raw?: string): number => {
 const CROSSFADE_TOLERANCE_SEC = 4
 const MIN_EFFECTIVE_CROSSFADE_SEC = 0.35
 const CROSSFADE_START_HEADROOM_SEC = 0.45
+const IOS_BACKGROUND_HANDOFF_SEC = 1.15
 const CROSSFADER_STORAGE_KEY = 'xtreme_player_crossfade_sec_v1'
 
 const readStoredCrossfadeSec = () => {
@@ -55,6 +56,17 @@ const isIOSStandaloneMode = () => {
   const standalone = !!((navigator as Navigator & { standalone?: boolean }).standalone || window.matchMedia?.('(display-mode: standalone)').matches)
   return (iOSByUA || iPadOSDesktopUA) && standalone
 }
+
+const isIOSDevice = () => {
+  if (typeof navigator === 'undefined') return false
+  const ua = navigator.userAgent || ''
+  const iOSByUA = /iPad|iPhone|iPod/i.test(ua)
+  const iPadOSDesktopUA = navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1
+  return iOSByUA || iPadOSDesktopUA
+}
+
+const isIOSBackgroundPlayback = () =>
+  isIOSDevice() && typeof document !== 'undefined' && document.hidden
 
 const getClipStartSec = (track?: Track | null): number =>
   Number.isFinite(track?.clipStartSec) ? Math.max(0, Number(track?.clipStartSec)) : 0
@@ -161,10 +173,22 @@ const assignAudioSource = async (engine: 'A' | 'B', track: Track) => {
 
   const streamUrl = getTrackStreamUrl(track)
   let cachedObjectUrl: string | null = null
+  const isBackground = typeof document !== 'undefined' && document.hidden
+  const isOffline = typeof navigator !== 'undefined' && !navigator.onLine
+  const preferDirectInIosBackground =
+    isIOSDevice() &&
+    isBackground &&
+    !isOffline &&
+    isYouTubeLikeUrl(track.url) &&
+    !isProtectedMixerRenderSource(streamUrl)
 
   // Always fetch as blob for rendered/preview mixer sources and YouTube API streams.
   // This avoids passing backend JSON errors directly to <audio>, which triggers format errors.
-  if (isProtectedMixerRenderSource(streamUrl) || isYouTubeLikeUrl(track.url)) {
+  if (preferDirectInIosBackground) {
+    // iOS lockscreen/background can stall or become silent when swapping to fresh blob URLs.
+    // Keep direct stream source for seamless next-track audio while device is locked.
+    cachedObjectUrl = null
+  } else if (isProtectedMixerRenderSource(streamUrl) || isYouTubeLikeUrl(track.url)) {
     try {
       // Prefer already cached/local blob to avoid re-requesting stream on every preview iteration.
       cachedObjectUrl = await getCachedTrackObjectUrl(track)
@@ -323,6 +347,27 @@ const waitForAudibleStart = (audio: HTMLAudioElement, timeoutMs = 4500) =>
     audio.addEventListener('error', onError, { once: true })
   })
 
+const setMediaSessionPlaybackState = (isPlaying: boolean) => {
+  if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return
+  try {
+    navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused'
+  } catch {}
+}
+
+const setMediaSessionPositionState = (position: number, duration: number, playbackRate = 1) => {
+  if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return
+  const safeDuration = Number.isFinite(duration) && duration > 0 ? duration : 0
+  if (safeDuration <= 0) return
+  const safePosition = Math.max(0, Math.min(position, safeDuration))
+  try {
+    navigator.mediaSession.setPositionState({
+      duration: safeDuration,
+      position: safePosition,
+      playbackRate: Number.isFinite(playbackRate) && playbackRate > 0 ? playbackRate : 1,
+    })
+  } catch {}
+}
+
 const setNowPlayingMetadata = (track: Track | null) => {
   if (!track || typeof navigator === 'undefined' || !('mediaSession' in navigator) || typeof window === 'undefined') return
   try {
@@ -341,13 +386,61 @@ const setNowPlayingMetadata = (track: Track | null) => {
       artwork,
     })
 
-    navigator.mediaSession.setActionHandler('previoustrack', () => getStore().prev())
-    navigator.mediaSession.setActionHandler('nexttrack', () => getStore().next())
-    navigator.mediaSession.setActionHandler('play', () => getStore().togglePlay())
-    navigator.mediaSession.setActionHandler('pause', () => getStore().togglePlay())
+    const safeSetHandler = (action: MediaSessionAction, handler: MediaSessionActionHandler | null) => {
+      try {
+        navigator.mediaSession.setActionHandler(action, handler)
+      } catch {}
+    }
+
+    safeSetHandler('previoustrack', () => getStore().prev())
+    safeSetHandler('nexttrack', () => getStore().next())
+    // iOS tends to show ±10s controls if seek handlers are present/implicit.
+    // Null them so lock screen prefers previous/next track controls.
+    safeSetHandler('seekbackward', null)
+    safeSetHandler('seekforward', null)
+    safeSetHandler('seekto', null)
+    safeSetHandler('play', async () => {
+      const active = getActive()
+      if (!active.paused) return
+      try {
+        await active.play()
+        getStore().setIsPlaying(true)
+      } catch {}
+    })
+    safeSetHandler('pause', () => {
+      const active = getActive()
+      if (active.paused) return
+      active.pause()
+      getStore().setIsPlaying(false)
+    })
   } catch (error) {
     console.error('mediaSession metadata error', error)
   }
+}
+
+const refreshMediaSessionTransportControls = () => {
+  const track = getStore?.().currentTrack || null
+  if (!track || typeof navigator === 'undefined' || !('mediaSession' in navigator)) return
+  // Re-apply handlers after playback starts/resumes.
+  // iOS lockscreen occasionally ignores first registration until there is active audio.
+  setNowPlayingMetadata(track)
+}
+
+const scheduleMediaSessionTransportRefresh = () => {
+  if (typeof window === 'undefined') return
+  if (mediaSessionRefreshTimer) {
+    clearTimeout(mediaSessionRefreshTimer)
+    mediaSessionRefreshTimer = null
+  }
+  const delays = [0, 180, 450, 900, 1500]
+  let idx = 0
+  const tick = () => {
+    refreshMediaSessionTransportControls()
+    idx += 1
+    if (idx >= delays.length) return
+    mediaSessionRefreshTimer = setTimeout(tick, delays[idx]) as unknown as ReturnType<typeof setTimeout>
+  }
+  tick()
 }
 
 let getStore: () => PlayerState
@@ -407,6 +500,10 @@ let recoveryInFlight = false
 let playbackWatchdogTimer: ReturnType<typeof setInterval> | null = null
 let watchdogLastTime = -1
 let watchdogStalledTicks = 0
+let suppressCrossfadeUntil = 0
+let mediaSessionRefreshTimer: ReturnType<typeof setTimeout> | null = null
+let lastPositionStateSyncAt = 0
+let iosBackgroundHandoffInFlight = false
 
 audioA.preload = 'auto'
 audioB.preload = 'auto'
@@ -433,7 +530,6 @@ const initAudioGraph = async () => {
       await audioCtx.resume()
     }
     if (audioCtx.state !== 'running') return
-
     if (!gainNodeA) gainNodeA = audioCtx.createGain()
     if (!gainNodeB) gainNodeB = audioCtx.createGain()
 
@@ -499,6 +595,13 @@ const setEngineVolume = (engine: 'A' | 'B', value: number) => {
   audio.volume = clamped
 }
 
+const ensureEngineAudible = (engine: 'A' | 'B') => {
+  const audio = engine === 'A' ? audioA : audioB
+  // Safari/iOS can occasionally keep playback advancing but with muted output after multiple transitions.
+  audio.muted = false
+  setEngineVolume(engine, 1)
+}
+
 const stopMix = () => {
   mixSessionNonce++
   if (fader !== null) {
@@ -531,6 +634,7 @@ const prepareTrackOnPassive = async (engine: 'A' | 'B', track: Track) => {
 }
 
 const triggerPrefetch = (state: PlayerState) => {
+  if (typeof document !== 'undefined' && document.hidden) return
   if (state.queue.length <= 1) return
 
   const nextIdx = (state.queueIndex + 1) % state.queue.length
@@ -553,6 +657,7 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
   getStore = get
 
   const recoverActivePlayback = async (reason: string) => {
+    if (typeof document !== 'undefined' && document.hidden) return
     const state = get()
     const track = state.currentTrack
     if (!track || !state.isPlaying || recoveryInFlight) return
@@ -595,19 +700,48 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
     const clipEnd = getClipEndSec(track)
     const clipProgress = Math.max(0, audio.currentTime - clipStart)
     state.setProgress(clipProgress)
+    const nowMs = Date.now()
+    if (nowMs - lastPositionStateSyncAt >= 900) {
+      lastPositionStateSyncAt = nowMs
+      setMediaSessionPositionState(clipProgress, state.duration || 0, audio.playbackRate || 1)
+    }
 
     if (clipEnd !== null && audio.currentTime >= clipEnd - 0.05) {
       if (isCrossfadePending || mixStartPromise) return
       if (!isMixing) {
+        reportCompletedPlay(track)
         get().next()
       }
       return
     }
 
+    const audioDuration = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : null
+    const effectiveEnd = clipEnd ?? audioDuration
+    if (
+      isIOSBackgroundPlayback() &&
+      effectiveEnd &&
+      state.queue.length > 1 &&
+      !iosBackgroundHandoffInFlight &&
+      !isCrossfadePending &&
+      !mixStartPromise &&
+      !isMixing
+    ) {
+      const remaining = effectiveEnd - audio.currentTime
+      if (remaining > 0 && remaining <= IOS_BACKGROUND_HANDOFF_SEC) {
+        iosBackgroundHandoffInFlight = true
+        reportCompletedPlay(track)
+        get().next()
+        window.setTimeout(() => {
+          iosBackgroundHandoffInFlight = false
+        }, 1800)
+        return
+      }
+    }
+
     // Trigger crossfade logic
-    if (state.crossfadeSec > 0 && canRunCrossfade() && !isMixing && state.queue.length > 1) {
-      const audioDuration = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : null
-      const effectiveEnd = clipEnd ?? audioDuration
+    const isBackground = typeof document !== 'undefined' && document.hidden
+    const canCrossfadeNow = Date.now() >= suppressCrossfadeUntil
+    if (!isBackground && canCrossfadeNow && state.crossfadeSec > 0 && canRunCrossfade() && !isMixing && state.queue.length > 1) {
       if (!effectiveEnd) return
       const nextTrack = state.queue[(state.queueIndex + 1) % state.queue.length]
       const passiveAudio = getPassive()
@@ -752,6 +886,7 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
     const audio = getActive()
     if (isFinite(audio.duration) && audio.duration > 0) {
       get().setDuration(audio.duration)
+      setMediaSessionPositionState(Math.max(0, audio.currentTime - getClipStartSec(get().currentTrack)), audio.duration, audio.playbackRate || 1)
     }
   }
 
@@ -822,6 +957,7 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
   }
 
   // Wire events
+  const allowAggressiveRecovery = !isIOSDevice()
   audioA.addEventListener('timeupdate', handleTimeUpdate('A'))
   audioB.addEventListener('timeupdate', handleTimeUpdate('B'))
   
@@ -845,33 +981,57 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
   audioA.addEventListener('error', handleAudioError('A'))
   audioB.addEventListener('error', handleAudioError('B'))
   audioA.addEventListener('emptied', () => {
+    if (!allowAggressiveRecovery) return
     if (activeEngine !== 'A') return
+    if (typeof document !== 'undefined' && document.hidden) return
     void recoverActivePlayback('emptied')
   })
   audioB.addEventListener('emptied', () => {
+    if (!allowAggressiveRecovery) return
     if (activeEngine !== 'B') return
+    if (typeof document !== 'undefined' && document.hidden) return
     void recoverActivePlayback('emptied')
   })
   audioA.addEventListener('suspend', () => {
+    if (!allowAggressiveRecovery) return
     if (activeEngine !== 'A') return
+    if (typeof document !== 'undefined' && document.hidden) return
     void recoverActivePlayback('suspend')
   })
   audioB.addEventListener('suspend', () => {
+    if (!allowAggressiveRecovery) return
     if (activeEngine !== 'B') return
+    if (typeof document !== 'undefined' && document.hidden) return
     void recoverActivePlayback('suspend')
   })
 
   if (typeof window !== 'undefined' && typeof document !== 'undefined' && !playbackWatchdogTimer) {
+    const maybeRecoverOnForeground = (reason: string) => {
+      const state = get()
+      if (!state.isPlaying || !state.currentTrack) return
+      const active = getActive()
+      // If audio is already flowing, avoid touching playback to prevent micro-pauses on iOS resume.
+      if (!active.paused) return
+      void recoverActivePlayback(reason)
+    }
+
     const onVisibilityReturn = () => {
-      if (document.hidden) return
-      void recoverActivePlayback('visibility-return')
+      if (document.hidden) {
+        // Only abort if a crossfade is actually running; avoid unnecessary touch on active playback.
+        if (isMixing || isCrossfadePending || mixStartPromise) {
+          stopMix()
+        }
+        return
+      }
+      maybeRecoverOnForeground('visibility-return')
     }
     window.addEventListener('focus', () => {
-      void recoverActivePlayback('window-focus')
+      maybeRecoverOnForeground('window-focus')
     })
     document.addEventListener('visibilitychange', onVisibilityReturn)
 
     playbackWatchdogTimer = setInterval(() => {
+      if (document.hidden) return
       const state = get()
       if (!state.isPlaying || !state.currentTrack) {
         watchdogLastTime = -1
@@ -888,6 +1048,7 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
       }
       watchdogLastTime = now
       if (watchdogStalledTicks >= 3) {
+        if (!allowAggressiveRecovery) return
         watchdogStalledTicks = 0
         void recoverActivePlayback('watchdog-stalled')
       }
@@ -913,7 +1074,10 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
     },
     setProgress: (p) => set({ progress: p }),
     setDuration: (d) => set({ duration: d }),
-    setIsPlaying: (v) => set({ isPlaying: v }),
+    setIsPlaying: (v) => {
+      set({ isPlaying: v })
+      setMediaSessionPlaybackState(v)
+    },
     setBuffering: (v) => set({ isBuffering: v }),
     setExpanded: (v) => set({ isExpanded: v }),
 
@@ -927,13 +1091,18 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
       const requestSeq = ++playRequestSeq
       if (getTrackIdentity(state.currentTrack) === getTrackIdentity(resolvedTrack) && !newQueue) {
         const active = getActive()
+        ensureEngineAudible(activeEngine)
         active.currentTime = 0
         set({ progress: 0, isBuffering: true })
         active.play()
-          .then(() => set({ isPlaying: true }))
+          .then(() => {
+            set({ isPlaying: true })
+            setMediaSessionPlaybackState(true)
+          })
           .catch((error) => {
             console.error('[player] replay failed', error)
             set({ isPlaying: false, isBuffering: false })
+            setMediaSessionPlaybackState(false)
           })
         return
       }
@@ -951,24 +1120,29 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
       hydrateTrackBpm(resolvedTrack)
       
       const active = getActive()
+      ensureEngineAudible(activeEngine)
       // iOS standalone (Add to Home Screen) is stricter: keep play inside user-gesture path.
       if (isIOSStandaloneMode()) {
         const finishSuccess = () => {
           if (requestSeq !== playRequestSeq) return
           set({ isPlaying: true, isBuffering: false })
+          setMediaSessionPlaybackState(true)
+          refreshMediaSessionTransportControls()
+          scheduleMediaSessionTransportRefresh()
           triggerPrefetch(get())
           void cacheTrackInBackground(resolvedTrack).catch(() => {})
         }
         const finishError = () => {
           if (requestSeq === playRequestSeq) {
             set({ isPlaying: false, isBuffering: false })
+            setMediaSessionPlaybackState(false)
           }
         }
 
         try {
           const tryPlayWithPreparedSource = async () => {
             applyClipStartReliably(active, resolvedTrack)
-            setEngineVolume(activeEngine, 1)
+            ensureEngineAudible(activeEngine)
             active.load()
             try {
               active.currentTime = clipStart
@@ -1041,7 +1215,7 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
         .then(() => {
           if (requestSeq !== playRequestSeq) return
           applyClipStartReliably(active, resolvedTrack)
-          setEngineVolume(activeEngine, 1)
+          ensureEngineAudible(activeEngine)
           try {
             active.currentTime = clipStart
           } catch {}
@@ -1050,6 +1224,9 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
         .then(() => {
           if (requestSeq !== playRequestSeq) return
           set({ isPlaying: true })
+          setMediaSessionPlaybackState(true)
+          refreshMediaSessionTransportControls()
+          scheduleMediaSessionTransportRefresh()
           triggerPrefetch(get()) // Prefetch next track right away
         })
         .catch((error) => {
@@ -1067,6 +1244,7 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
           if (!canFallbackToDirectStream) {
             if (requestSeq === playRequestSeq) {
               set({ isPlaying: false, isBuffering: false })
+              setMediaSessionPlaybackState(false)
             }
             return
           }
@@ -1074,6 +1252,7 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
           console.warn('[player] blob source failed, retrying with direct stream', { title: resolvedTrack.title, id: resolvedTrack.id })
           assignDirectStreamSource(activeEngine, resolvedTrack)
           applyClipStartReliably(active, resolvedTrack)
+          ensureEngineAudible(activeEngine)
           try {
             active.currentTime = clipStart
           } catch {}
@@ -1081,12 +1260,16 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
             .then(() => {
               if (requestSeq !== playRequestSeq) return
               set({ isPlaying: true, isBuffering: false })
+              setMediaSessionPlaybackState(true)
+              refreshMediaSessionTransportControls()
+              scheduleMediaSessionTransportRefresh()
               triggerPrefetch(get())
             })
             .catch((fallbackError) => {
               console.error('[player] direct stream fallback failed', fallbackError)
               if (requestSeq === playRequestSeq) {
                 set({ isPlaying: false, isBuffering: false })
+                setMediaSessionPlaybackState(false)
               }
             })
         })
@@ -1097,6 +1280,7 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
       if (!currentTrack) return
       
       const active = getActive()
+      ensureEngineAudible(activeEngine)
 
       if (active.paused) {
         set({ isBuffering: true })
@@ -1107,10 +1291,16 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
           : Promise.resolve()
 
         ensureGraphPromise.then(() => active.play())
-          .then(() => set({ isPlaying: true }))
+          .then(() => {
+            set({ isPlaying: true })
+            setMediaSessionPlaybackState(true)
+            refreshMediaSessionTransportControls()
+            scheduleMediaSessionTransportRefresh()
+          })
           .catch((error) => {
             console.error('[player] resume failed', error)
             set({ isPlaying: false, isBuffering: false })
+            setMediaSessionPlaybackState(false)
           })
       } else {
         stopMix()
@@ -1118,6 +1308,7 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
         audioB.pause()
         active.pause()
         set({ isPlaying: false, isBuffering: false })
+        setMediaSessionPlaybackState(false)
       }
     },
 
@@ -1127,6 +1318,8 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
       const baseStart = getClipStartSec(get().currentTrack)
       active.currentTime = baseStart + Math.max(0, time)
       set({ progress: Math.max(0, time) })
+      // Prevent immediate near-end crossfade after manual seek to avoid silent handoff.
+      suppressCrossfadeUntil = Date.now() + 3000
     },
 
     next: () => {
@@ -1135,7 +1328,7 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
       if (!queue.length) return
       const next = (queueIndex + 1) % queue.length
       set({ queueIndex: next })
-      play(queue[next])
+      play(queue[next], queue)
     },
 
     prev: () => {
@@ -1144,7 +1337,7 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
       if (!queue.length) return
       const prev = (queueIndex - 1 + queue.length) % queue.length
       set({ queueIndex: prev })
-      play(queue[prev])
+      play(queue[prev], queue)
     },
 
     stopAndClose: () => {
@@ -1176,6 +1369,7 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
         duration: 0,
         isExpanded: false,
       })
+      setMediaSessionPlaybackState(false)
     },
 
     setTrackBpm: (track, bpm) => {

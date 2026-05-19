@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { useNavigate, Link } from 'react-router-dom'
+import { useNavigate, Link, useLocation } from 'react-router-dom'
 import { useAuthStore } from '../stores/authStore'
 import { useLibraryStore } from '../stores/libraryStore'
 
@@ -17,6 +17,10 @@ export default function Login() {
   const login = useAuthStore(s => s.login)
   const fetchLibrary = useLibraryStore(s => s.fetchLibrary)
   const navigate = useNavigate()
+  const location = useLocation()
+  const successNotice = typeof (location.state as any)?.resetPasswordSuccess === 'string'
+    ? (location.state as any).resetPasswordSuccess
+    : ''
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -86,7 +90,13 @@ export default function Login() {
                 <Icon name={showPass ? 'visibility_off' : 'visibility'} className="text-lg" />
               </button>
             </div>
+            <div className="mt-2 text-right">
+              <Link to="/forgot-password" className="text-xs text-xtreme-green font-semibold hover:underline">
+                ¿Olvidaste tu contraseña?
+              </Link>
+            </div>
           </div>
+          {successNotice && <p className="text-xtreme-green text-sm">{successNotice}</p>}
           {error && <p className="text-red-400 text-sm">{error}</p>}
           <button type="submit" disabled={loading}
             className="w-full btn-base btn-primary py-3.5 rounded-xl flex items-center justify-center space-x-2 disabled:opacity-50 transition-opacity mt-2 shadow-[0_10px_20px_rgba(164,212,108,0.28)]">

@@ -9,10 +9,13 @@ import Home from './views/Home'
 import Search from './views/Search'
 import Library from './views/Library'
 import Mixer from './views/Mixer'
+import AdminUsers from './views/AdminUsers'
 import PlaylistDetail from './views/PlaylistDetail'
 import Login from './views/Login'
 import Register from './views/Register'
 import ChangePassword from './views/ChangePassword'
+import ForgotPassword from './views/ForgotPassword'
+import ResetPassword from './views/ResetPassword'
 import { getEffectiveTrackBpm } from './utils/bpmStore'
 import BpmEditorSheet from './components/BpmEditorSheet'
 
@@ -50,13 +53,16 @@ function RequireAuth({ children }: { children: React.ReactNode }) {
 export default function App() {
   const location = useLocation()
   const navigate = useNavigate()
-  const authPages = ['/login', '/register', '/change-password']
+  const authPages = ['/login', '/register', '/change-password', '/forgot-password', '/reset-password']
   const isAuthPage = authPages.includes(location.pathname)
 
   const isAuthenticated = useAuthStore(s => s.isAuthenticated)
   const hasHydrated = useAuthStore(s => s.hasHydrated)
   const mustChangePassword = useAuthStore(s => s.user?.mustChangePassword)
+  const authUser = useAuthStore(s => s.user)
+  const updateUsername = useAuthStore(s => s.updateUsername)
   const logout = useAuthStore(s => s.logout)
+  const isAdmin = useAuthStore(s => s.isAdmin())
   const fetchLibrary = useLibraryStore(s => s.fetchLibrary)
   const notifications = useLibraryStore(s => s.notifications)
   const fetchNotifications = useLibraryStore(s => s.fetchNotifications)
@@ -84,8 +90,6 @@ export default function App() {
   const playlists = useLibraryStore(s => s.playlists)
   const createPlaylist = useLibraryStore(s => s.createPlaylist)
   const addToPlaylist = useLibraryStore(s => s.addToPlaylist)
-  const setMixerQueue = useLocalStore(s => s.setMixerQueue)
-  const setCurrentMix = useLocalStore(s => s.setCurrentMix)
   const clearLocalUserData = useLocalStore(s => s.clearUserData)
 
   const [playerMenuOpen, setPlayerMenuOpen] = useState(false)
@@ -94,7 +98,10 @@ export default function App() {
   const [playerToast, setPlayerToast] = useState('')
   const [notifOpen, setNotifOpen] = useState(false)
   const [playerBpmEditor, setPlayerBpmEditor] = useState<{ trackId: string; bpm: number } | null>(null)
-  const [themeMenuOpen, setThemeMenuOpen] = useState(false)
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [settingsView, setSettingsView] = useState<'main' | 'themes'>('main')
+  const [showProfileEdit, setShowProfileEdit] = useState(false)
+  const [profileUsername, setProfileUsername] = useState('')
   const [isOffline, setIsOffline] = useState(() =>
     typeof navigator !== 'undefined' ? !navigator.onLine : false
   )
@@ -106,14 +113,45 @@ export default function App() {
       return 'dark'
     }
   })
-  const themeButtonRef = useRef<HTMLButtonElement | null>(null)
-  const themeMenuRef = useRef<HTMLDivElement | null>(null)
+  const settingsButtonRef = useRef<HTMLButtonElement | null>(null)
   const notifButtonRef = useRef<HTMLButtonElement | null>(null)
   const notifPanelRef = useRef<HTMLDivElement | null>(null)
+  const profileSheetRef = useRef<HTMLDivElement | null>(null)
 
   const showPlayerToast = (msg: string) => {
     setPlayerToast(msg)
     setTimeout(() => setPlayerToast(''), 2200)
+  }
+
+  const profileRoleLabel =
+    authUser?.role === 'ADMINISTRADOR'
+      ? 'Administrador'
+      : authUser?.role === 'DJ'
+        ? 'DJ'
+        : authUser?.role === 'INSTRUCTOR'
+          ? 'Instructor'
+          : 'Sin rol'
+
+  const openProfileEditor = () => {
+    setSettingsOpen(false)
+    setSettingsView('main')
+    setProfileUsername((authUser?.username || '').toLowerCase())
+    setShowProfileEdit(true)
+  }
+
+  const saveProfileUsername = async () => {
+    const username = profileUsername.trim().toLowerCase()
+    if (!username) {
+      showPlayerToast('Username requerido')
+      return
+    }
+    try {
+      await updateUsername(username)
+      setShowProfileEdit(false)
+      showPlayerToast('Perfil actualizado')
+    } catch (error: any) {
+      showPlayerToast(error?.message || 'No se pudo actualizar username')
+    }
   }
 
   const isTrackMatchId = (track: { id?: string; trackId?: string } | null | undefined, trackId: string) =>
@@ -144,7 +182,10 @@ export default function App() {
   useEffect(() => {
     if (typeof navigator !== 'undefined' && !navigator.onLine) return
     if (!isAuthenticated) return
-    const timer = setInterval(() => fetchNotifications(), 15000)
+    const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return
+      fetchNotifications()
+    }, 15000)
     return () => clearInterval(timer)
   }, [isAuthenticated, fetchNotifications])
 
@@ -178,12 +219,6 @@ export default function App() {
       const target = event.target as Node | null
       if (!target) return
 
-      if (themeMenuOpen) {
-        const tappedThemeButton = !!themeButtonRef.current?.contains(target)
-        const tappedThemeMenu = !!themeMenuRef.current?.contains(target)
-        if (!tappedThemeButton && !tappedThemeMenu) setThemeMenuOpen(false)
-      }
-
       if (notifOpen) {
         const tappedNotifButton = !!notifButtonRef.current?.contains(target)
         const tappedNotifPanel = !!notifPanelRef.current?.contains(target)
@@ -197,7 +232,7 @@ export default function App() {
       document.removeEventListener('mousedown', handleOutsideTap)
       document.removeEventListener('touchstart', handleOutsideTap)
     }
-  }, [themeMenuOpen, notifOpen])
+  }, [settingsOpen, notifOpen])
 
   const pct = duration ? (progress / duration) * 100 : 0
   const isRenderedClipTrack = !!currentTrack && (
@@ -206,12 +241,14 @@ export default function App() {
     currentTrack.channel === 'Render bucket'
   )
   const renderedClipDurationLabel = `Duración ${formatTime(duration || 0)}`
+  const hasMiniPlayer = !!currentTrack && !isExpanded
 
   const handleLogout = () => {
     stopAndClose()
     clearLibrarySession()
     clearLocalUserData()
     try {
+      localStorage.removeItem('xtreme-auth')
       localStorage.removeItem('xtreme-local-storage')
       localStorage.removeItem('xtreme-recent')
       localStorage.removeItem('xtreme-offline-track-keys')
@@ -224,11 +261,55 @@ export default function App() {
 
   const handleClosePlayer = () => {
     stopAndClose()
-    if (location.pathname === '/mixer') {
-      setMixerQueue([])
-      setCurrentMix(null, null)
-    }
   }
+
+  useEffect(() => {
+    if (!showProfileEdit) return
+    setShowProfileEdit(false)
+  }, [location.pathname])
+
+  useEffect(() => {
+    if (!showProfileEdit) return
+    const closeOnSearchFocus = (event: FocusEvent) => {
+      const target = event.target as HTMLElement | null
+      if (!(target instanceof HTMLInputElement)) return
+      const placeholder = (target.placeholder || '').toLowerCase()
+      const isSearchInput = target.type === 'search' || placeholder.includes('buscar') || placeholder.includes('search')
+      if (!isSearchInput) return
+      setShowProfileEdit(false)
+    }
+    const closeOnSearchTyping = (event: Event) => {
+      const target = event.target as HTMLElement | null
+      if (!(target instanceof HTMLInputElement)) return
+      const placeholder = (target.placeholder || '').toLowerCase()
+      const isSearchInput = target.type === 'search' || placeholder.includes('buscar') || placeholder.includes('search')
+      if (!isSearchInput) return
+      if (!target.value?.length) return
+      setShowProfileEdit(false)
+    }
+    document.addEventListener('focusin', closeOnSearchFocus)
+    document.addEventListener('input', closeOnSearchTyping)
+    return () => {
+      document.removeEventListener('focusin', closeOnSearchFocus)
+      document.removeEventListener('input', closeOnSearchTyping)
+    }
+  }, [showProfileEdit])
+
+  useEffect(() => {
+    if (!showProfileEdit) return
+    const closeOnOutsideTap = (event: MouseEvent | TouchEvent) => {
+      const target = event.target as Node | null
+      if (!target) return
+      if (profileSheetRef.current?.contains(target)) return
+      setShowProfileEdit(false)
+    }
+    document.addEventListener('mousedown', closeOnOutsideTap)
+    document.addEventListener('touchstart', closeOnOutsideTap, { passive: true })
+    return () => {
+      document.removeEventListener('mousedown', closeOnOutsideTap)
+      document.removeEventListener('touchstart', closeOnOutsideTap)
+    }
+  }, [showProfileEdit])
 
   const unreadCount = notifications.filter(n => !n.isRead).length
   const pendingNotifications = notifications.filter(n => !n.isRead)
@@ -318,9 +399,6 @@ export default function App() {
             </div>
           )}
           <div className="flex items-center space-x-3 text-xl relative">
-            <button ref={themeButtonRef} className="theme-text-secondary hover:text-white transition-colors" onClick={() => setThemeMenuOpen(v => !v)} title="Cambiar tema">
-              <Icon name="palette" />
-            </button>
             <button ref={notifButtonRef} className="text-xtreme-green animate-pulse" onClick={() => setNotifOpen(v => !v)}>
               <div className="relative">
                 <Icon name="notifications_active" />
@@ -331,25 +409,21 @@ export default function App() {
                 )}
               </div>
             </button>
-            <button className="text-gray-400 hover:text-white transition-colors" onClick={handleLogout}>
-              <Icon name="logout" />
+            <button
+              ref={settingsButtonRef}
+              className="theme-text-secondary hover:text-white transition-colors"
+              onClick={() => {
+                setNotifOpen(false)
+                setSettingsOpen((prev) => {
+                  const next = !prev
+                  if (next) setSettingsView('main')
+                  return next
+                })
+              }}
+              title="Configuración"
+            >
+              <Icon name="settings" />
             </button>
-            {themeMenuOpen && (
-              <div ref={themeMenuRef} className="absolute right-0 top-10 w-40 liquid-glass rounded-xl p-1.5 text-sm theme-dropdown-layer">
-                {THEMES.map((t) => (
-                  <button
-                    key={t.id}
-                    onClick={() => {
-                      setTheme(t.id)
-                      setThemeMenuOpen(false)
-                    }}
-                    className={`w-full text-left px-3 py-2 rounded-lg transition-colors ${theme === t.id ? 'bg-white/10 text-white' : 'theme-text-secondary hover:bg-white/5 hover:text-white'}`}
-                  >
-                    {t.label}
-                  </button>
-                ))}
-              </div>
-            )}
           </div>
         </header>
       )}
@@ -369,6 +443,15 @@ export default function App() {
               }
             />
             <Route path="/register" element={<Register />} />
+            <Route
+              path="/forgot-password"
+              element={
+                isAuthenticated
+                  ? <Navigate to={mustChangePassword ? '/change-password' : '/'} replace />
+                  : <ForgotPassword />
+              }
+            />
+            <Route path="/reset-password" element={<ResetPassword />} />
             <Route
               path="/change-password"
               element={
@@ -394,6 +477,16 @@ export default function App() {
               element={<RequireAuth>{mustChangePassword ? <Navigate to="/change-password" replace /> : <Library />}</RequireAuth>}
             />
             <Route
+              path="/admin/users"
+              element={
+                <RequireAuth>
+                  {mustChangePassword
+                    ? <Navigate to="/change-password" replace />
+                    : (isAdmin ? <AdminUsers /> : <Navigate to="/" replace />)}
+                </RequireAuth>
+              }
+            />
+            <Route
               path="/playlist/:id"
               element={<RequireAuth>{mustChangePassword ? <Navigate to="/change-password" replace /> : <PlaylistDetail />}</RequireAuth>}
             />
@@ -405,7 +498,7 @@ export default function App() {
       {/* Mini Player */}
       {!isAuthPage && isAuthenticated && currentTrack && !isExpanded && (
         <div
-          className="fixed left-0 right-0 z-40 px-3 fade-in-up"
+          className="fixed left-0 right-0 z-[50] px-3 fade-in-up"
           style={{ bottom: 'calc(max(env(safe-area-inset-bottom), 8px) + 65px)' }}
           onClick={() => setExpanded(true)}>
           <div className="rounded-2xl flex items-center p-2.5 relative overflow-hidden player-surface">
@@ -512,7 +605,7 @@ export default function App() {
             </div>
           </div>
 
-          <div className="relative px-6 pb-10">
+          <div className="relative px-6 pb-16">
             <div className="flex items-end justify-between mb-5">
               <div className="min-w-0 flex-1 pr-4">
                 <h2 className="text-2xl font-bold text-white truncate">{currentTrack.title}</h2>
@@ -702,9 +795,132 @@ export default function App() {
         </div>
       )}
 
+      <div
+        className={`fixed inset-0 z-[85] transition-all duration-300 ${settingsOpen ? 'pointer-events-auto' : 'pointer-events-none'}`}
+      >
+        <button
+          aria-label="Cerrar configuración"
+          className={`absolute inset-0 transition-opacity duration-300 ${settingsOpen ? 'bg-black/50 opacity-100' : 'bg-black/0 opacity-0'}`}
+          onClick={() => {
+            setSettingsOpen(false)
+            setSettingsView('main')
+          }}
+        />
+        <aside
+          className={`absolute right-0 top-[56px] h-[calc(100dvh-56px)] w-[84%] max-w-[320px] liquid-glass-strong border-l border-white/10 p-3 overflow-y-auto no-scrollbar transition-transform duration-300 ease-out ${settingsOpen ? 'translate-x-0' : 'translate-x-full'}`}
+        >
+          {settingsView === 'main' ? (
+            <div className="space-y-2">
+              <button
+                onClick={() => setSettingsView('themes')}
+                className="w-full text-left px-3 py-3 rounded-lg transition-colors theme-text-secondary hover:bg-white/5 hover:text-white flex items-center justify-between"
+              >
+                <span className="flex items-center gap-2">
+                  <Icon name="palette" className="text-base" />
+                  Cambiar tema
+                </span>
+                <Icon name="chevron_right" className="text-base" />
+              </button>
+              <button
+                onClick={() => {
+                  openProfileEditor()
+                }}
+                className="w-full text-left px-3 py-3 rounded-lg transition-colors theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
+              >
+                <Icon name="person" className="text-base" />
+                Editar perfil
+              </button>
+              {isAdmin && (
+                <button
+                  onClick={() => {
+                    setSettingsOpen(false)
+                    setSettingsView('main')
+                    navigate('/admin/users')
+                  }}
+                  className="w-full text-left px-3 py-3 rounded-lg transition-colors theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
+                >
+                  <Icon name="groups" className="text-base" />
+                  Usuarios
+                </button>
+              )}
+              <button
+                onClick={() => {
+                  setSettingsOpen(false)
+                  setSettingsView('main')
+                  handleLogout()
+                }}
+                className="w-full text-left px-3 py-3 rounded-lg transition-colors text-red-300 hover:bg-white/5 flex items-center gap-2"
+              >
+                <Icon name="logout" className="text-base" />
+                Cerrar sesión
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-2">
+              <button
+                onClick={() => setSettingsView('main')}
+                className="w-full text-left px-3 py-3 rounded-lg transition-colors theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
+              >
+                <Icon name="arrow_back" className="text-base" />
+                Atrás
+              </button>
+              {THEMES.map((t) => (
+                <button
+                  key={t.id}
+                  onClick={() => {
+                    setTheme(t.id)
+                    setSettingsOpen(false)
+                    setSettingsView('main')
+                  }}
+                  className={`w-full text-left px-3 py-3 rounded-lg transition-colors ${theme === t.id ? 'bg-white/10 text-white' : 'theme-text-secondary hover:bg-white/5 hover:text-white'}`}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+          )}
+        </aside>
+      </div>
+
+      {showProfileEdit && (
+        <div className="fixed inset-0 z-[41] flex flex-col justify-end pointer-events-none">
+          <div
+            ref={profileSheetRef}
+            className={`relative pointer-events-auto liquid-glass-strong rounded-t-2xl p-5 max-h-[calc(100dvh-140px)] overflow-y-auto no-scrollbar overscroll-contain ${hasMiniPlayer ? 'pb-[calc(max(env(safe-area-inset-bottom),110px)+34px)]' : 'pb-[calc(max(env(safe-area-inset-bottom),60px)+14px)]'}`}
+            style={{ marginBottom: 'max(env(safe-area-inset-bottom), 0px)' }}
+          >
+            <button
+              onClick={() => setShowProfileEdit(false)}
+              className="absolute top-3 right-3 w-8 h-8 rounded-full theme-soft flex items-center justify-center"
+              aria-label="Cerrar editar perfil"
+            >
+              <Icon name="close" className="text-[18px]" />
+            </button>
+            <h3 className="font-bold text-lg mb-1">Editar perfil</h3>
+            <p className="text-xs text-gray-400 mb-4">Usuario: {authUser?.name} {authUser?.lastName}</p>
+            <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Rol</label>
+            <input
+              value={profileRoleLabel}
+              readOnly
+              className="w-full mt-1 mb-4 theme-soft text-gray-300 rounded-lg px-4 py-3 border border-gray-700 outline-none cursor-not-allowed"
+            />
+            <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Username</label>
+            <input
+              value={profileUsername}
+              onChange={(e) => setProfileUsername(e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 24))}
+              placeholder="username"
+              className="w-full mt-1 mb-4 bg-[#222] rounded-lg px-4 py-3 border border-gray-700 focus:border-xtreme-green outline-none"
+            />
+            <button onClick={() => void saveProfileUsername()} className="w-full bg-xtreme-green text-black font-bold py-3 rounded-xl">
+              Actualizar
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Bottom Navigation */}
       {!isAuthPage && isAuthenticated && (
-        <nav className="fixed left-0 right-0 z-40 px-3 pb-0 pt-1 liquid-nav bottom-[max(env(safe-area-inset-bottom),8px)]">
+        <nav className="fixed left-0 right-0 z-[60] px-3 pb-0 pt-1 liquid-nav bottom-[max(env(safe-area-inset-bottom),8px)]">
           <div className="h-[62px] rounded-[24px] theme-nav-panel flex items-center">
             {NAV.map(item => (
               <NavLink key={item.to} to={item.to} end={item.to === '/'}

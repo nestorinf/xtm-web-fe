@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useAuthStore } from '../stores/authStore'
 
@@ -17,9 +17,19 @@ export default function ChangePassword() {
   const [error, setError] = useState('')
   const [username, setUsername] = useState((useAuthStore.getState().user?.username || '').toLowerCase())
   const changePassword = useAuthStore(s => s.changePassword)
+  const refreshMe = useAuthStore(s => s.refreshMe)
   const user = useAuthStore(s => s.user)
   const isPendingDjApproval = user?.role === 'DJ' && user?.djApproved === false
   const navigate = useNavigate()
+
+  useEffect(() => {
+    if (!isPendingDjApproval) return
+    void refreshMe()
+    const timer = window.setInterval(() => {
+      void refreshMe()
+    }, 12000)
+    return () => window.clearInterval(timer)
+  }, [isPendingDjApproval, refreshMe])
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
