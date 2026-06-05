@@ -18,6 +18,20 @@
     <link href="https://fonts.googleapis.com/icon?family=Material+Icons" rel="stylesheet" />
   </head>
   <body class="bg-black">
+    <audio
+      id="xtm-player-audio-a"
+      preload="auto"
+      playsinline
+      webkit-playsinline
+      style="position:fixed;left:0;bottom:0;width:1px;height:1px;opacity:0.01;pointer-events:none;z-index:-1;"
+    ></audio>
+    <audio
+      id="xtm-player-audio-b"
+      preload="auto"
+      playsinline
+      webkit-playsinline
+      style="position:fixed;left:2px;bottom:0;width:1px;height:1px;opacity:0.01;pointer-events:none;z-index:-1;"
+    ></audio>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

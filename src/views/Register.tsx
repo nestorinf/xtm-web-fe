@@ -8,6 +8,9 @@ const Icon = ({ name, className = '' }: { name: string; className?: string }) =>
 
 export default function Register() {
   const [form, setForm] = useState({ name: '', lastName: '', email: '', cedula: '' })
+  const [password, setPassword] = useState('')
+  const [confirmPassword, setConfirmPassword] = useState('')
+  const [showPass, setShowPass] = useState(false)
   const [requestedRole, setRequestedRole] = useState<'INSTRUCTOR' | 'DJ' | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
@@ -18,6 +21,7 @@ export default function Register() {
   const set = (key: string, value: string) => setForm(f => ({ ...f, [key]: value }))
 
   const validateCedula = (c: string) => /^\d{1,9}$/.test(c)
+  const validatePassword = (value: string) => /^(?=.*[A-Za-z])(?=.*\d)(?=.*[^A-Za-z0-9]).{8,128}$/.test(value)
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -28,10 +32,14 @@ export default function Register() {
       return setError('La cédula debe ser solo números (máximo 9 dígitos)')
     if (!requestedRole)
       return setError('Debes seleccionar si eres Instructor o DJ')
+    if (!validatePassword(password))
+      return setError('La contraseña debe tener mínimo 8 caracteres con letra, número y carácter especial')
+    if (password !== confirmPassword)
+      return setError('Las contraseñas no coinciden')
 
     setLoading(true)
     try {
-      await register({ ...form, requestedRole })
+      await register({ ...form, password, requestedRole })
       setSuccess(true)
     } catch (err: any) {
       setError(err.message)
@@ -48,7 +56,7 @@ export default function Register() {
         </div>
         <h2 className="text-2xl font-bold mb-2">¡Registro exitoso!</h2>
         <p className="theme-text-secondary text-sm mb-6 max-w-xs">
-          Enviamos una contraseña temporal a <strong>{form.email}</strong>. Revisa tu bandeja de entrada.
+          Tu cuenta fue creada correctamente. Ya puedes iniciar sesión con tu correo y contraseña.
           {requestedRole === 'DJ' && (
             <span className="block mt-2 text-amber-300">
               Tu cuenta DJ queda pendiente de aprobación por administrador.
@@ -97,6 +105,37 @@ export default function Register() {
               />
             </div>
           ))}
+          <div>
+            <label className="text-xs theme-text-muted font-semibold uppercase tracking-wider">Contraseña</label>
+            <div className="relative mt-1">
+              <input
+                type={showPass ? 'text' : 'password'}
+                value={password}
+                onChange={e => setPassword(e.target.value)}
+                placeholder="Ejemplo: Abc123$%"
+                maxLength={128}
+                className="w-full theme-surface border rounded-xl px-4 py-3 pr-12 text-sm outline-none focus:border-xtreme-green transition-colors"
+              />
+              <button
+                type="button"
+                className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-500"
+                onClick={() => setShowPass(v => !v)}
+              >
+                <Icon name={showPass ? 'visibility_off' : 'visibility'} className="text-lg" />
+              </button>
+            </div>
+          </div>
+          <div>
+            <label className="text-xs theme-text-muted font-semibold uppercase tracking-wider">Confirmar contraseña</label>
+            <input
+              type={showPass ? 'text' : 'password'}
+              value={confirmPassword}
+              onChange={e => setConfirmPassword(e.target.value)}
+              placeholder="Repite tu contraseña"
+              maxLength={128}
+              className="mt-1 w-full theme-surface border rounded-xl px-4 py-3 text-sm outline-none focus:border-xtreme-green transition-colors"
+            />
+          </div>
           <div>
             <label className="text-xs theme-text-muted font-semibold uppercase tracking-wider">Rol</label>
             <div className="mt-2 space-y-2">

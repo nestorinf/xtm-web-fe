@@ -1,7 +1,6 @@
 import { useState, useRef, useEffect } from 'react'
 import { usePlayerStore } from '../stores/playerStore'
 import { useLibraryStore } from '../stores/libraryStore'
-import { useLocalStore } from '../stores/localStore'
 import { useAuthStore } from '../stores/authStore'
 import { getApiUrl } from '../config'
 import type { Track } from '../stores/libraryStore'
@@ -12,10 +11,9 @@ import BpmEditorSheet from '../components/BpmEditorSheet'
 const Icon = ({ name, className = '' }: { name: string; className?: string }) => (
   <span className={`material-icons ${className}`}>{name}</span>
 )
-const MIX_KEYS = ['1A', '2A', '3A', '4A', '5A', '6A', '7A', '8A', '1B', '2B', '3B', '4B']
-const DEFAULT_BPM = 120
 const SEARCH_PAGE_SIZE = 10
 const LOAD_MORE_TARGET = 10
+const DEFAULT_BPM = 120
 const SEARCH_VARIANTS = ['', 'remix', 'live', 'lyrics', 'mix', 'cover', 'official audio', 'extended']
 
 const getTrackKey = (track: Track) => track.trackId || track.id || track.url
@@ -39,6 +37,12 @@ const buildSearchTermForPage = (term: string, page: number) => {
   return variant ? `${term} ${variant}` : term
 }
 
+const resolveTrackSource = (track: Track): 'youtube' | 'soundcloud' => {
+  if (track.source === 'soundcloud') return 'soundcloud'
+  if (/soundcloud\.com|snd\.sc/i.test(track.url || '')) return 'soundcloud'
+  return 'youtube'
+}
+
 export default function Search() {
   const [query, setQuery] = useState('')
   const [results, setResults] = useState<Track[]>([])
@@ -49,6 +53,10 @@ export default function Search() {
     try { return JSON.parse(localStorage.getItem('xtreme-recent') || '[]') } catch { return [] }
   })
   const [sheetSong, setSheetSong] = useState<Track | null>(null)
+  const [sheetSongEntered, setSheetSongEntered] = useState(false)
+  const [sheetSongSwipeOffsetY, setSheetSongSwipeOffsetY] = useState(0)
+  const [sheetSongSwipeDragging, setSheetSongSwipeDragging] = useState(false)
+  const [sheetSongSwipeClosing, setSheetSongSwipeClosing] = useState(false)
   const [playlistOpen, setPlaylistOpen] = useState(false)
   const [pendingTrack, setPendingTrack] = useState<Track | null>(null) // stable ref for playlist dialog
   const [bpmEditor, setBpmEditor] = useState<{ trackId: string; bpm: number } | null>(null)
@@ -59,10 +67,18 @@ export default function Search() {
   const [toast, setToast] = useState('')
   const [shareSong, setShareSong] = useState<Track | null>(null)
   const [shareUserQuery, setShareUserQuery] = useState('')
+  const [shareSwipeOffsetY, setShareSwipeOffsetY] = useState(0)
+  const [shareSwipeDragging, setShareSwipeDragging] = useState(false)
+  const [shareSwipeClosing, setShareSwipeClosing] = useState(false)
+  const sheetSwipeStartYRef = useRef(0)
+  const shareSwipeStartYRef = useRef(0)
+  const SWIPE_CLOSE_THRESHOLD = 140
+  const SWIPE_DRAG_RESISTANCE = 0.62
 
   const play = usePlayerStore(s => s.play)
   const currentTrack = usePlayerStore(s => s.currentTrack)
   const isPlaying = usePlayerStore(s => s.isPlaying)
+  const isExpanded = usePlayerStore(s => s.isExpanded)
   const toggleLike = useLibraryStore(s => s.toggleLike)
   const isLiked = useLibraryStore(s => s.isLiked)
   const playlists = useLibraryStore(s => s.playlists)
@@ -86,13 +102,35 @@ export default function Search() {
     void fetchUsers()
   }, [fetchUsers])
 
+  useEffect(() => {
+    if (!sheetSong) return
+    setSheetSongEntered(false)
+    setSheetSongSwipeOffsetY(0)
+    setSheetSongSwipeDragging(false)
+    setSheetSongSwipeClosing(false)
+    const id = window.requestAnimationFrame(() => setSheetSongEntered(true))
+    return () => window.cancelAnimationFrame(id)
+  }, [sheetSong])
+
+  useEffect(() => {
+    if (!isExpanded) return
+    setSheetSong(null)
+    setShareSong(null)
+    setShareUserQuery('')
+    setBpmEditor(null)
+  }, [isExpanded])
+
   const fetchSearchResults = async (term: string) => {
     const headers = useAuthStore.getState().getHeaders()
     const url = getApiUrl(`/search?q=${encodeURIComponent(term)}&limit=${SEARCH_PAGE_SIZE}&_=${Date.now()}`)
     const res = await fetch(url, { headers, cache: 'no-store' })
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
     const json = await res.json()
-    return (json.data || []).map((s: any) => ({ ...s })) as Track[]
+    return (json.data || []).map((s: any) => ({
+      ...s,
+      source: s?.source === 'soundcloud' ? 'soundcloud' : 'youtube',
+      bucketSaved: !!s?.bucketSaved,
+    })) as Track[]
   }
 
   const handleSearch = async (q = query, isLoadMore = false) => {
@@ -170,7 +208,9 @@ export default function Search() {
   }
 
   const playSong = (song: Track) => {
-    play({ ...song }, results.map(s => ({ ...s })))
+    // Search plays a single track on purpose: avoid auto-advancing through
+    // arbitrary results and triggering extra stream/bucket activity.
+    play({ ...song }, [{ ...song }])
   }
 
   const handleToggleLike = async (song: Track) => {
@@ -198,20 +238,6 @@ export default function Search() {
     setPendingTrack({ ...song })
     setSheetSong(null)
     setPlaylistOpen(true)
-  }
-
-  const addToMixer = (song: Track) => {
-    const bpm = getEffectiveTrackBpm(song, DEFAULT_BPM)
-    useLocalStore.getState().setMixerQueue(prev => {
-      if (prev.some(p => p.id === song.id)) return prev
-      return [...prev, {
-        ...song,
-        bpm,
-        key: MIX_KEYS[Math.floor(Math.random() * MIX_KEYS.length)]
-      }]
-    })
-    showToast('Enviada al DJ Mix ✓')
-    setSheetSong(null)
   }
 
   const filteredShareUsers = users.filter((u) => {
@@ -305,6 +331,7 @@ export default function Search() {
   }
 
   const showBrowse = !hasSearched && !loading && results.length === 0
+  const hasMiniPlayer = !!currentTrack && !isExpanded
 
   return (
     <div className="bg-black min-h-screen text-white pb-32">
@@ -336,7 +363,7 @@ export default function Search() {
       {loading && (
         <div className="flex flex-col items-center justify-center py-16 space-y-4">
           <div className="w-10 h-10 border-3 border-xtreme-green border-t-transparent rounded-full animate-spin" style={{ borderWidth: 3 }} />
-          <p className="text-gray-400 text-sm">Buscando en YouTube...</p>
+          <p className="text-gray-400 text-sm">Estamos buscando lo mejor para ti...</p>
         </div>
       )}
 
@@ -381,7 +408,35 @@ export default function Search() {
                           <span aria-hidden="true">{song.title}</span>
                         </span>
                       </p>
-                      <p className="truncate text-[13px] text-gray-400">{song.channel || 'Sin artista'}</p>
+                      <div className="flex items-center gap-2 min-w-0">
+                        <p className="truncate text-[13px] text-gray-400">{song.channel || 'Sin artista'}</p>
+                        {resolveTrackSource(song) === 'youtube' ? (
+                          <span
+                            className="inline-flex items-center justify-center w-5 h-5 rounded bg-red-500/20 text-red-300 shrink-0 border-0"
+                            title="YouTube"
+                            aria-label="YouTube"
+                          >
+                            <Icon name="smart_display" className="text-[14px]" />
+                          </span>
+                        ) : (
+                          <span
+                            className="inline-flex items-center justify-center w-5 h-5 rounded bg-orange-500/20 text-orange-300 shrink-0 border-0"
+                            title="SoundCloud"
+                            aria-label="SoundCloud"
+                          >
+                            <Icon name="cloud" className="text-[14px]" />
+                          </span>
+                        )}
+                        {resolveTrackSource(song) === 'youtube' && song.bucketSaved && (
+                          <span
+                            className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-emerald-500/20 text-emerald-300 shrink-0 border-0 shadow-none"
+                            title="Sincronizada en bucket"
+                            aria-label="Sincronizada en bucket"
+                          >
+                            <Icon name="library_music" className="text-[14px]" />
+                          </span>
+                        )}
+                      </div>
                     </div>
                   </div>
                   <span className="justify-self-end text-sm font-medium text-gray-400">{song.durationRaw || '--:--'}</span>
@@ -455,9 +510,59 @@ export default function Search() {
 
       {/* Bottom Sheet */}
       {sheetSong && (
-        <div className="fixed inset-0 z-[130] flex flex-col justify-end">
+        <div
+          className="fixed inset-0 z-[260] flex flex-col justify-end"
+          onTouchStart={(event) => {
+            const touch = event.touches[0]
+            if (!touch) return
+            sheetSwipeStartYRef.current = touch.clientY
+            setSheetSongSwipeDragging(false)
+            setSheetSongSwipeClosing(false)
+          }}
+          onTouchMove={(event) => {
+            const touch = event.touches[0]
+            if (!touch || !sheetSwipeStartYRef.current) return
+            const delta = touch.clientY - sheetSwipeStartYRef.current
+            if (delta <= 0) {
+              setSheetSongSwipeOffsetY(0)
+              setSheetSongSwipeDragging(false)
+              return
+            }
+            const softened = Math.pow(delta, 0.96) * SWIPE_DRAG_RESISTANCE
+            setSheetSongSwipeDragging(true)
+            setSheetSongSwipeOffsetY(softened)
+          }}
+          onTouchEnd={(event) => {
+            const startY = sheetSwipeStartYRef.current
+            sheetSwipeStartYRef.current = 0
+            if (!startY) return
+            if (sheetSongSwipeOffsetY > SWIPE_CLOSE_THRESHOLD) {
+              setSheetSongSwipeClosing(true)
+              setSheetSongSwipeOffsetY(0)
+              setTimeout(() => setSheetSong(null), 240)
+              return
+            }
+            setSheetSongSwipeOffsetY(0)
+            setSheetSongSwipeDragging(false)
+            setSheetSongSwipeClosing(false)
+          }}
+        >
           <div className="absolute inset-0 bg-black/60" onClick={() => setSheetSong(null)} />
-          <div className="relative liquid-glass-strong rounded-t-2xl mb-[calc(max(env(safe-area-inset-bottom),8px)+66px)] text-white overflow-y-auto no-scrollbar overscroll-contain max-h-[calc(100dvh-140px)]">
+          <div className={`transform transition-transform duration-300 ease-out ${sheetSongEntered ? 'translate-y-0' : 'translate-y-full'}`}>
+          <div
+            className="relative liquid-glass-strong rounded-t-2xl text-white overflow-y-auto no-scrollbar overscroll-contain max-h-[calc(100dvh-96px)]"
+            style={{
+              paddingBottom: 'calc(max(env(safe-area-inset-bottom),12px) + 104px)',
+              transform: `translateY(${sheetSongSwipeOffsetY}px)`,
+              transition: sheetSongSwipeDragging
+                ? 'none'
+                : (sheetSongSwipeClosing
+                  ? 'transform 240ms cubic-bezier(0.16, 1, 0.3, 1)'
+                  : 'transform 320ms cubic-bezier(0.22, 1, 0.36, 1)'),
+              willChange: 'transform',
+            }}
+          >
+            <div className="w-12 h-1 rounded-full bg-white/20 mx-auto mt-3 mb-1" />
             <div className="flex items-center px-5 py-4 border-b border-gray-800">
               <img src={sheetSong.thumbnail} alt={sheetSong.title} className="w-12 h-12 rounded object-cover mr-4" />
               <div className="min-w-0">
@@ -465,13 +570,11 @@ export default function Search() {
                 <p className="text-sm text-gray-400 truncate">{sheetSong.channel || 'Sin canal'} · {formatTrackMeta(sheetSong)}</p>
               </div>
             </div>
-            <div className="py-2 pb-[calc(max(env(safe-area-inset-bottom),12px)+24px)]">
+            <div className="py-2">
               {[
                 { icon: isLiked(sheetSong.id) ? 'favorite' : 'favorite_border', label: isLiked(sheetSong.id) ? 'Quitar de Me Gusta' : 'Guardar en Me Gusta', color: isLiked(sheetSong.id) ? 'text-xtreme-green' : 'text-gray-300', action: () => { toggleLike(sheetSong); setSheetSong(null) } },
                 { icon: 'playlist_add', label: 'Agregar a Playlist', color: 'text-gray-300', action: () => openPlaylistDialog(sheetSong) },
-                { icon: 'tune', label: 'Agregar al DJ Mix', color: 'text-xtreme-blue', action: () => addToMixer(sheetSong) },
                 { icon: 'queue_music', label: 'Agregar a cola', color: 'text-gray-300', action: () => addToQueue(sheetSong) },
-                { icon: 'share', label: 'Compartir', color: 'text-gray-300', action: () => { setShareSong(sheetSong); setSheetSong(null) } },
               ].map(item => (
                 <button key={item.label} onClick={item.action}
                   className="w-full flex items-center space-x-4 px-5 py-3.5 hover:bg-white/5 transition-colors">
@@ -481,13 +584,66 @@ export default function Search() {
               ))}
             </div>
           </div>
+          </div>
         </div>
       )}
 
       {shareSong && (
-        <div className="fixed inset-0 z-[130] flex flex-col justify-end">
+        <div
+          className="fixed inset-0 z-[260] flex flex-col justify-end"
+          onTouchStart={(event) => {
+            const touch = event.touches[0]
+            if (!touch) return
+            shareSwipeStartYRef.current = touch.clientY
+            setShareSwipeDragging(false)
+            setShareSwipeClosing(false)
+          }}
+          onTouchMove={(event) => {
+            const touch = event.touches[0]
+            if (!touch || !shareSwipeStartYRef.current) return
+            const delta = touch.clientY - shareSwipeStartYRef.current
+            if (delta <= 0) {
+              setShareSwipeOffsetY(0)
+              setShareSwipeDragging(false)
+              return
+            }
+            const softened = Math.pow(delta, 0.96) * SWIPE_DRAG_RESISTANCE
+            setShareSwipeDragging(true)
+            setShareSwipeOffsetY(softened)
+          }}
+          onTouchEnd={() => {
+            const startY = shareSwipeStartYRef.current
+            shareSwipeStartYRef.current = 0
+            if (!startY) return
+            if (shareSwipeOffsetY > SWIPE_CLOSE_THRESHOLD) {
+              setShareSwipeClosing(true)
+              setShareSwipeOffsetY(0)
+              setTimeout(() => {
+                setShareSong(null)
+                setShareUserQuery('')
+              }, 240)
+            } else {
+              setShareSwipeOffsetY(0)
+              setShareSwipeDragging(false)
+              setShareSwipeClosing(false)
+            }
+          }}
+        >
           <div className="absolute inset-0 bg-black/60" onClick={() => { setShareSong(null); setShareUserQuery('') }} />
-          <div className="relative liquid-glass-strong rounded-t-2xl mb-[calc(max(env(safe-area-inset-bottom),8px)+66px)] text-white p-5 max-h-[calc(100dvh-140px)] overflow-y-auto no-scrollbar overscroll-contain">
+          <div
+            className="relative liquid-glass-strong rounded-t-2xl text-white p-5 max-h-[calc(100dvh-96px)] overflow-y-auto no-scrollbar overscroll-contain"
+            style={{
+              paddingBottom: 'calc(max(env(safe-area-inset-bottom),12px) + 104px)',
+              transform: `translateY(${shareSwipeOffsetY}px)`,
+              transition: shareSwipeDragging
+                ? 'none'
+                : (shareSwipeClosing
+                  ? 'transform 240ms cubic-bezier(0.16, 1, 0.3, 1)'
+                  : 'transform 320ms cubic-bezier(0.22, 1, 0.36, 1)'),
+              willChange: 'transform',
+            }}
+          >
+            <div className="w-12 h-1 rounded-full bg-white/20 mx-auto mb-3" />
             <h3 className="font-bold text-lg mb-1">Compartir "{shareSong.title}"</h3>
             <p className="text-xs text-gray-400 mb-3">Busca un usuario y selecciónalo para compartir.</p>
             <div className="mb-4 h-11 rounded-xl bg-[#1d2230]/70 border border-white/10 px-3 flex items-center gap-2">
@@ -523,9 +679,12 @@ export default function Search() {
 
       {/* Playlist Dialog */}
       {playlistOpen && (
-        <div className="fixed inset-0 z-50 flex flex-col justify-end">
+        <div className="fixed inset-0 z-[130] flex flex-col justify-end">
           <div className="absolute inset-0 bg-black/60" onClick={() => setPlaylistOpen(false)} />
-          <div className="relative liquid-glass-strong rounded-t-2xl text-white p-5 max-h-[70vh] overflow-y-auto no-scrollbar overscroll-contain">
+          <div
+            className="relative liquid-glass-strong rounded-t-2xl text-white p-5 max-h-[calc(100dvh-140px)] overflow-y-auto no-scrollbar overscroll-contain"
+            style={{ marginBottom: hasMiniPlayer ? 'calc(max(env(safe-area-inset-bottom),8px) + 66px)' : 'max(env(safe-area-inset-bottom),8px)' }}
+          >
             <h3 className="font-bold text-lg mb-4">Agregar a Playlist</h3>
             <div className="flex items-center space-x-2 mb-4">
               <input value={newPlaylist} onChange={e => setNewPlaylist(e.target.value)}
@@ -536,7 +695,7 @@ export default function Search() {
                 <Icon name="add" />
               </button>
             </div>
-            <div className="space-y-1 list-end-safe">
+            <div className="space-y-1 list-end-safe pb-[calc(max(env(safe-area-inset-bottom),12px)+12px)]">
               {playlists.map(pl => (
                 <button key={pl.id} onClick={() => addToExisting(pl.id)}
                   className="w-full flex items-center space-x-3 p-2.5 rounded-xl hover:bg-[#1f1f1f] transition-colors">
@@ -562,6 +721,7 @@ export default function Search() {
         title="Editar BPM"
         subtitle={results.find((item) => bpmEditor && isTrackMatchId(item, bpmEditor.trackId))?.title || ''}
         initialBpm={bpmEditor?.bpm || DEFAULT_BPM}
+        offsetBottomPx={140}
         onClose={() => setBpmEditor(null)}
         onSave={(bpm) => {
           if (!bpmEditor) return

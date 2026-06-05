@@ -1,6 +1,6 @@
 import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
-import { getApiUrl } from '../config'
+import { getApiUrl, getAuthApiUrl } from '../config'
 
 interface AuthUser {
   id: string
@@ -8,15 +8,61 @@ interface AuthUser {
   lastName: string
   email: string
   username?: string | null
-  role: 'ADMINISTRADOR' | 'INSTRUCTOR' | 'DJ'
+  role: 'ROOT' | 'ADMINISTRADOR' | 'INSTRUCTOR' | 'DJ'
   scopes: string[]
   mustChangePassword: boolean
   djApproved?: boolean
   subscriptionActive?: boolean
+  mfaEnabled?: boolean
+  menus?: MenuItem[]
 }
 type AuthRole = AuthUser['role']
 
-const decodeJwtPayload = (token: string): Record<string, any> | null => {
+export interface MenuItem {
+  id: number
+  title: string
+  icon?: string | null
+  active?: boolean
+}
+
+export interface AuthSessionDevice {
+  id: string
+  current: boolean
+  userAgent?: string | null
+  ipAddress?: string | null
+  createdAt: string
+  updatedAt: string
+  expiresAt: string
+}
+
+const MENU_STORAGE_KEY = 'xtreme-menu'
+
+const readStoredMenus = (): MenuItem[] => {
+  if (typeof window === 'undefined') return []
+  try {
+    const raw = localStorage.getItem(MENU_STORAGE_KEY)
+    const parsed = raw ? JSON.parse(raw) : []
+    return Array.isArray(parsed) ? parsed : []
+  } catch {
+    return []
+  }
+}
+
+const persistMenus = (menus: MenuItem[]) => {
+  if (typeof window === 'undefined') return
+  try {
+    localStorage.setItem(MENU_STORAGE_KEY, JSON.stringify(Array.isArray(menus) ? menus : []))
+  } catch {
+    // ignore storage errors
+  }
+}
+
+const notifyAuthExpired = () => {
+  if (typeof window === 'undefined') return
+  window.dispatchEvent(new CustomEvent('xtm:auth-expired', { detail: { source: 'auth' } }))
+}
+
+export const decodeJwtPayload = (token: string): Record<string, any> | null => {
   try {
     const payload = token.split('.')[1]
     if (!payload) return null
@@ -27,6 +73,12 @@ const decodeJwtPayload = (token: string): Record<string, any> | null => {
   } catch {
     return null
   }
+}
+
+export const getSessionIdFromToken = (token: string | null) => {
+  if (!token) return ''
+  const payload = decodeJwtPayload(token)
+  return typeof payload?.sessionId === 'string' ? payload.sessionId : ''
 }
 
 const patchUserFromToken = (token: string | null, user: AuthUser | null): AuthUser | null => {
@@ -43,24 +95,38 @@ const patchUserFromToken = (token: string | null, user: AuthUser | null): AuthUs
   }
 }
 
+type AuthFetchOptions = RequestInit & { skipRefresh?: boolean }
+
 interface AuthState {
   token: string | null
   user: AuthUser | null
+  menus: MenuItem[]
   isAuthenticated: boolean
   hasHydrated: boolean
   setHasHydrated: (value: boolean) => void
-  login: (email: string, password: string) => Promise<{ mustChangePassword: boolean }>
-  register: (data: { name: string; lastName: string; email: string; cedula: string; requestedRole: 'INSTRUCTOR' | 'DJ' }) => Promise<void>
-  changePassword: (currentPassword: string, newPassword: string, username?: string) => Promise<void>
+  login: (email: string, password: string) => Promise<{ mustChangePassword: boolean } | { mfaRequired: true; challengeId: string; expiresAt: string }>
+  verifyLoginMfa: (challengeId: string, code: string) => Promise<{ mustChangePassword: boolean }>
+  register: (data: { name: string; lastName: string; email: string; cedula: string; password: string; requestedRole: 'INSTRUCTOR' | 'DJ' }) => Promise<void>
+  changePassword: (currentPassword: string, newPassword: string, confirmPassword?: string, mfaCode?: string, username?: string) => Promise<void>
   requestPasswordRecovery: (email: string) => Promise<string>
-  validatePasswordRecoveryToken: (token: string) => Promise<{ valid: boolean; emailHint?: string; expiresAt?: string }>
-  resetPasswordWithToken: (token: string, newPassword: string, confirmPassword: string) => Promise<void>
+  validatePasswordRecoveryToken: (token: string) => Promise<{ valid: boolean; emailHint?: string; expiresAt?: string; mfaRequired?: boolean }>
+  resetPasswordWithToken: (token: string, newPassword: string, confirmPassword: string, mfaCode?: string) => Promise<void>
+  getMfaStatus: () => Promise<{ enabled: boolean }>
+  startMfaSetup: () => Promise<{ otpauth: string; qrDataUrl: string }>
+  verifyMfaSetup: (code: string) => Promise<void>
+  disableMfa: (password: string, code: string) => Promise<void>
+  refreshSession: () => Promise<boolean>
+  authFetch: (url: string, options?: AuthFetchOptions) => Promise<Response>
+  listSessions: () => Promise<AuthSessionDevice[]>
+  revokeSession: (sessionId: string) => Promise<{ revokedCurrent: boolean }>
+  revokeOtherSessions: () => Promise<{ revokedCount: number }>
   refreshMe: () => Promise<void>
   updateUsername: (username: string) => Promise<void>
-  logout: () => void
+  logout: () => Promise<void>
   getHeaders: () => Record<string, string>
   hasScope: (scope: string) => boolean
   isAdmin: () => boolean
+  canUseDjMix: () => boolean
 }
 
 export const useAuthStore = create<AuthState>()(
@@ -68,6 +134,7 @@ export const useAuthStore = create<AuthState>()(
     (set, get) => ({
       token: null,
       user: null,
+      menus: readStoredMenus(),
       isAuthenticated: false,
       hasHydrated: false,
       setHasHydrated: (value) => set({ hasHydrated: value }),
@@ -79,43 +146,139 @@ export const useAuthStore = create<AuthState>()(
       hasScope: (scope) => {
         const user = get().user
         if (!user) return false
-        if (user.role === 'ADMINISTRADOR') return true
         return user.scopes.includes('*') || user.scopes.includes(scope)
       },
-      isAdmin: () => get().user?.role === 'ADMINISTRADOR',
+      isAdmin: () => ['ADMINISTRADOR', 'ROOT'].includes(String(get().user?.role || '')),
+      canUseDjMix: () => String(get().user?.role || '') === 'ROOT',
 
-      login: async (email, password) => {
-        const res = await fetch(getApiUrl('/auth/login'), {
+      refreshSession: async () => {
+        const res = await fetch(getAuthApiUrl('/auth/refresh'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email, password })
+          body: JSON.stringify({}),
+          credentials: 'include',
+        }).catch(() => null)
+        if (!res) return true
+        if (res.status === 401) {
+          notifyAuthExpired()
+          return false
+        }
+        if (!res.ok) return true
+        const data = await res.json().catch(() => null)
+        if (!data?.token || !data?.user) return true
+        const nextUser = patchUserFromToken(data.token, data.user)
+        const nextMenus: MenuItem[] = Array.isArray(data?.menus)
+          ? data.menus
+          : Array.isArray(nextUser?.menus)
+            ? nextUser!.menus!
+            : get().menus
+        persistMenus(nextMenus)
+        set({ token: data.token, user: nextUser, menus: nextMenus, isAuthenticated: true })
+        return true
+      },
+
+      authFetch: async (url, options = {}) => {
+        const { skipRefresh, ...fetchOptions } = options
+        const res = await fetch(url, {
+          ...fetchOptions,
+          credentials: 'include',
+        })
+        if (res.status !== 401) return res
+        if (skipRefresh) {
+          notifyAuthExpired()
+          return res
+        }
+        const refreshed = await get().refreshSession()
+        if (!refreshed) return res
+        return fetch(url, {
+          ...fetchOptions,
+          headers: {
+            ...(fetchOptions.headers as Record<string, string> | undefined),
+            ...get().getHeaders(),
+          },
+          credentials: 'include',
+        })
+      },
+
+      login: async (email, password) => {
+        const res = await fetch(getAuthApiUrl('/auth/login'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email, password }),
+          credentials: 'include',
         })
         const data = await res.json()
         if (!res.ok) throw new Error(data.error || 'Error al iniciar sesión')
-        set({ token: data.token, user: patchUserFromToken(data.token, data.user), isAuthenticated: true })
-        return { mustChangePassword: data.mustChangePassword }
+        if (data?.mfaRequired) {
+          return {
+            mfaRequired: true,
+            challengeId: String(data.challengeId || ''),
+            expiresAt: String(data.expiresAt || ''),
+          }
+        }
+        const nextUser = patchUserFromToken(data.token, data.user)
+        const nextMenus: MenuItem[] = Array.isArray(data?.menus)
+          ? data.menus
+          : Array.isArray(nextUser?.menus)
+            ? nextUser!.menus!
+            : []
+        persistMenus(nextMenus)
+        set({ token: data.token, user: nextUser, menus: nextMenus, isAuthenticated: true })
+        return { mustChangePassword: Boolean(nextUser?.mustChangePassword ?? data.mustChangePassword) }
       },
 
-      register: async ({ name, lastName, email, cedula, requestedRole }) => {
-        const res = await fetch(getApiUrl('/auth/register'), {
+      verifyLoginMfa: async (challengeId, code) => {
+        const res = await fetch(getAuthApiUrl('/auth/mfa/verify-login'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name, lastName, email, cedula, requestedRole })
+          body: JSON.stringify({ challengeId, code }),
+          credentials: 'include',
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) throw new Error(data.error || 'Código MFA inválido')
+        const nextUser = patchUserFromToken(data.token, data.user)
+        const nextMenus: MenuItem[] = Array.isArray(data?.menus)
+          ? data.menus
+          : Array.isArray(nextUser?.menus)
+            ? nextUser!.menus!
+            : []
+        persistMenus(nextMenus)
+        set({ token: data.token, user: nextUser, menus: nextMenus, isAuthenticated: true })
+        return { mustChangePassword: Boolean(nextUser?.mustChangePassword ?? data.mustChangePassword) }
+      },
+
+      register: async ({ name, lastName, email, cedula, password, requestedRole }) => {
+        const res = await fetch(getAuthApiUrl('/auth/register'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name, lastName, email, cedula, password, requestedRole })
         })
         const data = await res.json()
         if (!res.ok) throw new Error(data.error || 'Error al registrarse')
       },
 
-      changePassword: async (currentPassword, newPassword, username) => {
-        const res = await fetch(getApiUrl('/auth/change-password'), {
+      changePassword: async (currentPassword, newPassword, confirmPassword, mfaCode, username) => {
+        const res = await get().authFetch(getAuthApiUrl('/auth/change-password'), {
           method: 'POST',
           headers: get().getHeaders(),
-          body: JSON.stringify({ currentPassword, newPassword, username })
+          body: JSON.stringify({
+            currentPassword,
+            newPassword,
+            confirmPassword: confirmPassword || newPassword,
+            ...(mfaCode ? { mfaCode } : {}),
+            ...(username ? { username } : {}),
+          })
         })
         const data = await res.json()
         if (!res.ok) throw new Error(data.error || 'Error al cambiar contraseña')
         if (data?.user) {
-          set({ user: data.user })
+          const nextMenus: MenuItem[] = Array.isArray(data?.menus)
+            ? data.menus
+            : Array.isArray(data.user?.menus)
+              ? data.user.menus
+              : get().menus
+          persistMenus(nextMenus)
+          set({ user: data.user, menus: nextMenus })
         } else {
           set(s => ({
             user: s.user
@@ -126,7 +289,7 @@ export const useAuthStore = create<AuthState>()(
       },
 
       requestPasswordRecovery: async (email) => {
-        const res = await fetch(getApiUrl('/auth/password-recovery/request'), {
+        const res = await fetch(getAuthApiUrl('/auth/password-recovery/request'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ email }),
@@ -137,7 +300,7 @@ export const useAuthStore = create<AuthState>()(
       },
 
       validatePasswordRecoveryToken: async (token) => {
-        const url = `${getApiUrl('/auth/password-recovery/validate')}?token=${encodeURIComponent(token)}`
+        const url = `${getAuthApiUrl('/auth/password-recovery/validate')}?token=${encodeURIComponent(token)}`
         const res = await fetch(url)
         const data = await res.json().catch(() => ({}))
         if (!res.ok) throw new Error(data.error || 'El link de recuperación es inválido o expiró')
@@ -145,29 +308,113 @@ export const useAuthStore = create<AuthState>()(
           valid: !!data.valid,
           emailHint: data.emailHint,
           expiresAt: data.expiresAt,
+          mfaRequired: Boolean(data.mfaRequired),
         }
       },
 
-      resetPasswordWithToken: async (token, newPassword, confirmPassword) => {
-        const res = await fetch(getApiUrl('/auth/password-recovery/reset'), {
+      resetPasswordWithToken: async (token, newPassword, confirmPassword, mfaCode) => {
+        const res = await fetch(getAuthApiUrl('/auth/password-recovery/reset'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ token, newPassword, confirmPassword }),
+          body: JSON.stringify({ token, newPassword, confirmPassword, ...(mfaCode ? { mfaCode } : {}) }),
         })
         const data = await res.json().catch(() => ({}))
         if (!res.ok) throw new Error(data.error || 'No se pudo restablecer la contraseña')
       },
 
+      getMfaStatus: async () => {
+        const res = await get().authFetch(getAuthApiUrl('/auth/mfa/status'), {
+          headers: get().getHeaders(),
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) throw new Error(data.error || 'No se pudo consultar MFA')
+        return { enabled: Boolean(data.enabled) }
+      },
+
+      startMfaSetup: async () => {
+        const res = await get().authFetch(getAuthApiUrl('/auth/mfa/setup/start'), {
+          method: 'POST',
+          headers: get().getHeaders(),
+          body: JSON.stringify({}),
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) throw new Error(data.error || 'No se pudo iniciar MFA')
+        return { otpauth: String(data.otpauth || ''), qrDataUrl: String(data.qrDataUrl || '') }
+      },
+
+      verifyMfaSetup: async (code) => {
+        const res = await get().authFetch(getAuthApiUrl('/auth/mfa/setup/verify'), {
+          method: 'POST',
+          headers: get().getHeaders(),
+          body: JSON.stringify({ code }),
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) throw new Error(data.error || 'Código MFA inválido')
+        set((s) => ({ user: s.user ? { ...s.user, mfaEnabled: true } as any : null }))
+      },
+
+      disableMfa: async (password, code) => {
+        const res = await get().authFetch(getAuthApiUrl('/auth/mfa/disable'), {
+          method: 'POST',
+          headers: get().getHeaders(),
+          body: JSON.stringify({ password, code }),
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) throw new Error(data.error || 'No se pudo desactivar MFA')
+        set((s) => ({ user: s.user ? { ...s.user, mfaEnabled: false } as any : null }))
+      },
+
+      listSessions: async () => {
+        const res = await get().authFetch(getAuthApiUrl('/auth/sessions'), {
+          headers: get().getHeaders(),
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) throw new Error(data.error || 'No se pudieron cargar las sesiones')
+        return Array.isArray(data.sessions) ? data.sessions : []
+      },
+
+      revokeSession: async (sessionId) => {
+        const res = await get().authFetch(getAuthApiUrl(`/auth/sessions/${encodeURIComponent(sessionId)}/revoke`), {
+          method: 'POST',
+          headers: get().getHeaders(),
+          body: JSON.stringify({}),
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) throw new Error(data.error || 'No se pudo cerrar la sesión')
+        return { revokedCurrent: Boolean(data.revokedCurrent) }
+      },
+
+      revokeOtherSessions: async () => {
+        const res = await get().authFetch(getAuthApiUrl('/auth/sessions/revoke-others'), {
+          method: 'POST',
+          headers: get().getHeaders(),
+          body: JSON.stringify({}),
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) throw new Error(data.error || 'No se pudieron cerrar las sesiones')
+        return { revokedCount: Number(data.revokedCount || 0) }
+      },
+
       refreshMe: async () => {
         const token = get().token
         if (!token) return
-        const res = await fetch(getApiUrl('/auth/me'), {
+        const res = await get().authFetch(getAuthApiUrl('/auth/me'), {
           headers: get().getHeaders(),
         }).catch(() => null)
         if (!res?.ok) return
         const data = await res.json().catch(() => null)
         if (!data) return
-        set((s) => ({ user: patchUserFromToken(s.token, data) }))
+        set((s) => {
+          const userPayload = data?.user || data
+          const nextUser = patchUserFromToken(s.token, userPayload)
+          const nextMenus = Array.isArray(data?.menus)
+            ? data.menus
+            : Array.isArray(nextUser?.menus)
+              ? nextUser!.menus!
+              : s.menus
+          persistMenus(nextMenus)
+          return { user: nextUser, menus: nextMenus }
+        })
       },
 
       updateUsername: async (username) => {
@@ -178,16 +425,41 @@ export const useAuthStore = create<AuthState>()(
         })
         const data = await res.json()
         if (!res.ok) throw new Error(data.error || 'No se pudo actualizar username')
-        if (data?.user) set({ user: data.user })
+        if (data?.user) {
+          const nextMenus: MenuItem[] = Array.isArray(data?.menus)
+            ? data.menus
+            : Array.isArray(data.user?.menus)
+              ? data.user.menus
+              : get().menus
+          persistMenus(nextMenus)
+          set({ user: data.user, menus: nextMenus })
+        }
       },
 
-      logout: () => {
-        set({ token: null, user: null, isAuthenticated: false })
+      logout: async () => {
+        const token = get().token
+        const headers = token ? { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' } : { 'Content-Type': 'application/json' }
+        set({ token: null, user: null, menus: [], isAuthenticated: false })
         try {
           localStorage.removeItem('xtreme-auth')
+          localStorage.removeItem(MENU_STORAGE_KEY)
         } catch {
           // ignore storage cleanup errors
         }
+        if (token) {
+          await fetch(getAuthApiUrl('/auth/logout'), {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({}),
+            credentials: 'include',
+          }).catch(() => null)
+        }
+        await fetch(getAuthApiUrl('/auth/session/clear-cookie'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+          credentials: 'include',
+        }).catch(() => null)
       }
     }),
     {
@@ -202,6 +474,7 @@ export const useAuthStore = create<AuthState>()(
       partialize: (state) => ({
         token: state.token,
         user: state.user,
+        menus: state.menus,
         isAuthenticated: state.isAuthenticated,
       }),
     }

@@ -12,14 +12,20 @@ export default function Login() {
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [showPass, setShowPass] = useState(false)
+  const [mfaCode, setMfaCode] = useState('')
+  const [mfaChallenge, setMfaChallenge] = useState<{ id: string; expiresAt?: string } | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const login = useAuthStore(s => s.login)
+  const verifyLoginMfa = useAuthStore(s => s.verifyLoginMfa)
   const fetchLibrary = useLibraryStore(s => s.fetchLibrary)
   const navigate = useNavigate()
   const location = useLocation()
   const successNotice = typeof (location.state as any)?.resetPasswordSuccess === 'string'
     ? (location.state as any).resetPasswordSuccess
+    : ''
+  const sessionNotice = typeof (location.state as any)?.sessionExpiredMessage === 'string'
+    ? (location.state as any).sessionExpiredMessage
     : ''
 
   const handleLogin = async (e: React.FormEvent) => {
@@ -33,7 +39,35 @@ export default function Login() {
     setLoading(true)
     setError('')
     try {
-      const { mustChangePassword } = await login(normalizedEmail, password)
+      const result = await login(normalizedEmail, password)
+      if ('mfaRequired' in result) {
+        if (!result.challengeId) throw new Error('No se pudo iniciar la validación MFA')
+        setMfaChallenge({ id: result.challengeId, expiresAt: result.expiresAt })
+        setMfaCode('')
+        return
+      }
+      await fetchLibrary()
+      if (result.mustChangePassword) navigate('/change-password')
+      else navigate('/')
+    } catch (err: any) {
+      setError(err.message)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const handleMfaSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!mfaChallenge?.id) return
+    const code = mfaCode.trim()
+    if (!/^\d{6}$/.test(code)) {
+      setError('Ingresa el código de 6 dígitos')
+      return
+    }
+    setLoading(true)
+    setError('')
+    try {
+      const { mustChangePassword } = await verifyLoginMfa(mfaChallenge.id, code)
       await fetchLibrary()
       if (mustChangePassword) navigate('/change-password')
       else navigate('/')
@@ -66,8 +100,50 @@ export default function Login() {
 
       {/* Card */}
       <div className="w-full max-w-sm rounded-3xl p-7 relative z-10 fade-in-up liquid-glass-strong">
-        <h2 className="text-xl font-bold mb-6">Iniciar sesión</h2>
+        <h2 className="text-xl font-bold mb-6">{mfaChallenge ? 'Verificación MFA' : 'Iniciar sesión'}</h2>
 
+        {mfaChallenge ? (
+          <form onSubmit={handleMfaSubmit} className="space-y-4">
+            <p className="text-sm theme-text-muted">
+              Ingresa el código de Google Authenticator para completar el inicio de sesión.
+            </p>
+            <div>
+              <label className="text-xs theme-text-muted font-semibold uppercase tracking-wider">Código MFA</label>
+              <input
+                type="text"
+                value={mfaCode}
+                onChange={e => setMfaCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                placeholder="123456"
+                inputMode="numeric"
+                maxLength={6}
+                className="mt-1 w-full theme-surface border rounded-xl px-4 py-3 text-sm outline-none focus:border-xtreme-green transition-colors tracking-[0.4em]"
+              />
+            </div>
+            {error && <p className="text-red-400 text-sm">{error}</p>}
+            <button type="submit" disabled={loading}
+              className="w-full btn-base btn-primary py-3.5 rounded-xl flex items-center justify-center space-x-2 disabled:opacity-50 transition-opacity mt-2 shadow-[0_10px_20px_rgba(164,212,108,0.28)]">
+              {loading ? (
+                <div className="flex items-center gap-2">
+                  <div className="w-5 h-5 border-2 border-black border-t-transparent rounded-full animate-spin" />
+                  <span className="text-sm">Validando...</span>
+                </div>
+              ) : (
+                <span>Validar código</span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMfaChallenge(null)
+                setMfaCode('')
+                setError('')
+              }}
+              className="w-full text-xs theme-text-muted hover:text-xtreme-green transition-colors"
+            >
+              Volver al login
+            </button>
+          </form>
+        ) : (
         <form onSubmit={handleLogin} className="space-y-4">
           <div>
             <label className="text-xs theme-text-muted font-semibold uppercase tracking-wider">Email</label>
@@ -97,6 +173,7 @@ export default function Login() {
             </div>
           </div>
           {successNotice && <p className="text-xtreme-green text-sm">{successNotice}</p>}
+          {sessionNotice && <p className="text-amber-300 text-sm">{sessionNotice}</p>}
           {error && <p className="text-red-400 text-sm">{error}</p>}
           <button type="submit" disabled={loading}
             className="w-full btn-base btn-primary py-3.5 rounded-xl flex items-center justify-center space-x-2 disabled:opacity-50 transition-opacity mt-2 shadow-[0_10px_20px_rgba(164,212,108,0.28)]">
@@ -110,11 +187,8 @@ export default function Login() {
             )}
           </button>
         </form>
+        )}
 
-        <p className="text-center theme-text-muted text-sm mt-6">
-          ¿Sin cuenta?{' '}
-          <Link to="/register" className="text-xtreme-green font-semibold hover:underline">Regístrate</Link>
-        </p>
       </div>
     </div>
   )

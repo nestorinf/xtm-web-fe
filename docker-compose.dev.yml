@@ -10,6 +10,9 @@ services:
       - /app/node_modules
     environment:
       - VITE_API_URL=/api
+      - VITE_NOTIFICATIONS_API_URL=http://localhost:3200/api
+      - VITE_NOTIFICATIONS_SOCKET_URL=http://localhost:3200
+      - VITE_NOTIFICATIONS_SOCKET_PATH=/socket.io
     networks:
       - xtreme-network
 

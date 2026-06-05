@@ -310,8 +310,56 @@ label {
   }
 }
 
+@keyframes promoSlideIn {
+  from {
+    opacity: 0;
+    transform: translateX(22px) scale(1.02);
+  }
+
+  to {
+    opacity: 0.6;
+    transform: translateX(0) scale(1);
+  }
+}
+
+@keyframes topSheetIn {
+  from {
+    opacity: 0;
+    transform: translateY(-16px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes promotionSheetIn {
+  from {
+    opacity: 0;
+    transform: translateY(28px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
 .fade-in-up {
   animation: fadeInUp 0.35s ease-out forwards;
+}
+
+.promo-slide-in {
+  animation: promoSlideIn 0.55s ease-out forwards;
+}
+
+.top-sheet-in {
+  animation: topSheetIn 0.28s ease-out forwards;
+}
+
+.promotion-sheet-in {
+  animation: promotionSheetIn 0.24s ease-out forwards;
 }
 
 /* Keep last list item away from mini-player/nav overlap */
@@ -344,6 +392,10 @@ label {
 
 .marquee-row:hover .marquee-title-track,
 .marquee-row:focus-within .marquee-title-track {
+  animation: marqueeText 12s linear infinite alternate;
+}
+
+.marquee-title-track.marquee-auto {
   animation: marqueeText 12s linear infinite alternate;
 }
 
@@ -631,6 +683,40 @@ button:focus-visible,
 .theme-hero-search-input,
 .theme-hero-search-input::placeholder {
   color: color-mix(in srgb, var(--text-primary) 84%, var(--text-muted)) !important;
+}
+
+.xtm-datepicker {
+  background: color-mix(in srgb, var(--bg-elevated) 92%, #000 8%) !important;
+  color: var(--text-primary) !important;
+}
+
+.xtm-datepicker .react-datepicker__header {
+  background: color-mix(in srgb, var(--bg-surface) 92%, #000 8%) !important;
+  border-bottom: 1px solid var(--border-subtle) !important;
+}
+
+.xtm-datepicker .react-datepicker__current-month,
+.xtm-datepicker .react-datepicker-time__header,
+.xtm-datepicker .react-datepicker-year-header,
+.xtm-datepicker .react-datepicker__day-name,
+.xtm-datepicker .react-datepicker__day,
+.xtm-datepicker .react-datepicker__month-text,
+.xtm-datepicker .react-datepicker__quarter-text,
+.xtm-datepicker .react-datepicker__year-text {
+  color: var(--text-primary) !important;
+}
+
+.xtm-datepicker .react-datepicker__day:hover,
+.xtm-datepicker .react-datepicker__month-text:hover,
+.xtm-datepicker .react-datepicker__quarter-text:hover,
+.xtm-datepicker .react-datepicker__year-text:hover {
+  background: color-mix(in srgb, var(--accent-primary) 28%, transparent) !important;
+}
+
+.xtm-datepicker .react-datepicker__day--selected,
+.xtm-datepicker .react-datepicker__day--keyboard-selected {
+  background: var(--accent-primary) !important;
+  color: #0b1019 !important;
 }
 
 .theme-floating-back {

@@ -1,8 +1,10 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type TouchEvent } from 'react'
 import { Routes, Route, NavLink, useLocation, Navigate, useNavigate } from 'react-router-dom'
 import { usePlayerStore } from './stores/playerStore'
 import { useLibraryStore } from './stores/libraryStore'
-import { useAuthStore } from './stores/authStore'
+import { getSessionIdFromToken, useAuthStore } from './stores/authStore'
+import type { AuthSessionDevice, MenuItem } from './stores/authStore'
+import type { TrackPromotionItem } from './stores/libraryStore'
 import { cacheTracksInBackground } from './audioCache'
 import { useLocalStore } from './stores/localStore'
 import Home from './views/Home'
@@ -10,19 +12,32 @@ import Search from './views/Search'
 import Library from './views/Library'
 import Mixer from './views/Mixer'
 import AdminUsers from './views/AdminUsers'
+import DjPromotions from './views/DjPromotions'
+import AppVersions from './views/AppVersions'
 import PlaylistDetail from './views/PlaylistDetail'
 import Login from './views/Login'
-import Register from './views/Register'
 import ChangePassword from './views/ChangePassword'
 import ForgotPassword from './views/ForgotPassword'
 import ResetPassword from './views/ResetPassword'
 import { getEffectiveTrackBpm } from './utils/bpmStore'
 import BpmEditorSheet from './components/BpmEditorSheet'
+import TopPromptStack, { topPromptStackOffsetClass, type TopPromptItem } from './components/TopPromptStack'
+import { getApiUrl } from './config'
+import { notificationSocket } from './services/notificationSocket'
 
 const Icon = ({ name, className = '', style }: { name: string; className?: string; style?: React.CSSProperties }) => (
   <span className={`material-icons ${className}`} style={style}>{name}</span>
 )
-const MIX_KEYS = ['1A', '2A', '3A', '4A', '5A', '6A', '7A', '8A', '1B', '2B', '3B', '4B']
+type MembershipPaymentRequest = {
+  id: number
+  paymentDate: string
+  bankName: string
+  amount: number | string
+  referenceNo: string
+  status: 'PENDING' | 'APPROVED' | 'REJECTED'
+  reviewedAt?: string | null
+  createdAt: string
+}
 const DEFAULT_BPM = 120
 const THEME_KEY = 'xtm-theme'
 const THEMES = [
@@ -36,12 +51,82 @@ const THEMES = [
   { id: 'spotify', label: 'Spotify' },
 ] as const
 type ThemeId = typeof THEMES[number]['id']
+const normalizeBuildVersion = (value: unknown) =>
+  String(value ?? '')
+    .trim()
+    .replace(/^['"]+|['"]+$/g, '')
 
+const APP_BUILD_VERSION = normalizeBuildVersion(
+  import.meta.env.VITE_APP_BUILD_VERSION || import.meta.env.VITE_APP_VERSION || 'dev'
+)
+const readAuthRefreshIntervalMs = () => {
+  const rawMs = Number(import.meta.env.VITE_AUTH_REFRESH_INTERVAL_MS || 0)
+  if (Number.isFinite(rawMs) && rawMs > 0) return Math.max(30_000, rawMs)
+
+  const rawSeconds = Number(import.meta.env.VITE_AUTH_REFRESH_INTERVAL_SECONDS || 180)
+  const seconds = Number.isFinite(rawSeconds) && rawSeconds > 0 ? rawSeconds : 180
+  return Math.max(30_000, seconds * 1000)
+}
+const AUTH_REFRESH_INTERVAL_MS = readAuthRefreshIntervalMs()
 const formatTime = (s: number) => {
   if (!s || isNaN(s)) return '0:00'
   const m = Math.floor(s / 60)
   const sec = Math.floor(s % 60)
   return `${m}:${sec < 10 ? '0' : ''}${sec}`
+}
+
+const parseDurationToSec = (raw?: string | null) => {
+  const value = String(raw || '').trim()
+  if (!value) return 0
+  const parts = value.split(':').map((part) => Number(part))
+  if (parts.some((part) => Number.isNaN(part))) return 0
+  if (parts.length === 3) return Math.max(0, parts[0] * 3600 + parts[1] * 60 + parts[2])
+  if (parts.length === 2) return Math.max(0, parts[0] * 60 + parts[1])
+  if (parts.length === 1) return Math.max(0, parts[0])
+  return 0
+}
+
+const extractTimeRefsFromComment = (text: string) => {
+  const refs: number[] = []
+  const input = String(text || '')
+
+  const hhmmssRegex = /\b(\d{1,2}):([0-5]\d):([0-5]\d)\b/g
+  const mmssRegex = /\b(\d{1,3}):([0-5]\d)\b/g
+
+  for (const match of input.matchAll(hhmmssRegex)) {
+    const hh = Number(match[1] || 0)
+    const mm = Number(match[2] || 0)
+    const ss = Number(match[3] || 0)
+    refs.push(hh * 3600 + mm * 60 + ss)
+  }
+
+  for (const match of input.matchAll(mmssRegex)) {
+    const full = match[0]
+    if (/^\d{1,2}:[0-5]\d:[0-5]\d$/.test(full)) continue
+    const mm = Number(match[1] || 0)
+    const ss = Number(match[2] || 0)
+    refs.push(mm * 60 + ss)
+  }
+
+  return refs
+}
+
+const isCommentTimeActive = (text: string, playbackSec: number) => {
+  if (!Number.isFinite(playbackSec) || playbackSec < 0) return false
+  const refs = extractTimeRefsFromComment(text)
+  if (!refs.length) return false
+  const SNAP_WINDOW_SEC = 1.3
+  return refs.some((sec) => Math.abs(playbackSec - sec) <= SNAP_WINDOW_SEC)
+}
+
+const hasCommentTimeRefs = (text: string) => extractTimeRefsFromComment(text).length > 0
+
+type TrackUserComment = {
+  id: number
+  trackId: string
+  comment: string
+  createdAt: string
+  updatedAt?: string
 }
 
 function RequireAuth({ children }: { children: React.ReactNode }) {
@@ -57,18 +142,38 @@ export default function App() {
   const isAuthPage = authPages.includes(location.pathname)
 
   const isAuthenticated = useAuthStore(s => s.isAuthenticated)
+  const authToken = useAuthStore(s => s.token)
+  const authMenus = useAuthStore(s => s.menus)
   const hasHydrated = useAuthStore(s => s.hasHydrated)
   const mustChangePassword = useAuthStore(s => s.user?.mustChangePassword)
   const authUser = useAuthStore(s => s.user)
   const updateUsername = useAuthStore(s => s.updateUsername)
+  const refreshSession = useAuthStore(s => s.refreshSession)
+  const getMfaStatus = useAuthStore(s => s.getMfaStatus)
+  const startMfaSetup = useAuthStore(s => s.startMfaSetup)
+  const verifyMfaSetup = useAuthStore(s => s.verifyMfaSetup)
+  const disableMfa = useAuthStore(s => s.disableMfa)
+  const listSessions = useAuthStore(s => s.listSessions)
+  const revokeSession = useAuthStore(s => s.revokeSession)
+  const revokeOtherSessions = useAuthStore(s => s.revokeOtherSessions)
   const logout = useAuthStore(s => s.logout)
   const isAdmin = useAuthStore(s => s.isAdmin())
+  const isRoot = String(authUser?.role || '') === 'ROOT'
+  const canUseDjMix = useAuthStore(s => s.canUseDjMix())
+  const isDj = authUser?.role === 'DJ'
   const fetchLibrary = useLibraryStore(s => s.fetchLibrary)
   const notifications = useLibraryStore(s => s.notifications)
   const fetchNotifications = useLibraryStore(s => s.fetchNotifications)
+  const clearNotifications = useLibraryStore(s => s.clearNotifications)
   const markNotificationRead = useLibraryStore(s => s.markNotificationRead)
+  const dismissNotificationLocal = useLibraryStore(s => s.dismissNotificationLocal)
   const respondShare = useLibraryStore(s => s.respondShare)
   const fetchSharedPlaylists = useLibraryStore(s => s.fetchSharedPlaylists)
+  const getPromotionById = useLibraryStore(s => s.getPromotionById)
+  const buyPromotionTrack = useLibraryStore(s => s.buyPromotionTrack)
+  const fetchDjSharedPlaylists = useLibraryStore(s => s.fetchDjSharedPlaylists)
+  const releasePromotionPurchase = useLibraryStore(s => s.releasePromotionPurchase)
+  const rejectPromotionPurchase = useLibraryStore(s => s.rejectPromotionPurchase)
   const clearLibrarySession = useLibraryStore(s => s.clearSessionData)
 
   const currentTrack = usePlayerStore(s => s.currentTrack)
@@ -97,14 +202,51 @@ export default function App() {
   const [playerNewPL, setPlayerNewPL] = useState('')
   const [playerToast, setPlayerToast] = useState('')
   const [notifOpen, setNotifOpen] = useState(false)
+  const [clearingNotifications, setClearingNotifications] = useState(false)
   const [playerBpmEditor, setPlayerBpmEditor] = useState<{ trackId: string; bpm: number } | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [settingsView, setSettingsView] = useState<'main' | 'themes'>('main')
+  const [settingsView, setSettingsView] = useState<'main' | 'themes' | 'mfa' | 'sessions' | 'membership'>('main')
+  const [mfaEnabled, setMfaEnabled] = useState(false)
+  const [mfaQrDataUrl, setMfaQrDataUrl] = useState('')
+  const [mfaOtpAuth, setMfaOtpAuth] = useState('')
+  const [mfaCode, setMfaCode] = useState('')
+  const [mfaPassword, setMfaPassword] = useState('')
+  const [mfaLoading, setMfaLoading] = useState(false)
+  const [mfaError, setMfaError] = useState('')
+  const [sessionDevices, setSessionDevices] = useState<AuthSessionDevice[]>([])
+  const [sessionsLoading, setSessionsLoading] = useState(false)
+  const [sessionsError, setSessionsError] = useState('')
+  const [revokingSessionId, setRevokingSessionId] = useState<string | null>(null)
+  const [membershipForm, setMembershipForm] = useState({ paymentDate: '', bankName: '', amount: '', referenceNo: '' })
+  const [membershipLoading, setMembershipLoading] = useState(false)
+  const [membershipHistoryLoading, setMembershipHistoryLoading] = useState(false)
+  const [membershipMessage, setMembershipMessage] = useState('')
+  const [membershipError, setMembershipError] = useState('')
+  const [membershipRequests, setMembershipRequests] = useState<MembershipPaymentRequest[]>([])
   const [showProfileEdit, setShowProfileEdit] = useState(false)
   const [profileUsername, setProfileUsername] = useState('')
+  const [playerCommentsOpen, setPlayerCommentsOpen] = useState(false)
+  const [trackComments, setTrackComments] = useState<TrackUserComment[]>([])
+  const [commentDraft, setCommentDraft] = useState('')
+  const [isCommentsLoading, setIsCommentsLoading] = useState(false)
+  const [isSavingComment, setIsSavingComment] = useState(false)
+  const [deletingCommentId, setDeletingCommentId] = useState<number | null>(null)
+  const [promotionPreview, setPromotionPreview] = useState<TrackPromotionItem | null>(null)
+  const [promotionPreviewLoadingId, setPromotionPreviewLoadingId] = useState<string | null>(null)
+  const [promotionBuying, setPromotionBuying] = useState(false)
+  const [promotionDecisionLoadingId, setPromotionDecisionLoadingId] = useState<string | null>(null)
+  const [notificationActionIds, setNotificationActionIds] = useState<Record<string, boolean>>({})
+  const [promotionSwipeOffsetY, setPromotionSwipeOffsetY] = useState(0)
+  const [promotionSwipeDragging, setPromotionSwipeDragging] = useState(false)
+  const [promotionSwipeClosing, setPromotionSwipeClosing] = useState(false)
+  const [sessionExpiredOpen, setSessionExpiredOpen] = useState(false)
   const [isOffline, setIsOffline] = useState(() =>
     typeof navigator !== 'undefined' ? !navigator.onLine : false
   )
+  const [hasVersionUpdate, setHasVersionUpdate] = useState(false)
+  const [availableBuildVersion, setAvailableBuildVersion] = useState<string | null>(null)
+  const [checkingVersion, setCheckingVersion] = useState(false)
+  const [refreshingUpdate, setRefreshingUpdate] = useState(false)
   const [theme, setTheme] = useState<ThemeId>(() => {
     try {
       const saved = localStorage.getItem(THEME_KEY) as ThemeId | null
@@ -117,20 +259,137 @@ export default function App() {
   const notifButtonRef = useRef<HTMLButtonElement | null>(null)
   const notifPanelRef = useRef<HTMLDivElement | null>(null)
   const profileSheetRef = useRef<HTMLDivElement | null>(null)
+  const handledPromotionStateRef = useRef<string | null>(null)
+  const promotionSwipeStartRef = useRef<{ y: number; at: number } | null>(null)
+  const playerSwipeStartRef = useRef<{ x: number; y: number; at: number } | null>(null)
+  const playerSwipeCloseTimerRef = useRef<number | null>(null)
+  const sessionValidationRef = useRef(false)
+  const sessionExpiredLogoutRef = useRef(false)
+  const [playerSwipeOffsetY, setPlayerSwipeOffsetY] = useState(0)
+  const [playerSwipeClosing, setPlayerSwipeClosing] = useState(false)
+  const [playerSwipeDragging, setPlayerSwipeDragging] = useState(false)
 
   const showPlayerToast = (msg: string) => {
     setPlayerToast(msg)
     setTimeout(() => setPlayerToast(''), 2200)
   }
 
+  const normalizeMenuTitle = (value: string) => String(value || '').trim().toUpperCase()
+  const resolveMenuRoute = (title: string) => {
+    const key = normalizeMenuTitle(title)
+    if (key === 'INICIO') return '/'
+    if (key === 'BUSCAR') return '/search'
+    if (key === 'DJ MIX' || key === 'MIXER') return '/mixer'
+    if (key === 'BIBLIOTECA') return '/library'
+    return null
+  }
+
+  const buildNavFromMenus = (menus: MenuItem[]) => {
+    const defaults = [
+      { to: '/', icon: 'home', label: 'Inicio' },
+      { to: '/search', icon: 'search', label: 'Buscar' },
+      { to: '/library', icon: 'library_music', label: 'Biblioteca' },
+    ]
+    const dbEntries = (Array.isArray(menus) ? menus : [])
+      .filter((item) => item && item.active !== false)
+      .map((item) => {
+        const to = resolveMenuRoute(String(item.title || ''))
+        if (!to) return null
+        return {
+          to,
+          icon: String(item.icon || '').trim() || (
+            to === '/' ? 'home' : to === '/search' ? 'search' : to === '/mixer' ? 'graphic_eq' : 'library_music'
+          ),
+          label: String(item.title || '').trim() || (to === '/' ? 'Inicio' : to === '/search' ? 'Buscar' : to === '/mixer' ? 'DJ Mix' : 'Biblioteca'),
+        }
+      })
+      .filter((item): item is { to: string; icon: string; label: string } => !!item)
+
+    const filteredByRole = dbEntries.filter((entry) => (entry.to === '/mixer' ? canUseDjMix : true))
+    const merged = filteredByRole.length ? filteredByRole : defaults.filter((entry) => entry.to !== '/mixer')
+    const dedup = new Map<string, { to: string; icon: string; label: string }>()
+    merged.forEach((item) => dedup.set(item.to, item))
+    return Array.from(dedup.values())
+  }
+
+  const forceRefreshApp = async () => {
+    if (refreshingUpdate) return
+    setRefreshingUpdate(true)
+    setHasVersionUpdate(false)
+    setAvailableBuildVersion(null)
+    const fallbackReload = window.setTimeout(() => {
+      const fallbackUrl = new URL(window.location.href)
+      fallbackUrl.searchParams.set('_xtm_update', String(Date.now()))
+      window.location.replace(fallbackUrl.toString())
+    }, 3000)
+    try {
+      if (typeof window !== 'undefined' && 'caches' in window) {
+        const cacheKeys = await caches.keys()
+        await Promise.all(cacheKeys.map((key) => caches.delete(key)))
+      }
+    } catch {
+      // ignore cache cleanup errors
+    }
+    try {
+      if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+        const regs = await navigator.serviceWorker.getRegistrations()
+        await Promise.all(
+          regs.map(async (reg) => {
+            try {
+              await reg.update()
+            } catch {
+              // ignore update errors
+            }
+            try {
+              await reg.unregister()
+            } catch {
+              // ignore unregister errors
+            }
+          })
+        )
+      }
+    } catch {
+      // ignore sw update errors
+    }
+    window.clearTimeout(fallbackReload)
+    const nextUrl = new URL(window.location.href)
+    nextUrl.searchParams.set('_xtm_update', String(Date.now()))
+    window.location.replace(nextUrl.toString())
+  }
+
+  const cleanupUpdateQueryParam = () => {
+    if (typeof window === 'undefined') return
+    const current = new URL(window.location.href)
+    if (!current.searchParams.has('_xtm_update')) return
+    current.searchParams.delete('_xtm_update')
+    const nextSearch = current.searchParams.toString()
+    const cleanedUrl = `${current.pathname}${nextSearch ? `?${nextSearch}` : ''}${current.hash}`
+    window.history.replaceState({}, '', cleanedUrl)
+  }
+
+  const applyVersionAvailability = (buildVersion: string) => {
+    const required = normalizeBuildVersion(buildVersion)
+    if (!required) return
+    if (required === APP_BUILD_VERSION) {
+      setHasVersionUpdate(false)
+      setAvailableBuildVersion(null)
+      return
+    }
+    setHasVersionUpdate(true)
+    setAvailableBuildVersion(required)
+  }
+
   const profileRoleLabel =
-    authUser?.role === 'ADMINISTRADOR'
+    authUser?.role === 'ROOT'
+      ? 'Root'
+      : authUser?.role === 'ADMINISTRADOR'
       ? 'Administrador'
       : authUser?.role === 'DJ'
         ? 'DJ'
         : authUser?.role === 'INSTRUCTOR'
           ? 'Instructor'
           : 'Sin rol'
+  const canBuyPromotions = authUser?.role === 'INSTRUCTOR'
 
   const openProfileEditor = () => {
     setSettingsOpen(false)
@@ -154,6 +413,209 @@ export default function App() {
     }
   }
 
+  const openMfaSettings = async () => {
+    setSettingsView('mfa')
+    setMfaError('')
+    setMfaCode('')
+    setMfaPassword('')
+    setMfaQrDataUrl('')
+    setMfaOtpAuth('')
+    setMfaLoading(true)
+    try {
+      const status = await getMfaStatus()
+      setMfaEnabled(status.enabled)
+    } catch (error: any) {
+      setMfaError(error?.message || 'No se pudo consultar MFA')
+    } finally {
+      setMfaLoading(false)
+    }
+  }
+
+  const handleStartMfaSetup = async () => {
+    setMfaError('')
+    setMfaLoading(true)
+    try {
+      const setup = await startMfaSetup()
+      setMfaQrDataUrl(setup.qrDataUrl)
+      setMfaOtpAuth(setup.otpauth)
+      setMfaCode('')
+    } catch (error: any) {
+      setMfaError(error?.message || 'No se pudo generar el QR')
+    } finally {
+      setMfaLoading(false)
+    }
+  }
+
+  const handleVerifyMfaSetup = async () => {
+    const code = mfaCode.trim()
+    if (!/^\d{6}$/.test(code)) {
+      setMfaError('Ingresa el código de 6 dígitos')
+      return
+    }
+    setMfaError('')
+    setMfaLoading(true)
+    try {
+      await verifyMfaSetup(code)
+      setMfaEnabled(true)
+      setMfaQrDataUrl('')
+      setMfaOtpAuth('')
+      setMfaCode('')
+      showPlayerToast('MFA activado')
+    } catch (error: any) {
+      setMfaError(error?.message || 'Código MFA inválido')
+    } finally {
+      setMfaLoading(false)
+    }
+  }
+
+  const handleDisableMfa = async () => {
+    const code = mfaCode.trim()
+    if (!mfaPassword || !/^\d{6}$/.test(code)) {
+      setMfaError('Ingresa tu contraseña y el código de 6 dígitos')
+      return
+    }
+    setMfaError('')
+    setMfaLoading(true)
+    try {
+      await disableMfa(mfaPassword, code)
+      setMfaEnabled(false)
+      setMfaCode('')
+      setMfaPassword('')
+      showPlayerToast('MFA desactivado')
+    } catch (error: any) {
+      setMfaError(error?.message || 'No se pudo desactivar MFA')
+    } finally {
+      setMfaLoading(false)
+    }
+  }
+
+  const formatSessionDate = (value?: string | null) => {
+    if (!value) return 'Sin fecha'
+    const date = new Date(value)
+    if (Number.isNaN(date.getTime())) return 'Sin fecha'
+    return date.toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' })
+  }
+
+  const summarizeUserAgent = (value?: string | null) => {
+    const ua = String(value || '').trim()
+    if (!ua) return 'Dispositivo desconocido'
+    const browser = /CriOS|Chrome/i.test(ua)
+      ? 'Chrome'
+      : /Safari/i.test(ua)
+        ? 'Safari'
+        : /Firefox/i.test(ua)
+          ? 'Firefox'
+          : /Edg/i.test(ua)
+            ? 'Edge'
+            : 'Navegador'
+    const device = /iPhone/i.test(ua)
+      ? 'iPhone'
+      : /iPad/i.test(ua)
+        ? 'iPad'
+        : /Android/i.test(ua)
+          ? 'Android'
+          : /Macintosh|Mac OS/i.test(ua)
+            ? 'Mac'
+            : /Windows/i.test(ua)
+              ? 'Windows'
+              : 'Dispositivo'
+    return `${browser} · ${device}`
+  }
+
+  const openSessionsSettings = async () => {
+    setSettingsView('sessions')
+    setSessionsError('')
+    setSessionsLoading(true)
+    try {
+      setSessionDevices(await listSessions())
+    } catch (error: any) {
+      setSessionsError(error?.message || 'No se pudieron cargar las sesiones')
+      setSessionDevices([])
+    } finally {
+      setSessionsLoading(false)
+    }
+  }
+
+  const fetchMembershipRequests = async () => {
+    setMembershipHistoryLoading(true)
+    try {
+      const res = await fetch(getApiUrl('/auth/membership/payment-requests'), {
+        headers: useAuthStore.getState().getHeaders(),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (res.ok && Array.isArray(data.data)) setMembershipRequests(data.data)
+    } finally {
+      setMembershipHistoryLoading(false)
+    }
+  }
+
+  const openMembershipSettings = () => {
+    setSettingsView('membership')
+    setMembershipError('')
+    setMembershipMessage('')
+    void fetchMembershipRequests()
+  }
+
+  const submitMembershipPayment = async () => {
+    setMembershipError('')
+    setMembershipMessage('')
+    if (!membershipForm.paymentDate || !membershipForm.bankName.trim() || !membershipForm.amount.trim() || !membershipForm.referenceNo.trim()) {
+      setMembershipError('Completa fecha, banco, monto y referencia.')
+      return
+    }
+    setMembershipLoading(true)
+    try {
+      const res = await fetch(getApiUrl('/auth/membership/payment-request'), {
+        method: 'POST',
+        headers: useAuthStore.getState().getHeaders(),
+        body: JSON.stringify(membershipForm),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(data.error || 'No se pudo enviar el pago')
+      setMembershipMessage(data.message || 'Pago enviado para validación')
+      setMembershipForm({ paymentDate: '', bankName: '', amount: '', referenceNo: '' })
+      await fetchMembershipRequests()
+    } catch (error: any) {
+      setMembershipError(error?.message || 'No se pudo enviar el pago')
+    } finally {
+      setMembershipLoading(false)
+    }
+  }
+
+  const handleRevokeSession = async (sessionId: string) => {
+    if (!sessionId || revokingSessionId) return
+    setSessionsError('')
+    setRevokingSessionId(sessionId)
+    try {
+      const result = await revokeSession(sessionId)
+      if (result.revokedCurrent) {
+        void handleLogout()
+        return
+      }
+      setSessionDevices((prev) => prev.filter((item) => item.id !== sessionId))
+      showPlayerToast('Sesión cerrada')
+    } catch (error: any) {
+      setSessionsError(error?.message || 'No se pudo cerrar la sesión')
+    } finally {
+      setRevokingSessionId(null)
+    }
+  }
+
+  const handleRevokeOtherSessions = async () => {
+    if (revokingSessionId) return
+    setSessionsError('')
+    setRevokingSessionId('__others__')
+    try {
+      const result = await revokeOtherSessions()
+      setSessionDevices((prev) => prev.filter((item) => item.current))
+      showPlayerToast(`Sesiones cerradas: ${result.revokedCount}`)
+    } catch (error: any) {
+      setSessionsError(error?.message || 'No se pudieron cerrar las sesiones')
+    } finally {
+      setRevokingSessionId(null)
+    }
+  }
+
   const isTrackMatchId = (track: { id?: string; trackId?: string } | null | undefined, trackId: string) =>
     !!track && (track.id === trackId || track.trackId === trackId)
 
@@ -169,25 +631,147 @@ export default function App() {
     showPlayerToast(`BPM actualizado a ${bpm}`)
   }
 
-  // Fetch library on auth
+  // Fetch base data after auth state is fully hydrated (page refresh safe).
   useEffect(() => {
+    cleanupUpdateQueryParam()
+  }, [])
+
+  useEffect(() => {
+    if (isAuthenticated) sessionExpiredLogoutRef.current = false
+  }, [isAuthenticated])
+
+  useEffect(() => {
+    if (!hasHydrated) return
+    const onAuthExpired = (event: Event) => {
+      if (!useAuthStore.getState().isAuthenticated) return
+      const detail = event instanceof CustomEvent ? event.detail : null
+      const isSocketEvent = detail?.source === 'socket'
+      const eventSessionIds = Array.from(
+        new Set([
+          String(detail?.sessionId || '').trim(),
+          ...(Array.isArray(detail?.sessionIds) ? detail.sessionIds.map((sessionId: unknown) => String(sessionId || '').trim()) : []),
+        ].filter(Boolean))
+      )
+      const currentSessionId = getSessionIdFromToken(useAuthStore.getState().token)
+      if (isSocketEvent) {
+        console.info('[auth-expired] socket event received', {
+          eventSessionIds,
+          currentSessionId,
+          reason: detail?.reason,
+        })
+        if (!eventSessionIds.length || !currentSessionId) {
+          console.warn('[auth-expired] socket event ignored: missing session id', {
+            eventSessionIds,
+            currentSessionIdPresent: Boolean(currentSessionId),
+          })
+          return
+        }
+        if (!eventSessionIds.includes(currentSessionId)) {
+          console.info('[auth-expired] socket event ignored: different session', {
+            eventSessionIds,
+            currentSessionId,
+          })
+          return
+        }
+      }
+      console.info('[auth-expired] opening expired session modal', {
+        source: detail?.source || 'auth',
+        currentSessionId,
+      })
+      notificationSocket.disconnect()
+      stopAndClose()
+      setNotifOpen(false)
+      setSettingsOpen(false)
+      setSessionExpiredOpen(true)
+    }
+    window.addEventListener('xtm:auth-expired', onAuthExpired)
+    return () => window.removeEventListener('xtm:auth-expired', onAuthExpired)
+  }, [hasHydrated])
+
+  useEffect(() => {
+    if (!hasHydrated) return
+    if (!isAuthenticated) {
+      sessionValidationRef.current = false
+      return
+    }
+    if (sessionValidationRef.current) return
     if (typeof navigator !== 'undefined' && !navigator.onLine) return
-    if (isAuthenticated) {
+
+    sessionValidationRef.current = true
+    void refreshSession().catch(() => null)
+  }, [hasHydrated, isAuthenticated])
+
+  useEffect(() => {
+    if (!hasHydrated || !isAuthenticated) return
+    const refreshQuietly = () => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return
+      void refreshSession().catch(() => null)
+    }
+    const timer = window.setInterval(refreshQuietly, AUTH_REFRESH_INTERVAL_MS)
+    return () => window.clearInterval(timer)
+  }, [hasHydrated, isAuthenticated, refreshSession])
+
+  useEffect(() => {
+    if (!hasHydrated) return
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return
+    if (isAuthenticated && authToken) {
       fetchLibrary()
       fetchNotifications()
       fetchSharedPlaylists()
     }
-  }, [isAuthenticated])
+  }, [hasHydrated, isAuthenticated, authToken])
 
   useEffect(() => {
-    if (typeof navigator !== 'undefined' && !navigator.onLine) return
-    if (!isAuthenticated) return
-    const timer = setInterval(() => {
-      if (typeof document !== 'undefined' && document.hidden) return
-      fetchNotifications()
-    }, 15000)
-    return () => clearInterval(timer)
-  }, [isAuthenticated, fetchNotifications])
+    if (!isAuthenticated || !authToken) {
+      notificationSocket.disconnect()
+      return
+    }
+
+    notificationSocket.connect(authToken)
+    return () => {
+      notificationSocket.disconnect()
+    }
+  }, [isAuthenticated, authToken])
+
+  useEffect(() => {
+    if (!hasHydrated || !isAuthenticated || !authToken) return
+    if (checkingVersion) return
+    if (refreshingUpdate) return
+    setCheckingVersion(true)
+    void fetch(getApiUrl(`/auth/app-version?buildVersion=${encodeURIComponent(APP_BUILD_VERSION)}`), {
+      headers: useAuthStore.getState().getHeaders(),
+    })
+      .then(async (res) => {
+        const json = await res.json().catch(() => null)
+        if (!res.ok || !json) return
+        const buildVersion = normalizeBuildVersion(json?.appVersion?.buildVersion || '')
+        applyVersionAvailability(buildVersion)
+      })
+      .catch(() => null)
+      .finally(() => setCheckingVersion(false))
+  }, [hasHydrated, isAuthenticated, authToken, refreshingUpdate])
+
+  useEffect(() => {
+    if (!notifications.length) return
+    const relevant = [...notifications]
+      .reverse()
+      .find((item) => String(item?.payload?.action || '') === 'app:version:published')
+    if (!relevant) return
+    const buildVersion = normalizeBuildVersion(relevant.payload?.buildVersion || '')
+    if (!buildVersion) return
+    applyVersionAvailability(buildVersion)
+  }, [notifications])
+
+  useEffect(() => {
+    if (!isAuthenticated || !currentTrack) return
+    const kind = String(currentTrack.id || '').startsWith('playlist_') ? 'playlist' : 'track'
+    notificationSocket.sendPlaybackStatus({
+      kind,
+      title: currentTrack.title || 'Reproduciendo',
+      itemId: currentTrack.id,
+      status: isPlaying ? 'playing' : 'paused',
+    })
+  }, [isAuthenticated, currentTrack?.id, currentTrack?.title, isPlaying])
 
   useEffect(() => {
     // Keep auth screens with original look; apply custom themes only after login.
@@ -235,6 +819,18 @@ export default function App() {
   }, [settingsOpen, notifOpen])
 
   const pct = duration ? (progress / duration) * 100 : 0
+  const currentTrackDurationSec = Math.max(duration || 0, parseDurationToSec(currentTrack?.durationRaw))
+  const sortedTrackComments = [...trackComments].sort((a, b) => {
+    const aActive = isCommentTimeActive(a.comment, progress)
+    const bActive = isCommentTimeActive(b.comment, progress)
+    if (aActive !== bActive) return aActive ? -1 : 1
+
+    const aTimed = hasCommentTimeRefs(a.comment)
+    const bTimed = hasCommentTimeRefs(b.comment)
+    if (aTimed !== bTimed) return aTimed ? -1 : 1
+
+    return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+  })
   const isRenderedClipTrack = !!currentTrack && (
     currentTrack.id?.startsWith('rendered_mix_') ||
     ((currentTrack.url || '').includes('/mixer/') && (currentTrack.url || '').includes('/rendered-stream')) ||
@@ -243,30 +839,223 @@ export default function App() {
   const renderedClipDurationLabel = `Duración ${formatTime(duration || 0)}`
   const hasMiniPlayer = !!currentTrack && !isExpanded
 
-  const handleLogout = () => {
+  const handleLogout = async (loginState?: Record<string, string>) => {
+    notificationSocket.disconnect()
     stopAndClose()
     clearLibrarySession()
     clearLocalUserData()
+    setHasVersionUpdate(false)
+    setAvailableBuildVersion(null)
     try {
       localStorage.removeItem('xtreme-auth')
       localStorage.removeItem('xtreme-local-storage')
       localStorage.removeItem('xtreme-recent')
       localStorage.removeItem('xtreme-offline-track-keys')
+      localStorage.removeItem('xtreme-menu')
     } catch {
       // ignore storage cleanup errors
     }
-    logout()
-    navigate('/login')
+    await logout().catch(() => null)
+    navigate('/login', loginState ? { state: loginState } : undefined)
+  }
+
+  const completeExpiredSessionLogout = async () => {
+    if (sessionExpiredLogoutRef.current) return
+    sessionExpiredLogoutRef.current = true
+    setSessionExpiredOpen(false)
+    await handleLogout()
   }
 
   const handleClosePlayer = () => {
     stopAndClose()
   }
 
+  const shouldIgnorePlayerSwipe = (target: EventTarget | null) => {
+    if (!(target instanceof HTMLElement)) return false
+    return !!target.closest('button, input, textarea, [data-player-swipe-ignore="true"]')
+  }
+
+  const handlePlayerTouchStart = (event: React.TouchEvent<HTMLDivElement>) => {
+    if (event.touches.length !== 1) return
+    if (playerSwipeCloseTimerRef.current) {
+      window.clearTimeout(playerSwipeCloseTimerRef.current)
+      playerSwipeCloseTimerRef.current = null
+    }
+    setPlayerSwipeClosing(false)
+    if (shouldIgnorePlayerSwipe(event.target)) {
+      playerSwipeStartRef.current = null
+      setPlayerSwipeDragging(false)
+      return
+    }
+    const touch = event.touches[0]
+    playerSwipeStartRef.current = { x: touch.clientX, y: touch.clientY, at: Date.now() }
+    setPlayerSwipeDragging(true)
+  }
+
+  const handlePlayerTouchMove = (event: React.TouchEvent<HTMLDivElement>) => {
+    const start = playerSwipeStartRef.current
+    if (!start || !isExpanded || event.touches.length !== 1) return
+    if (shouldIgnorePlayerSwipe(event.target)) return
+    const touch = event.touches[0]
+    const deltaY = touch.clientY - start.y
+    const deltaX = Math.abs(touch.clientX - start.x)
+    if (deltaY <= 0 || deltaX > 130) {
+      if (playerSwipeOffsetY !== 0) setPlayerSwipeOffsetY(0)
+      return
+    }
+    event.preventDefault()
+    const maxTravel = typeof window !== 'undefined'
+      ? Math.round(window.innerHeight * 0.92)
+      : 760
+    setPlayerSwipeOffsetY(Math.min(deltaY, maxTravel))
+  }
+
+  const handlePlayerTouchEnd = (event: React.TouchEvent<HTMLDivElement>) => {
+    const start = playerSwipeStartRef.current
+    playerSwipeStartRef.current = null
+    setPlayerSwipeDragging(false)
+    if (!start || event.changedTouches.length !== 1) return
+    if (!isExpanded) return
+    const touch = event.changedTouches[0]
+    const deltaY = touch.clientY - start.y
+    const deltaX = Math.abs(touch.clientX - start.x)
+    const elapsed = Date.now() - start.at
+
+    const SWIPE_MIN_DELTA_Y = 88
+    const SWIPE_MAX_DELTA_X = 120
+    const SWIPE_MAX_DURATION_MS = 900
+
+    if (deltaY >= SWIPE_MIN_DELTA_Y && deltaX <= SWIPE_MAX_DELTA_X && elapsed <= SWIPE_MAX_DURATION_MS) {
+      const closeTarget = typeof window !== 'undefined'
+        ? Math.round(window.innerHeight * 0.96)
+        : 820
+      setPlayerSwipeClosing(true)
+      setPlayerSwipeOffsetY(Math.max(deltaY, closeTarget))
+      playerSwipeCloseTimerRef.current = window.setTimeout(() => {
+        setExpanded(false)
+        setPlayerSwipeOffsetY(0)
+        setPlayerSwipeClosing(false)
+        playerSwipeCloseTimerRef.current = null
+      }, 170)
+      return
+    }
+    setPlayerSwipeOffsetY(0)
+  }
+
+  useEffect(() => {
+    if (isExpanded) return
+    if (playerSwipeCloseTimerRef.current) {
+      window.clearTimeout(playerSwipeCloseTimerRef.current)
+      playerSwipeCloseTimerRef.current = null
+    }
+    setPlayerSwipeOffsetY(0)
+    setPlayerSwipeClosing(false)
+    setPlayerSwipeDragging(false)
+  }, [isExpanded])
+
+  useEffect(() => {
+    return () => {
+      if (playerSwipeCloseTimerRef.current) {
+        window.clearTimeout(playerSwipeCloseTimerRef.current)
+        playerSwipeCloseTimerRef.current = null
+      }
+    }
+  }, [])
+
+  const loadTrackComments = async (trackId: string) => {
+    if (!trackId || !isAuthenticated) return
+    setIsCommentsLoading(true)
+    try {
+      const res = await fetch(getApiUrl(`/library/track-comments/${encodeURIComponent(trackId)}`), {
+        headers: useAuthStore.getState().getHeaders(),
+      })
+      const json = await res.json().catch(() => null)
+      if (!res.ok) throw new Error(json?.error || 'No se pudieron cargar los comentarios')
+      setTrackComments(Array.isArray(json?.data) ? json.data : [])
+    } catch (error) {
+      console.error('[track-comments] load failed', error)
+      setTrackComments([])
+    } finally {
+      setIsCommentsLoading(false)
+    }
+  }
+
+  const submitTrackComment = async () => {
+    const trackId = String(currentTrack?.id || '').trim()
+    const comment = commentDraft.trim()
+    if (!trackId || !comment || isSavingComment) return
+    setIsSavingComment(true)
+    try {
+      const res = await fetch(getApiUrl('/library/track-comments'), {
+        method: 'POST',
+        headers: useAuthStore.getState().getHeaders(),
+        body: JSON.stringify({ trackId, comment }),
+      })
+      const json = await res.json().catch(() => null)
+      if (!res.ok) throw new Error(json?.error || 'No se pudo guardar el comentario')
+      setCommentDraft('')
+      await loadTrackComments(trackId)
+      showPlayerToast('Comentario guardado')
+    } catch (error: any) {
+      showPlayerToast(error?.message || 'No se pudo guardar el comentario')
+    } finally {
+      setIsSavingComment(false)
+    }
+  }
+
+  const removeTrackComment = async (commentId: number) => {
+    if (!Number.isFinite(commentId) || deletingCommentId) return
+    setDeletingCommentId(commentId)
+    try {
+      const res = await fetch(getApiUrl(`/library/track-comments/${commentId}`), {
+        method: 'DELETE',
+        headers: useAuthStore.getState().getHeaders(),
+      })
+      const json = await res.json().catch(() => null)
+      if (!res.ok) throw new Error(json?.error || 'No se pudo eliminar')
+      setTrackComments((prev) => {
+        const next = prev.filter((item) => item.id !== commentId)
+        if (next.length === 0) setPlayerCommentsOpen(false)
+        return next
+      })
+      showPlayerToast('Comentario eliminado')
+    } catch (error: any) {
+      showPlayerToast(error?.message || 'No se pudo eliminar')
+    } finally {
+      setDeletingCommentId(null)
+    }
+  }
+
+  const toggleCommentsPanel = async () => {
+    const trackId = String(currentTrack?.id || '').trim()
+    if (!trackId) return
+    const nextOpen = !playerCommentsOpen
+    setPlayerCommentsOpen(nextOpen)
+    if (nextOpen) {
+      await loadTrackComments(trackId)
+    }
+  }
+
   useEffect(() => {
     if (!showProfileEdit) return
     setShowProfileEdit(false)
   }, [location.pathname])
+
+  useEffect(() => {
+    if (!isExpanded) {
+      setPlayerCommentsOpen(false)
+      setCommentDraft('')
+      return
+    }
+    const trackId = String(currentTrack?.id || '').trim()
+    if (!trackId) {
+      setTrackComments([])
+      setCommentDraft('')
+      setPlayerCommentsOpen(false)
+      return
+    }
+    void loadTrackComments(trackId)
+  }, [isExpanded, currentTrack?.id, isAuthenticated])
 
   useEffect(() => {
     if (!showProfileEdit) return
@@ -313,47 +1102,225 @@ export default function App() {
 
   const unreadCount = notifications.filter(n => !n.isRead).length
   const pendingNotifications = notifications.filter(n => !n.isRead)
+  const setNotificationActionBusy = (notificationId: string, busy: boolean) => {
+    if (!notificationId) return
+    setNotificationActionIds((prev) => {
+      if (busy) return { ...prev, [notificationId]: true }
+      const next = { ...prev }
+      delete next[notificationId]
+      return next
+    })
+  }
 
   const handleShareResponse = async (notification: any, action: 'accept' | 'reject') => {
     const shareId = notification?.payload?.shareId
+    const notificationId = String(notification?.id || '')
     if (!shareId) return
+    setNotifOpen(false)
+    dismissNotificationLocal(notificationId)
+    setNotificationActionBusy(notificationId, true)
+    if (action === 'accept') showPlayerToast('Playlist compartida aceptada')
+    else showPlayerToast('Playlist compartida rechazada')
 
-    try {
-      await respondShare(shareId, action)
-      await markNotificationRead(notification.id)
-
-      if (action === 'accept') {
-        await fetchSharedPlaylists()
-        const shared = useLibraryStore.getState().sharedPlaylists.find((s) => s.id === shareId)
-        if (shared) {
-          void cacheTracksInBackground(shared.tracks, 40)
+    void (async () => {
+      try {
+        await respondShare(shareId, action)
+        if (action === 'accept') {
+          await fetchSharedPlaylists()
+          const shared = useLibraryStore.getState().sharedPlaylists.find((s) => s.id === shareId)
+          if (shared) {
+            void cacheTracksInBackground(shared.tracks, 40)
+          }
         }
-        showPlayerToast('Playlist compartida aceptada')
-      } else {
-        showPlayerToast('Playlist compartida rechazada')
+        await markNotificationRead(notificationId)
+      } catch {
+        showPlayerToast('No se pudo procesar la notificación')
+        await fetchNotifications().catch(() => null)
+      } finally {
+        setNotificationActionBusy(notificationId, false)
       }
-    } catch {
-      showPlayerToast('No se pudo procesar la notificación')
-    } finally {
+    })()
+  }
+
+  const openPromotionFromNotification = async (notification: any) => {
+    const promotionId = String(notification?.payload?.promotionId || '').trim()
+    const notificationId = String(notification?.id || '').trim() || 'promotion-open'
+    if (!promotionId) return
+    try {
+      setPromotionPreviewLoadingId(notificationId)
+      const promotion = await getPromotionById(promotionId)
+      if (!promotion) throw new Error('No se pudo cargar la promoción')
+      setPromotionPreview(promotion)
+      dismissNotificationLocal(notificationId)
+      void markNotificationRead(notificationId).catch(() => null)
       setNotifOpen(false)
+    } catch (error: any) {
+      showPlayerToast(error?.message || 'No se pudo abrir la promoción')
+    } finally {
+      setPromotionPreviewLoadingId((current) => (current === notificationId ? null : current))
     }
   }
 
-  const handleNotificationOpen = async (notification: any) => {
+  useEffect(() => {
+    if (!isAuthenticated) return
+    const state = (location.state || {}) as { openPromotionId?: string }
+    const promotionId = String(state.openPromotionId || '').trim()
+    if (!promotionId) return
+    const stateKey = `${location.key}:${promotionId}`
+    if (handledPromotionStateRef.current === stateKey) return
+    handledPromotionStateRef.current = stateKey
+
+    let cancelled = false
+    ; (async () => {
+      try {
+        setPromotionPreviewLoadingId('route-open')
+        const promotion = await getPromotionById(promotionId)
+        if (!promotion) throw new Error('No se pudo cargar la promoción')
+        if (cancelled) return
+        setPromotionPreview(promotion)
+      } catch (error: any) {
+        if (cancelled) return
+        showPlayerToast(error?.message || 'No se pudo abrir la promoción')
+      } finally {
+        if (!cancelled) setPromotionPreviewLoadingId(null)
+      }
+    })()
+
+    return () => {
+      cancelled = true
+    }
+  }, [isAuthenticated, location.key, location.state, getPromotionById])
+
+  const closePromotionNotification = async (notification: any) => {
+    const notificationId = String(notification?.id || '')
+    dismissNotificationLocal(notificationId)
+    void markNotificationRead(notificationId).catch(() => null)
+  }
+
+  const closePromotionPreviewWithSwipe = () => {
+    setPromotionSwipeClosing(true)
+    setPromotionSwipeDragging(false)
+    setPromotionSwipeOffsetY(160)
+    window.setTimeout(() => {
+      setPromotionPreview(null)
+      setPromotionSwipeClosing(false)
+      setPromotionSwipeOffsetY(0)
+      promotionSwipeStartRef.current = null
+    }, 180)
+  }
+
+  const resetPromotionSwipe = () => {
+    setPromotionSwipeDragging(false)
+    setPromotionSwipeOffsetY(0)
+    promotionSwipeStartRef.current = null
+  }
+
+  const handlePromotionTouchStart = (event: TouchEvent<HTMLDivElement>) => {
+    if (!promotionPreview) return
+    const touch = event.touches[0]
+    if (!touch) return
+    promotionSwipeStartRef.current = { y: touch.clientY, at: Date.now() }
+    setPromotionSwipeDragging(true)
+  }
+
+  const handlePromotionTouchMove = (event: TouchEvent<HTMLDivElement>) => {
+    const start = promotionSwipeStartRef.current
+    if (!start || !promotionSwipeDragging) return
+    const touch = event.touches[0]
+    if (!touch) return
+    const deltaY = touch.clientY - start.y
+    if (deltaY <= 0) {
+      setPromotionSwipeOffsetY(0)
+      return
+    }
+    setPromotionSwipeOffsetY(Math.min(deltaY, 220))
+  }
+
+  const handlePromotionTouchEnd = () => {
+    const start = promotionSwipeStartRef.current
+    if (!start) return
+    const elapsed = Math.max(1, Date.now() - start.at)
+    const velocity = promotionSwipeOffsetY / elapsed
+    const shouldClose = promotionSwipeOffsetY > 96 || velocity > 0.75
+    if (shouldClose) {
+      closePromotionPreviewWithSwipe()
+      return
+    }
+    resetPromotionSwipe()
+  }
+
+  const handleBuyPromotion = async () => {
+    if (!promotionPreview || !canBuyPromotions || promotionBuying) return
     try {
-      await markNotificationRead(notification.id)
-    } catch { }
+      setPromotionBuying(true)
+      await buyPromotionTrack(promotionPreview.id)
+      showPlayerToast('Solicitud enviada al DJ')
+      setPromotionPreview((prev) =>
+        prev
+          ? {
+              ...prev,
+              purchase: {
+                id: prev.purchase?.id || 'pending',
+                status: 'PENDING',
+                releasedAt: null,
+              },
+            }
+          : prev
+      )
+      await fetchDjSharedPlaylists()
+    } catch (error: any) {
+      showPlayerToast(error?.message || 'No se pudo comprar la pista')
+    } finally {
+      setPromotionBuying(false)
+    }
+  }
+
+  const handlePromotionDecision = async (notification: any, action: 'release' | 'reject') => {
+    const purchaseId = String(notification?.payload?.purchaseId || '').trim()
+    const notificationId = String(notification?.id || '').trim()
+    if (!purchaseId) return
+    setNotifOpen(false)
+    dismissNotificationLocal(notificationId)
+    setNotificationActionBusy(notificationId, true)
+    setPromotionDecisionLoadingId(`${action}:${notificationId || purchaseId}`)
+    if (action === 'release') showPlayerToast('Liberando pista...')
+    else showPlayerToast('Rechazando compra...')
+
+    void (async () => {
+      try {
+        if (action === 'release') {
+          await releasePromotionPurchase(purchaseId)
+          showPlayerToast('Pista liberada')
+        } else {
+          await rejectPromotionPurchase(purchaseId)
+          showPlayerToast('Compra rechazada')
+        }
+        await markNotificationRead(notificationId)
+      } catch (error: any) {
+        showPlayerToast(error?.message || 'No se pudo procesar la solicitud')
+        await fetchNotifications().catch(() => null)
+      } finally {
+        setPromotionDecisionLoadingId(null)
+        setNotificationActionBusy(notificationId, false)
+      }
+    })()
+  }
+
+  const handleNotificationOpen = async (notification: any) => {
+    const notificationId = String(notification?.id || '')
+    dismissNotificationLocal(notificationId)
+    void markNotificationRead(notificationId).catch(() => null)
 
     const payload = notification?.payload || {}
     if (notification?.type === 'PLAYLIST_SHARED' && payload?.shareId) {
-      await fetchSharedPlaylists()
+      void fetchSharedPlaylists().catch(() => null)
       navigate('/library', { state: { openSharedPlaylistId: String(payload.shareId) } })
       setNotifOpen(false)
       return
     }
 
     if (payload?.djSoldShareId || payload?.djSoldPlaylistId) {
-      await useLibraryStore.getState().fetchDjSharedPlaylists()
+      void useLibraryStore.getState().fetchDjSharedPlaylists().catch(() => null)
       navigate('/library', {
         state: {
           openDjSharedId: payload.djSoldShareId ? String(payload.djSoldShareId) : undefined,
@@ -364,14 +1331,51 @@ export default function App() {
       return
     }
 
+    if (payload?.promotionId) {
+      await openPromotionFromNotification(notification)
+      return
+    }
+
     setNotifOpen(false)
   }
 
-  const NAV = [
-    { to: '/', icon: 'home', label: 'Inicio' },
-    { to: '/search', icon: 'search', label: 'Buscar' },
-    { to: '/mixer', icon: 'graphic_eq', label: 'DJ Mix' },
-    { to: '/library', icon: 'library_music', label: 'Biblioteca' },
+  const handleClearNotifications = async () => {
+    try {
+      setClearingNotifications(true)
+      await clearNotifications()
+      showPlayerToast('Notificaciones limpiadas')
+    } catch {
+      showPlayerToast('No se pudieron limpiar las notificaciones')
+    } finally {
+      setClearingNotifications(false)
+    }
+  }
+
+  const NAV = buildNavFromMenus(authMenus)
+  const showMfaPrompt = Boolean(
+    !isAuthPage &&
+    isAuthenticated &&
+    !mustChangePassword &&
+    authUser &&
+    authUser.mfaEnabled !== true
+  )
+
+  const handleOpenMfaPrompt = () => {
+    setNotifOpen(false)
+    setSettingsOpen(true)
+    void openMfaSettings()
+  }
+  const topPrompts: TopPromptItem[] = [
+    ...(showMfaPrompt
+      ? [{
+          id: 'mfa-security',
+          title: 'Protege tu cuenta configura tu MFA',
+          description: 'Toca aquí para generar el QR de Google Authenticator.',
+          icon: 'shield',
+          tone: 'info' as const,
+          onClick: handleOpenMfaPrompt,
+        }]
+      : []),
   ]
 
   if (!hasHydrated) {
@@ -399,7 +1403,23 @@ export default function App() {
             </div>
           )}
           <div className="flex items-center space-x-3 text-xl relative">
-            <button ref={notifButtonRef} className="text-xtreme-green animate-pulse" onClick={() => setNotifOpen(v => !v)}>
+            {hasVersionUpdate && (
+              <button
+                className="theme-text-secondary hover:text-xtreme-green transition-all duration-200 ease-out active:scale-95"
+                onClick={() => void forceRefreshApp()}
+                title={availableBuildVersion ? `Actualizar a versión ${availableBuildVersion}` : 'Actualizar app'}
+              >
+                <div className="relative">
+                  <Icon name={refreshingUpdate ? 'autorenew' : 'system_update_alt'} className={refreshingUpdate ? 'animate-spin' : ''} />
+                  <span className="absolute -top-1.5 -right-1.5 w-2.5 h-2.5 rounded-full bg-red-500" />
+                </div>
+              </button>
+            )}
+            <button
+              ref={notifButtonRef}
+              className="text-xtreme-green animate-pulse transition-transform duration-200 ease-out active:scale-95"
+              onClick={() => setNotifOpen(v => !v)}
+            >
               <div className="relative">
                 <Icon name="notifications_active" />
                 {unreadCount > 0 && (
@@ -411,7 +1431,7 @@ export default function App() {
             </button>
             <button
               ref={settingsButtonRef}
-              className="theme-text-secondary hover:text-white transition-colors"
+              className="theme-text-secondary hover:text-white transition-all duration-200 ease-out active:scale-95"
               onClick={() => {
                 setNotifOpen(false)
                 setSettingsOpen((prev) => {
@@ -427,9 +1447,10 @@ export default function App() {
           </div>
         </header>
       )}
+      <TopPromptStack prompts={topPrompts} />
       {/* Routes */}
       <main
-        className={`flex-1 overflow-y-auto overflow-x-hidden no-scrollbar overscroll-contain ${!isAuthPage && isAuthenticated ? 'pt-[56px]' : ''
+        className={`flex-1 overflow-y-auto overflow-x-hidden no-scrollbar overscroll-contain ${!isAuthPage && isAuthenticated ? topPromptStackOffsetClass(topPrompts.length) : ''
           }`}
       >
         <div key={location.pathname} className="fade-in-up">
@@ -442,7 +1463,7 @@ export default function App() {
                   : <Login />
               }
             />
-            <Route path="/register" element={<Register />} />
+            <Route path="/register" element={<Navigate to="/login" replace />} />
             <Route
               path="/forgot-password"
               element={
@@ -470,7 +1491,13 @@ export default function App() {
             />
             <Route
               path="/mixer"
-              element={<RequireAuth>{mustChangePassword ? <Navigate to="/change-password" replace /> : <Mixer />}</RequireAuth>}
+              element={
+                <RequireAuth>
+                  {mustChangePassword
+                    ? <Navigate to="/change-password" replace />
+                    : (canUseDjMix ? <Mixer /> : <Navigate to="/" replace />)}
+                </RequireAuth>
+              }
             />
             <Route
               path="/library"
@@ -483,6 +1510,26 @@ export default function App() {
                   {mustChangePassword
                     ? <Navigate to="/change-password" replace />
                     : (isAdmin ? <AdminUsers /> : <Navigate to="/" replace />)}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/admin/app-versions"
+              element={
+                <RequireAuth>
+                  {mustChangePassword
+                    ? <Navigate to="/change-password" replace />
+                    : (isRoot ? <AppVersions /> : <Navigate to="/" replace />)}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/dj/promotions"
+              element={
+                <RequireAuth>
+                  {mustChangePassword
+                    ? <Navigate to="/change-password" replace />
+                    : ((isAdmin || isDj) ? <DjPromotions /> : <Navigate to="/" replace />)}
                 </RequireAuth>
               }
             />
@@ -551,8 +1598,21 @@ export default function App() {
 
       {/* Full-Screen Player */}
       {isExpanded && currentTrack && (
-        <div className="fixed inset-0 z-50 flex flex-col text-white overflow-hidden"
-          style={{ height: '100dvh' }}>
+        <div
+          className="fixed inset-0 z-50 flex flex-col text-white overflow-hidden"
+          onTouchStart={handlePlayerTouchStart}
+          onTouchMove={handlePlayerTouchMove}
+          onTouchEnd={handlePlayerTouchEnd}
+          style={{
+            height: '100dvh',
+            transform: `translateY(${playerSwipeOffsetY}px)`,
+            transition: playerSwipeDragging
+              ? 'none'
+              : (playerSwipeClosing
+                ? 'transform 170ms cubic-bezier(0.22, 1, 0.36, 1)'
+                : 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)'),
+            willChange: 'transform',
+          }}>
           <div className="absolute inset-0">
             {currentTrack.thumbnail ? (
               <>
@@ -612,10 +1672,24 @@ export default function App() {
                 <p className="text-gray-400 text-base truncate">{isRenderedClipTrack ? renderedClipDurationLabel : currentTrack.channel}</p>
               </div>
               {!isRenderedClipTrack && (
-                <button onClick={() => { toggleLike(currentTrack) }}
-                  className={`text-3xl mb-1 transition-colors ${isLiked(currentTrack.id) ? 'text-xtreme-green' : 'text-gray-500'}`}>
-                  <Icon name={isLiked(currentTrack.id) ? 'favorite' : 'favorite_border'} />
-                </button>
+                <div className="flex items-center gap-3 mb-1">
+                  <button
+                    onClick={toggleCommentsPanel}
+                    className={`text-3xl transition-colors ${playerCommentsOpen ? 'text-xtreme-blue' : 'text-gray-500'}`}
+                    title="Comentarios privados"
+                    aria-label="Comentarios privados"
+                  >
+                    <Icon name="sticky_note_2" />
+                  </button>
+                  <button
+                    onClick={() => { toggleLike(currentTrack) }}
+                    className={`text-3xl transition-colors ${isLiked(currentTrack.id) ? 'text-xtreme-green' : 'text-gray-500'}`}
+                    title="Me gusta"
+                    aria-label="Me gusta"
+                  >
+                    <Icon name={isLiked(currentTrack.id) ? 'favorite' : 'favorite_border'} />
+                  </button>
+                </div>
               )}
             </div>
 
@@ -636,7 +1710,10 @@ export default function App() {
               <button onClick={prev} className="w-12 h-12 rounded-full player-control text-4xl active:opacity-50 transition-opacity flex items-center justify-center"><Icon name="skip_previous" /></button>
               <button onClick={togglePlay}
                 className="w-16 h-16 rounded-full flex items-center justify-center shadow-[0_0_30px_rgba(100,132,255,0.4),inset_0_1px_0_rgba(255,255,255,0.25)] hover:scale-105 active:scale-95 transition-transform bg-gradient-to-br from-xtreme-blue to-[#6f8fff]">
-                <Icon name={isPlaying ? 'pause' : 'play_arrow'} className="text-white text-4xl" />
+                <Icon
+                  name={isBuffering ? 'autorenew' : (isPlaying ? 'pause' : 'play_arrow')}
+                  className={`text-white ${isBuffering ? 'text-3xl animate-spin' : 'text-4xl'}`}
+                />
               </button>
               <button onClick={next} className="w-12 h-12 rounded-full player-control text-4xl active:opacity-50 transition-opacity flex items-center justify-center"><Icon name="skip_next" /></button>
               <button className="w-11 h-11 rounded-full player-control text-gray-300 text-2xl hover:text-white transition-colors flex items-center justify-center"><Icon name="repeat" /></button>
@@ -651,6 +1728,63 @@ export default function App() {
                 </>
               )}
             </div>
+            {isBuffering && (
+              <p className="mt-0 mb-2 text-center text-xs text-gray-300">Cargando audio...</p>
+            )}
+
+            {!isRenderedClipTrack && playerCommentsOpen && (
+              <div className="mt-4 rounded-2xl player-surface p-3">
+                <p className="text-xs font-bold uppercase tracking-wider text-gray-300 mb-2">Comentarios privados</p>
+                <textarea
+                  value={commentDraft}
+                  onChange={(e) => setCommentDraft(e.target.value)}
+                  maxLength={1000}
+                  placeholder="Escribe una nota sobre esta canción..."
+                  className="w-full min-h-[74px] max-h-[120px] resize-y rounded-xl bg-black/25 border border-white/10 px-3 py-2 text-sm text-white placeholder:text-gray-400 outline-none focus:border-xtreme-blue"
+                />
+                <div className="mt-2 flex items-center justify-between">
+                  <span className="text-[11px] text-gray-400">{commentDraft.length}/1000</span>
+                  <button
+                    onClick={submitTrackComment}
+                    disabled={!commentDraft.trim() || isSavingComment}
+                    className="btn-base btn-primary px-3 py-1.5 rounded-lg text-xs font-bold disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    {isSavingComment ? 'Guardando...' : 'Guardar comentario'}
+                  </button>
+                </div>
+                <div className="mt-3 max-h-[150px] overflow-y-auto no-scrollbar space-y-2 pr-1">
+                  {isCommentsLoading && <p className="text-xs text-gray-400">Cargando comentarios...</p>}
+                  {!isCommentsLoading && trackComments.length === 0 && (
+                    <p className="text-xs text-gray-400">No tienes comentarios en esta canción.</p>
+                  )}
+                  {sortedTrackComments.map((item) => (
+                    <div
+                      key={item.id}
+                      className={`rounded-xl bg-black/20 p-2.5 transition-all duration-1000 ${
+                        isCommentTimeActive(item.comment, progress) &&
+                        extractTimeRefsFromComment(item.comment).some((sec) => currentTrackDurationSec > 0 && sec <= currentTrackDurationSec)
+                          ? 'border border-emerald-400/70 shadow-[0_0_14px_rgba(16,185,129,0.24)]'
+                          : 'border border-white/10'
+                      }`}
+                    >
+                      <p className="text-sm text-white whitespace-pre-wrap break-words">{item.comment}</p>
+                      <div className="mt-2 flex items-center justify-between">
+                        <span className="text-[10px] text-gray-400">
+                          {new Date(item.createdAt).toLocaleString()}
+                        </span>
+                        <button
+                          onClick={() => removeTrackComment(item.id)}
+                          disabled={deletingCommentId === item.id}
+                          className="text-[11px] text-red-300 hover:text-red-200 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                        >
+                          {deletingCommentId === item.id ? 'Eliminando...' : 'Eliminar'}
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -664,26 +1798,6 @@ export default function App() {
               { icon: 'playlist_add', label: 'Agregar a Playlist', action: () => { setPlayerMenuOpen(false); setTimeout(() => setPlayerPlaylistOpen(true), 50) } },
               { icon: 'queue_music', label: 'Agregar a cola', action: () => { usePlayerStore.setState(s => ({ queue: [...s.queue, { ...currentTrack }] })); setPlayerMenuOpen(false); showPlayerToast('Añadida a la cola') } },
               { icon: isLiked(currentTrack.id) ? 'favorite' : 'favorite_border', label: isLiked(currentTrack.id) ? 'Quitar de Me Gusta' : 'Guardar en Me Gusta', action: () => { toggleLike(currentTrack); setPlayerMenuOpen(false) } },
-              {
-                icon: 'tune',
-                label: 'Enviar a DJ Mix',
-                action: () => {
-                  const bpm = getEffectiveTrackBpm(currentTrack, DEFAULT_BPM)
-                  setMixerQueue(prev => {
-                    if (prev.some(p => p.id === currentTrack.id)) return prev
-                    return [
-                      ...prev,
-                      {
-                        ...currentTrack,
-                        bpm,
-                        key: MIX_KEYS[Math.floor(Math.random() * MIX_KEYS.length)],
-                      },
-                    ]
-                  })
-                  setPlayerMenuOpen(false)
-                  showPlayerToast('Enviada al DJ Mix')
-                },
-              },
             ] as { icon: string; label: string; action: () => void }[]).map(item => (
               <button key={item.label} onClick={item.action}
                 className="w-full flex items-center space-x-4 px-6 py-3.5 hover:bg-white/5 transition-colors">
@@ -738,6 +1852,7 @@ export default function App() {
         title="Editar BPM"
         subtitle={currentTrack?.title || ''}
         initialBpm={playerBpmEditor?.bpm || getEffectiveTrackBpm(currentTrack, DEFAULT_BPM)}
+        offsetBottomPx={currentTrack && !isExpanded ? 120 : 70}
         onClose={() => setPlayerBpmEditor(null)}
         onSave={(bpm) => {
           if (!playerBpmEditor) return
@@ -750,9 +1865,20 @@ export default function App() {
         <div ref={notifPanelRef} className="fixed top-[56px] right-2 left-2 sm:left-auto sm:w-[390px] theme-dropdown-layer liquid-glass-strong rounded-2xl shadow-2xl overflow-hidden">
           <div className="px-4 py-3 border-b border-gray-800 flex items-center justify-between">
             <p className="font-bold">Notificaciones</p>
-            <button className="text-gray-400 hover:text-white" onClick={() => setNotifOpen(false)}>
-              <Icon name="close" />
-            </button>
+            <div className="flex items-center gap-2">
+              {pendingNotifications.length > 0 && (
+                <button
+                  className="px-2.5 py-1 rounded-md bg-[#2a2a2f] text-gray-200 text-xs font-bold disabled:opacity-60"
+                  onClick={() => void handleClearNotifications()}
+                  disabled={clearingNotifications}
+                >
+                  {clearingNotifications ? 'Limpiando...' : 'Limpiar'}
+                </button>
+              )}
+              <button className="text-gray-400 hover:text-white" onClick={() => setNotifOpen(false)}>
+                <Icon name="close" />
+              </button>
+            </div>
           </div>
           <div className="max-h-[55vh] overflow-y-auto no-scrollbar">
             {pendingNotifications.length === 0 ? (
@@ -773,7 +1899,8 @@ export default function App() {
                           e.stopPropagation()
                           void handleShareResponse(n, 'accept')
                         }}
-                        className="btn-base btn-primary px-3 py-1.5 rounded-lg text-xs font-bold"
+                        className="btn-base btn-primary px-3 py-1.5 rounded-lg text-xs font-bold disabled:opacity-60"
+                        disabled={!!notificationActionIds[String(n.id)]}
                       >
                         Aceptar
                       </button>
@@ -782,15 +1909,168 @@ export default function App() {
                           e.stopPropagation()
                           void handleShareResponse(n, 'reject')
                         }}
-                        className="px-3 py-1.5 rounded-lg bg-[#2a2a2f] text-gray-200 text-xs font-bold"
+                        className="px-3 py-1.5 rounded-lg bg-[#2a2a2f] text-gray-200 text-xs font-bold disabled:opacity-60"
+                        disabled={!!notificationActionIds[String(n.id)]}
                       >
                         Rechazar
+                      </button>
+                    </div>
+                  )}
+                  {n.payload?.promotionId && n.payload?.action !== 'promotion:release' && (
+                    <div className="flex items-center gap-2 mt-3">
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          void openPromotionFromNotification(n)
+                        }}
+                        className="btn-base btn-primary px-3 py-1.5 rounded-lg text-xs font-bold"
+                      >
+                        {promotionPreviewLoadingId === String(n.id) ? 'Cargando...' : 'Ver'}
+                      </button>
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          void closePromotionNotification(n)
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-[#2a2a2f] text-gray-200 text-xs font-bold"
+                      >
+                        Cerrar
+                      </button>
+                    </div>
+                  )}
+                  {n.payload?.action === 'promotion:release' && n.payload?.purchaseId && (
+                    <div className="flex items-center gap-2 mt-3">
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          void handlePromotionDecision(n, 'release')
+                        }}
+                        className="btn-base btn-primary px-3 py-1.5 rounded-lg text-xs font-bold inline-flex items-center gap-1 disabled:opacity-60"
+                        disabled={promotionDecisionLoadingId === `release:${String(n.id)}` || promotionDecisionLoadingId === `reject:${String(n.id)}`}
+                      >
+                        <Icon name="lock_open" className="text-[14px]" />
+                        <span>{promotionDecisionLoadingId === `release:${String(n.id)}` ? 'Liberando...' : 'Liberar'}</span>
+                      </button>
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          void handlePromotionDecision(n, 'reject')
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-[#2a2a2f] text-gray-200 text-xs font-bold disabled:opacity-60"
+                        disabled={promotionDecisionLoadingId === `release:${String(n.id)}` || promotionDecisionLoadingId === `reject:${String(n.id)}`}
+                      >
+                        {promotionDecisionLoadingId === `reject:${String(n.id)}` ? 'Rechazando...' : 'Rechazar'}
                       </button>
                     </div>
                   )}
                 </div>
               ))
             )}
+          </div>
+        </div>
+      )}
+
+      {promotionPreview && (
+        <div className="fixed inset-0 z-[58] flex flex-col justify-end">
+          <div
+            className="absolute inset-0 bg-black/65"
+            onClick={() => {
+              resetPromotionSwipe()
+              setPromotionPreview(null)
+            }}
+          />
+          <div
+            className={`relative w-full mb-0 rounded-t-[26px] liquid-glass-strong border border-white/10 overflow-hidden ${promotionSwipeClosing ? '' : 'promotion-sheet-in'}`}
+            style={{
+              transform: `translateY(${promotionSwipeOffsetY}px)`,
+              transition: promotionSwipeDragging ? 'none' : 'transform 180ms ease-out',
+              willChange: 'transform',
+            }}
+            onTouchStart={handlePromotionTouchStart}
+            onTouchMove={handlePromotionTouchMove}
+            onTouchEnd={handlePromotionTouchEnd}
+            onTouchCancel={handlePromotionTouchEnd}
+          >
+            <div className="p-4 border-b border-white/10 flex items-center justify-between">
+              <button
+                className="w-11 h-11 rounded-full theme-soft flex items-center justify-center"
+                onClick={() => closePromotionPreviewWithSwipe()}
+              >
+                <Icon name="arrow_back" className="text-[24px]" />
+              </button>
+              <button
+                className="w-11 h-11 rounded-full theme-soft flex items-center justify-center"
+                onClick={() => closePromotionPreviewWithSwipe()}
+              >
+                <Icon name="close" className="text-[22px]" />
+              </button>
+            </div>
+            <div className="p-5 pb-[calc(max(env(safe-area-inset-bottom),8px)+90px)] max-h-[calc(100dvh-120px)] overflow-y-auto no-scrollbar">
+              <div className="rounded-2xl theme-surface border border-white/10 overflow-hidden">
+                {promotionPreview.coverUrl ? (
+                  <div className="w-full h-44 theme-soft flex items-center justify-center">
+                    <img src={promotionPreview.coverUrl} alt={promotionPreview.title} className="w-full h-full object-contain" />
+                  </div>
+                ) : (
+                  <div className="w-full h-44 flex items-center justify-center theme-soft">
+                    <Icon name="campaign" className="text-xtreme-green text-[56px]" />
+                  </div>
+                )}
+                <div className="p-4">
+                  <p className="text-xs uppercase tracking-widest text-gray-400 mb-2">Nueva Pista promocial</p>
+                  <h3 className="text-2xl font-black leading-tight">{promotionPreview.title}</h3>
+                  <p className="mt-2 text-sm text-gray-300">
+                    DJ: {promotionPreview.djUser.name} {promotionPreview.djUser.lastName}
+                    {promotionPreview.djUser.username ? ` · @${promotionPreview.djUser.username}` : ''}
+                  </p>
+                  <p className="mt-1 text-xs text-gray-400">
+                    Lanzamiento: {new Date(promotionPreview.releaseDate).toLocaleDateString()}
+                    {promotionPreview.endDate ? ` · Finaliza: ${new Date(promotionPreview.endDate).toLocaleDateString()}` : ''}
+                  </p>
+                  <div className="mt-4 rounded-xl theme-soft border border-white/10 p-3">
+                    <p className="text-xs text-gray-400 uppercase tracking-wider mb-1">Pistas promocionadas</p>
+                    <div className="space-y-2">
+                      {(promotionPreview.tracks && promotionPreview.tracks.length ? promotionPreview.tracks : [promotionPreview.track]).map((track, index) => (
+                        <div key={`${track.id || 'track'}_${index}`} className="flex items-center gap-3">
+                          <div className="w-11 h-11 rounded-lg theme-soft flex items-center justify-center overflow-hidden">
+                            {track.thumbnail ? (
+                              <img src={track.thumbnail} alt={track.title} className="w-full h-full object-cover" />
+                            ) : (
+                              <Icon name="music_note" className="text-xtreme-green" />
+                            )}
+                          </div>
+                          <div className="min-w-0">
+                            <p className="font-semibold truncate">{track.title}</p>
+                            <p className="text-xs text-gray-400 truncate">{track.durationRaw || '0:00'} · Solo lectura</p>
+                          </div>
+                        </div>
+                      ))}
+                      <div className="pt-1">
+                        <p className="text-[11px] text-gray-400">Precio: ${Number(promotionPreview.priceNow || 0).toFixed(2)}</p>
+                      </div>
+                    </div>
+                  </div>
+
+                  {canBuyPromotions && (
+                    <div className="mt-4">
+                      {promotionPreview.purchase?.status === 'RELEASED' ? (
+                        <p className="text-sm font-semibold text-xtreme-green">Compra aprobada. Ya disponible en Pistas de DJ.</p>
+                      ) : promotionPreview.purchase?.status === 'PENDING' ? (
+                        <p className="text-sm font-semibold text-amber-300">Solicitud enviada. Esperando liberación del DJ.</p>
+                      ) : (
+                        <button
+                          onClick={() => void handleBuyPromotion()}
+                          disabled={promotionBuying}
+                          className="w-full btn-base btn-primary py-3 rounded-xl font-bold disabled:opacity-60"
+                        >
+                          {promotionBuying ? 'Enviando...' : 'Comprar pista'}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
           </div>
         </div>
       )}
@@ -813,7 +2093,7 @@ export default function App() {
             <div className="space-y-2">
               <button
                 onClick={() => setSettingsView('themes')}
-                className="w-full text-left px-3 py-3 rounded-lg transition-colors theme-text-secondary hover:bg-white/5 hover:text-white flex items-center justify-between"
+                className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center justify-between"
               >
                 <span className="flex items-center gap-2">
                   <Icon name="palette" className="text-base" />
@@ -825,11 +2105,43 @@ export default function App() {
                 onClick={() => {
                   openProfileEditor()
                 }}
-                className="w-full text-left px-3 py-3 rounded-lg transition-colors theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
+                className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
               >
                 <Icon name="person" className="text-base" />
                 Editar perfil
               </button>
+              <button
+                onClick={() => void openMfaSettings()}
+                className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center justify-between"
+              >
+                <span className="flex items-center gap-2">
+                  <Icon name="shield" className="text-base" />
+                  Seguridad MFA
+                </span>
+                <Icon name="chevron_right" className="text-base" />
+              </button>
+              <button
+                onClick={() => void openSessionsSettings()}
+                className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center justify-between"
+              >
+                <span className="flex items-center gap-2">
+                  <Icon name="devices" className="text-base" />
+                  Sesiones activas
+                </span>
+                <Icon name="chevron_right" className="text-base" />
+              </button>
+              {!isAdmin && (
+                <button
+                  onClick={() => openMembershipSettings()}
+                  className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center justify-between"
+                >
+                  <span className="flex items-center gap-2">
+                    <Icon name="workspace_premium" className="text-base" />
+                    Membresía
+                  </span>
+                  <Icon name="chevron_right" className="text-base" />
+                </button>
+              )}
               {isAdmin && (
                 <button
                   onClick={() => {
@@ -837,10 +2149,36 @@ export default function App() {
                     setSettingsView('main')
                     navigate('/admin/users')
                   }}
-                  className="w-full text-left px-3 py-3 rounded-lg transition-colors theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
+                  className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
                 >
                   <Icon name="groups" className="text-base" />
                   Usuarios
+                </button>
+              )}
+              {isRoot && (
+                <button
+                  onClick={() => {
+                    setSettingsOpen(false)
+                    setSettingsView('main')
+                    navigate('/admin/app-versions')
+                  }}
+                  className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
+                >
+                  <Icon name="new_releases" className="text-base" />
+                  Versiones App
+                </button>
+              )}
+              {(isAdmin || isDj) && (
+                <button
+                  onClick={() => {
+                    setSettingsOpen(false)
+                    setSettingsView('main')
+                    navigate('/dj/promotions')
+                  }}
+                  className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
+                >
+                  <Icon name="campaign" className="text-base" />
+                  Promociones DJ
                 </button>
               )}
               <button
@@ -849,17 +2187,17 @@ export default function App() {
                   setSettingsView('main')
                   handleLogout()
                 }}
-                className="w-full text-left px-3 py-3 rounded-lg transition-colors text-red-300 hover:bg-white/5 flex items-center gap-2"
+                className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] text-red-300 hover:bg-white/5 flex items-center gap-2"
               >
                 <Icon name="logout" className="text-base" />
                 Cerrar sesión
               </button>
             </div>
-          ) : (
+          ) : settingsView === 'themes' ? (
             <div className="space-y-2">
               <button
                 onClick={() => setSettingsView('main')}
-                className="w-full text-left px-3 py-3 rounded-lg transition-colors theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
+                className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
               >
                 <Icon name="arrow_back" className="text-base" />
                 Atrás
@@ -872,11 +2210,309 @@ export default function App() {
                     setSettingsOpen(false)
                     setSettingsView('main')
                   }}
-                  className={`w-full text-left px-3 py-3 rounded-lg transition-colors ${theme === t.id ? 'bg-white/10 text-white' : 'theme-text-secondary hover:bg-white/5 hover:text-white'}`}
+                  className={`w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] ${theme === t.id ? 'bg-white/10 text-white' : 'theme-text-secondary hover:bg-white/5 hover:text-white'}`}
                 >
                   {t.label}
                 </button>
               ))}
+            </div>
+          ) : settingsView === 'mfa' ? (
+            <div className="w-full min-w-0 space-y-3 overflow-x-hidden">
+              <button
+                onClick={() => {
+                  setSettingsView('main')
+                  setMfaError('')
+                }}
+                className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
+              >
+                <Icon name="arrow_back" className="text-base" />
+                Atrás
+              </button>
+              <div className="px-3">
+                <h3 className="font-bold text-lg">Seguridad MFA</h3>
+                <p className="text-xs theme-text-muted mt-1">
+                  Usa Google Authenticator para proteger login, cambio y recuperación de contraseña.
+                </p>
+              </div>
+              {mfaLoading && (
+                <div className="mx-3 rounded-xl theme-soft p-4 flex items-center gap-2 text-sm">
+                  <div className="w-4 h-4 border-2 border-xtreme-green border-t-transparent rounded-full animate-spin" />
+                  Procesando...
+                </div>
+              )}
+              {mfaError && <p className="mx-3 text-sm text-red-300">{mfaError}</p>}
+              {!mfaLoading && (
+                <div className="mx-3 rounded-2xl theme-soft border border-white/10 p-4 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-sm font-semibold">Estado</span>
+                    <span className={`text-xs font-bold px-2 py-1 rounded-full ${mfaEnabled ? 'bg-xtreme-green/20 text-xtreme-green' : 'bg-amber-400/15 text-amber-300'}`}>
+                      {mfaEnabled ? 'Activo' : 'Inactivo'}
+                    </span>
+                  </div>
+
+                  {!mfaEnabled && !mfaQrDataUrl && (
+                    <button
+                      onClick={() => void handleStartMfaSetup()}
+                      className="w-full btn-base btn-primary py-3 rounded-xl"
+                    >
+                      Generar QR
+                    </button>
+                  )}
+
+                  {!mfaEnabled && mfaQrDataUrl && (
+                    <div className="space-y-3">
+                      <div className="bg-white rounded-2xl p-3">
+                        <img src={mfaQrDataUrl} alt="QR MFA" className="w-full rounded-xl" />
+                      </div>
+                      <p className="text-[11px] theme-text-muted break-all">
+                        {mfaOtpAuth}
+                      </p>
+                      <input
+                        value={mfaCode}
+                        onChange={(e) => setMfaCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                        inputMode="numeric"
+                        maxLength={6}
+                        placeholder="Código 123456"
+                        className="w-full theme-surface border rounded-xl px-4 py-3 text-sm outline-none focus:border-xtreme-green transition-colors tracking-[0.35em]"
+                      />
+                      <button
+                        onClick={() => void handleVerifyMfaSetup()}
+                        className="w-full btn-base btn-primary py-3 rounded-xl"
+                      >
+                        Activar MFA
+                      </button>
+                    </div>
+                  )}
+
+                  {mfaEnabled && (
+                    <div className="space-y-3">
+                      <p className="text-xs theme-text-muted">
+                        Para desactivar MFA confirma tu contraseña y el código actual.
+                      </p>
+                      <input
+                        type="password"
+                        value={mfaPassword}
+                        onChange={(e) => setMfaPassword(e.target.value)}
+                        placeholder="Contraseña"
+                        className="w-full theme-surface border rounded-xl px-4 py-3 text-sm outline-none focus:border-xtreme-green transition-colors"
+                      />
+                      <input
+                        value={mfaCode}
+                        onChange={(e) => setMfaCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                        inputMode="numeric"
+                        maxLength={6}
+                        placeholder="Código 123456"
+                        className="w-full theme-surface border rounded-xl px-4 py-3 text-sm outline-none focus:border-xtreme-green transition-colors tracking-[0.35em]"
+                      />
+                      <button
+                        onClick={() => void handleDisableMfa()}
+                        className="w-full rounded-xl py-3 font-bold text-red-200 bg-red-500/15 border border-red-400/20"
+                      >
+                        Desactivar MFA
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          ) : settingsView === 'membership' ? (
+            <div className="space-y-3">
+              <button
+                onClick={() => {
+                  setSettingsView('main')
+                  setMembershipError('')
+                  setMembershipMessage('')
+                }}
+                className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
+              >
+                <Icon name="arrow_back" className="text-base" />
+                Atrás
+              </button>
+              <div className="px-3">
+                <h3 className="font-bold text-lg">Membresía</h3>
+                <p className="text-xs theme-text-muted mt-1">
+                  Registra los datos de tu pago mensual para que administración valide tu acceso.
+                </p>
+              </div>
+              <div className="mx-3 max-w-full min-w-0 rounded-2xl theme-soft border border-white/10 p-4 space-y-3 overflow-hidden">
+                {membershipMessage && <p className="text-sm text-xtreme-green font-semibold">{membershipMessage}</p>}
+                {membershipError && <p className="text-sm text-red-300 font-semibold">{membershipError}</p>}
+                <div className="min-w-0">
+                  <label className="text-xs theme-text-muted font-semibold uppercase tracking-wider">Fecha de pago</label>
+                  <input
+                    type="date"
+                    value={membershipForm.paymentDate}
+                    onChange={(e) => setMembershipForm((prev) => ({ ...prev, paymentDate: e.target.value }))}
+                    className="mt-1 block w-full max-w-full min-w-0 box-border theme-surface border rounded-xl px-4 py-3 text-sm outline-none focus:border-xtreme-green transition-colors"
+                  />
+                </div>
+                <div className="min-w-0">
+                  <label className="text-xs theme-text-muted font-semibold uppercase tracking-wider">Banco</label>
+                  <input
+                    type="text"
+                    value={membershipForm.bankName}
+                    onChange={(e) => setMembershipForm((prev) => ({ ...prev, bankName: e.target.value }))}
+                    placeholder="Banco"
+                    maxLength={80}
+                    className="mt-1 block w-full max-w-full min-w-0 box-border theme-surface border rounded-xl px-4 py-3 text-sm outline-none focus:border-xtreme-green transition-colors"
+                  />
+                </div>
+                <div className="min-w-0">
+                  <label className="text-xs theme-text-muted font-semibold uppercase tracking-wider">Monto</label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    value={membershipForm.amount}
+                    onChange={(e) => setMembershipForm((prev) => ({ ...prev, amount: e.target.value }))}
+                    placeholder="0.00"
+                    className="mt-1 block w-full max-w-full min-w-0 box-border theme-surface border rounded-xl px-4 py-3 text-sm outline-none focus:border-xtreme-green transition-colors"
+                  />
+                </div>
+                <div className="min-w-0">
+                  <label className="text-xs theme-text-muted font-semibold uppercase tracking-wider">Referencia</label>
+                  <input
+                    type="text"
+                    value={membershipForm.referenceNo}
+                    onChange={(e) => setMembershipForm((prev) => ({ ...prev, referenceNo: e.target.value }))}
+                    placeholder="Referencia bancaria"
+                    maxLength={80}
+                    className="mt-1 block w-full max-w-full min-w-0 box-border theme-surface border rounded-xl px-4 py-3 text-sm outline-none focus:border-xtreme-green transition-colors"
+                  />
+                </div>
+                <button
+                  onClick={() => void submitMembershipPayment()}
+                  disabled={membershipLoading}
+                  className="w-full max-w-full min-w-0 box-border btn-base btn-primary py-3 rounded-xl disabled:opacity-60"
+                >
+                  {membershipLoading ? 'Enviando...' : 'Enviar pago'}
+                </button>
+              </div>
+              <div className="mx-3 max-w-full min-w-0 rounded-2xl theme-soft border border-white/10 p-4 overflow-hidden">
+                <div className="flex items-center justify-between gap-2 mb-3">
+                  <h4 className="text-sm font-bold">Historial de membresía</h4>
+                  {membershipHistoryLoading && (
+                    <div className="w-4 h-4 border-2 border-xtreme-green border-t-transparent rounded-full animate-spin" />
+                  )}
+                </div>
+                {!membershipHistoryLoading && membershipRequests.length === 0 ? (
+                  <p className="text-xs theme-text-muted">Aún no has registrado pagos de membresía.</p>
+                ) : (
+                  <div className="space-y-2 max-h-[240px] overflow-y-auto no-scrollbar pr-1">
+                    {membershipRequests.map((request) => {
+                      const statusMeta =
+                        request.status === 'APPROVED'
+                          ? { label: 'Aprobada', cls: 'text-emerald-300 bg-emerald-500/15 border-emerald-400/25' }
+                          : request.status === 'REJECTED'
+                            ? { label: 'Rechazada', cls: 'text-red-300 bg-red-500/15 border-red-400/25' }
+                            : { label: 'Pendiente', cls: 'text-amber-300 bg-amber-500/15 border-amber-400/25' }
+                      return (
+                        <div key={request.id} className="rounded-xl theme-surface border border-white/10 p-3 min-w-0 overflow-hidden">
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <p className="text-sm font-semibold truncate">
+                                {request.bankName} · ${Number(request.amount || 0).toFixed(2)}
+                              </p>
+                              <p className="text-xs theme-text-muted truncate">
+                                {new Date(request.paymentDate).toLocaleDateString()} · Ref: {request.referenceNo}
+                              </p>
+                            </div>
+                            <span className={`shrink-0 text-[11px] font-bold px-2 py-1 rounded-full border ${statusMeta.cls}`}>
+                              {statusMeta.label}
+                            </span>
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <button
+                onClick={() => {
+                  setSettingsView('main')
+                  setSessionsError('')
+                }}
+                className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
+              >
+                <Icon name="arrow_back" className="text-base" />
+                Atrás
+              </button>
+              <div className="px-3">
+                <h3 className="font-bold text-lg">Sesiones activas</h3>
+                <p className="text-xs theme-text-muted mt-1">
+                  Revisa dónde está iniciada tu cuenta y cierra accesos que no reconozcas.
+                </p>
+              </div>
+              {sessionsLoading && (
+                <div className="mx-3 rounded-xl theme-soft p-4 flex items-center gap-2 text-sm">
+                  <div className="w-4 h-4 border-2 border-xtreme-green border-t-transparent rounded-full animate-spin" />
+                  Cargando sesiones...
+                </div>
+              )}
+              {sessionsError && <p className="mx-3 text-sm text-red-300">{sessionsError}</p>}
+              {!sessionsLoading && (
+                <>
+                  <div className="mx-3 space-y-2 max-h-[calc(100dvh-250px)] overflow-y-auto no-scrollbar pr-1">
+                    {sessionDevices.length === 0 ? (
+                      <div className="rounded-2xl theme-soft border border-white/10 p-4 text-sm theme-text-muted">
+                        No hay sesiones activas para mostrar.
+                      </div>
+                    ) : (
+                      sessionDevices.map((session) => (
+                        <div key={session.id} className="rounded-2xl theme-soft border border-white/10 p-3">
+                          <div className="flex items-start gap-3">
+                            <div className="w-10 h-10 rounded-xl bg-white/5 flex items-center justify-center shrink-0">
+                              <Icon name={session.current ? 'phone_iphone' : 'devices'} className="text-xtreme-green text-[20px]" />
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-2">
+                                <p className="font-semibold text-sm truncate">{summarizeUserAgent(session.userAgent)}</p>
+                                {session.current && (
+                                  <span className="text-[10px] px-2 py-0.5 rounded-full bg-xtreme-green/15 text-xtreme-green font-bold">
+                                    Actual
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-[11px] theme-text-muted truncate">{session.ipAddress || 'IP no disponible'}</p>
+                              <p className="text-[11px] theme-text-muted">Creada: {formatSessionDate(session.createdAt)}</p>
+                              <p className="text-[11px] theme-text-muted">Expira: {formatSessionDate(session.expiresAt)}</p>
+                            </div>
+                          </div>
+                          <button
+                            onClick={() => void handleRevokeSession(session.id)}
+                            disabled={!!revokingSessionId || session.current}
+                            className={`mt-3 w-full rounded-xl py-2 text-xs font-bold border transition-colors disabled:opacity-60 ${
+                              session.current
+                                ? 'text-xtreme-green bg-xtreme-green/10 border-xtreme-green/20 cursor-not-allowed'
+                                : 'text-gray-200 bg-white/5 border-white/10'
+                            }`}
+                          >
+                            {revokingSessionId === session.id
+                              ? 'Cerrando...'
+                              : session.current
+                                ? 'Sesión actual'
+                                : 'Cerrar sesión'}
+                          </button>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                  {sessionDevices.some((item) => !item.current) && (
+                    <div className="mx-3 pt-1">
+                      <button
+                        onClick={() => void handleRevokeOtherSessions()}
+                        disabled={!!revokingSessionId}
+                        className="w-full rounded-xl py-3 font-bold text-red-200 bg-red-500/15 border border-red-400/20 disabled:opacity-60"
+                      >
+                        {revokingSessionId === '__others__' ? 'Cerrando...' : 'Cerrar otras sesiones'}
+                      </button>
+                    </div>
+                  )}
+                </>
+              )}
             </div>
           )}
         </aside>
@@ -918,14 +2554,56 @@ export default function App() {
         </div>
       )}
 
+      {sessionExpiredOpen && (
+        <div
+          className="fixed inset-0 z-[2000] flex items-center justify-center bg-black/78 px-5 backdrop-blur-md"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="session-expired-title"
+          onPointerDown={() => void completeExpiredSessionLogout()}
+        >
+          <div
+            className="w-full max-w-sm rounded-2xl border border-white/10 bg-[#111317] p-6 text-center shadow-2xl"
+            onPointerDown={(event) => event.stopPropagation()}
+          >
+            <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-full bg-red-500/15 text-red-300">
+              <Icon name="lock_clock" className="text-[30px]" />
+            </div>
+            <h2 id="session-expired-title" className="text-xl font-black text-white">
+              Sesión expirada
+            </h2>
+            <p className="mt-2 text-sm leading-6 text-gray-300">
+              Esta sesión fue cerrada o invalidada. Por seguridad debes iniciar sesión nuevamente.
+            </p>
+            <button
+              type="button"
+              onClick={() => void completeExpiredSessionLogout()}
+              className="mt-6 w-full rounded-xl bg-xtreme-green px-4 py-3 text-sm font-black text-black transition-transform active:scale-[0.98]"
+            >
+              Cerrar e ir al login
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Bottom Navigation */}
       {!isAuthPage && isAuthenticated && (
-        <nav className="fixed left-0 right-0 z-[60] px-3 pb-0 pt-1 liquid-nav bottom-[max(env(safe-area-inset-bottom),8px)]">
+        <nav
+          className="fixed left-0 right-0 z-[60] px-3 pb-0 pt-1 liquid-nav bottom-[max(env(safe-area-inset-bottom),8px)]"
+          onContextMenu={(e) => e.preventDefault()}
+        >
           <div className="h-[62px] rounded-[24px] theme-nav-panel flex items-center">
             {NAV.map(item => (
               <NavLink key={item.to} to={item.to} end={item.to === '/'}
+                draggable={false}
+                onContextMenu={(e) => e.preventDefault()}
+                onMouseUp={(e) => (e.currentTarget as HTMLAnchorElement).blur()}
+                onTouchEnd={(e) => {
+                  const target = e.currentTarget as HTMLAnchorElement
+                  window.setTimeout(() => target.blur(), 0)
+                }}
                 className={({ isActive }) =>
-                  `mx-1 flex-1 flex flex-col items-center justify-center rounded-xl h-[52px] transition-all duration-300 ease-out
+                  `mx-1 flex-1 flex flex-col items-center justify-center rounded-xl h-[52px] transition-all duration-250 ease-out active:scale-[0.97]
                    ${isActive
                     ? 'theme-nav-active'
                     : 'text-gray-500 hover:text-gray-200 hover:bg-white/[0.04] hover:-translate-y-[1px] hover:shadow-[inset_0_1px_0_rgba(255,255,255,0.05),0_8px_14px_rgba(0,0,0,0.22)]'}`

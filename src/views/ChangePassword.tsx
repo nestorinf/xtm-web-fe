@@ -11,6 +11,7 @@ export default function ChangePassword() {
   const [current, setCurrent] = useState('')
   const [next, setNext] = useState('')
   const [confirm, setConfirm] = useState('')
+  const [mfaCode, setMfaCode] = useState('')
   const [showCurrent, setShowCurrent] = useState(false)
   const [showNext, setShowNext] = useState(false)
   const [loading, setLoading] = useState(false)
@@ -48,7 +49,7 @@ export default function ChangePassword() {
     if (!normalizedUsername || normalizedUsername.length < 3) return setError('Username inválido (mínimo 3 caracteres)')
     setLoading(true)
     try {
-      await changePassword(current, next, normalizedUsername)
+      await changePassword(current, next, confirm, mfaCode.trim() || undefined, normalizedUsername)
       navigate('/')
     } catch (err: any) {
       setError(err.message)
@@ -128,6 +129,19 @@ export default function ChangePassword() {
               </div>
             </div>
           ))}
+          <div>
+            <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Código MFA (si está activo)</label>
+            <input
+              type="text"
+              value={mfaCode}
+              onChange={(e) => setMfaCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+              placeholder="123456"
+              disabled={isPendingDjApproval}
+              inputMode="numeric"
+              maxLength={6}
+              className="w-full mt-1 bg-[#1a1a1a] border border-gray-800 rounded-xl px-4 py-3 text-white text-sm outline-none focus:border-xtreme-green transition-colors tracking-[0.4em]"
+            />
+          </div>
           {error && <p className="text-red-400 text-sm">{error}</p>}
           <button type="submit" disabled={loading || isPendingDjApproval}
             className="w-full bg-xtreme-green text-black font-bold py-3.5 rounded-xl flex items-center justify-center disabled:opacity-50 mt-2">

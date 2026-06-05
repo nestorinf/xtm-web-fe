@@ -1,7 +1,7 @@
 import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
 import { useAuthStore } from './authStore'
-import { getApiUrl } from '../config'
+import { getApiUrl, getNotificationApiUrl } from '../config'
 import { getEffectiveTrackBpm } from '../utils/bpmStore'
 
 export interface Track {
@@ -11,6 +11,7 @@ export interface Track {
   channel: string
   thumbnail: string
   url: string
+  source?: 'youtube' | 'soundcloud'
   durationRaw?: string
   bpm?: number
   fileName?: string
@@ -18,6 +19,8 @@ export interface Track {
   clipStartSec?: number
   clipEndSec?: number
   canPlay?: boolean
+  persist_bucket?: boolean
+  bucketSaved?: boolean
 }
 
 export interface UserSummary {
@@ -30,7 +33,16 @@ export interface UserSummary {
 
 export interface NotificationItem {
   id: string
-  type: 'PLAYLIST_SHARED' | 'SYSTEM'
+  type:
+    | 'PLAYLIST_SHARED'
+    | 'SHARE_ACCEPTED'
+    | 'SHARE_REJECTED'
+    | 'TRACK_PROMOTION_CREATED'
+    | 'TRACK_PROMOTION_UPDATED'
+    | 'TRACK_PROMOTION_PURCHASED'
+    | 'TRACK_PROMOTION_RELEASED'
+    | 'TRACK_PROMOTION_REJECTED'
+    | 'SYSTEM'
   title: string
   message: string
   payload?: any
@@ -60,6 +72,7 @@ export interface UploadedPlaylist {
 export interface DjSoldPlaylist {
   id: string
   name: string
+  isPublic?: boolean
   isPinned?: boolean
   pinnedAt?: string
   djUser?: UserSummary
@@ -88,6 +101,61 @@ export interface DjSoldShareItem {
   respondedAt?: string | null
 }
 
+export interface TrackPromotionTrackRef {
+  id: string
+  title: string
+  durationRaw?: string
+  thumbnail?: string
+  previewUrl?: string
+  djSoldPlaylistId?: string
+}
+
+export interface TrackPromotionItem {
+  id: string
+  title: string
+  coverUrl?: string
+  releaseDate: string
+  endDate?: string | null
+  propagate: boolean
+  active: boolean
+  priceNow: number
+  createdAt?: string
+  updatedAt?: string
+  track: TrackPromotionTrackRef
+  tracks?: TrackPromotionTrackRef[]
+  djUser: UserSummary
+  purchase?: {
+    id: string
+    status: 'PENDING' | 'RELEASED' | 'REJECTED'
+    releasedAt?: string | null
+  } | null
+  purchases?: Array<{
+    id: string
+    status: 'PENDING' | 'RELEASED' | 'REJECTED'
+    createdAt: string
+    releasedAt?: string | null
+    instructorUser: UserSummary
+  }>
+}
+
+export interface PromotionSaleItem {
+  id: string
+  status: 'PENDING' | 'RELEASED' | 'REJECTED'
+  createdAt: string
+  releasedAt?: string | null
+  instructorUser: UserSummary
+  promotion: {
+    id: string
+    title: string
+    coverUrl?: string
+    propagate: boolean
+    active: boolean
+    priceNow: number
+    track: TrackPromotionTrackRef
+    tracks?: TrackPromotionTrackRef[]
+  }
+}
+
 export interface Playlist {
   id: string
   name: string
@@ -111,6 +179,9 @@ interface LibraryState {
   uploadDrafts: UploadDraft[]
   djSoldPlaylists: DjSoldPlaylist[]
   djSharedPlaylists: DjSharedPlaylist[]
+  activePromotions: TrackPromotionItem[]
+  myPromotions: TrackPromotionItem[]
+  promotionSales: PromotionSaleItem[]
   users: UserSummary[]
   notifications: NotificationItem[]
   sharedPlaylists: SharedPlaylist[]
@@ -119,18 +190,52 @@ interface LibraryState {
   fetchLibrary: () => Promise<void>
   fetchUsers: () => Promise<void>
   fetchNotifications: () => Promise<void>
+  upsertNotification: (notification: NotificationItem) => void
+  dismissNotificationLocal: (id: string) => void
+  clearNotifications: () => Promise<void>
   markNotificationRead: (id: string) => Promise<void>
   respondShare: (shareId: string, action: 'accept' | 'reject') => Promise<void>
   fetchSharedPlaylists: () => Promise<void>
   setSharedPlaylistPinned: (shareId: string, isPinned: boolean) => Promise<void>
+  removeSharedPlaylist: (shareId: string) => Promise<void>
   fetchUploadedPlaylists: () => Promise<void>
   fetchDjSoldPlaylists: () => Promise<void>
   fetchDjSharedPlaylists: () => Promise<void>
+  removeDjSharedPlaylist: (shareId: string) => Promise<void>
+  fetchActivePromotions: () => Promise<void>
+  fetchMyPromotions: () => Promise<void>
+  fetchPromotionSales: () => Promise<void>
+  getPromotionById: (promotionId: string) => Promise<TrackPromotionItem | null>
+  createPromotion: (payload: {
+    title: string
+    djSoldTrackId?: string
+    djSoldPlaylistId: string
+    releaseDate: string
+    endDate?: string | null
+    propagate: boolean
+    priceNow: number
+    coverFile?: File | null
+  }) => Promise<TrackPromotionItem>
+  updatePromotion: (promotionId: string, payload: {
+    title: string
+    releaseDate: string
+    endDate?: string | null
+    propagate: boolean
+    active: boolean
+    priceNow: number
+    coverFile?: File | null
+  }) => Promise<TrackPromotionItem>
+  togglePromotionPropagate: (promotionId: string, payload: { propagate: boolean; active?: boolean }) => Promise<void>
+  buyPromotionTrack: (promotionId: string) => Promise<{ id: string; status: 'PENDING' | 'RELEASED' | 'REJECTED' }>
+  releasePromotionPurchase: (purchaseId: string) => Promise<void>
+  rejectPromotionPurchase: (purchaseId: string) => Promise<void>
   createDjSoldPlaylist: (name: string, files: File[], onProgress?: (percent: number) => void) => Promise<void>
-  createEmptyDjSoldPlaylist: (name: string) => Promise<string>
+  createEmptyDjSoldPlaylist: (name: string, isPublic?: boolean) => Promise<string>
+  renameDjSoldPlaylist: (playlistId: string, name: string) => Promise<void>
   createDjSoldPlaylistFromLibrary: (
     name: string,
-    tracks: Array<Pick<Track, 'title' | 'url' | 'channel' | 'thumbnail' | 'durationRaw' | 'bpm'>>
+    tracks: Array<Pick<Track, 'title' | 'url' | 'channel' | 'thumbnail' | 'durationRaw' | 'bpm'>>,
+    isPublic?: boolean
   ) => Promise<string>
   appendTracksToDjSoldPlaylistFromLibrary: (
     playlistId: string,
@@ -141,11 +246,14 @@ interface LibraryState {
   appendTracksToDjSoldPlaylist: (playlistId: string, files: File[], onProgress?: (percent: number) => void) => Promise<void>
   deleteDjSoldPlaylist: (playlistId: string) => Promise<void>
   deleteDjSoldTrack: (playlistId: string, trackId: string) => Promise<void>
-  shareDjSoldPlaylist: (playlistId: string, toUserId: string) => Promise<void>
+  reorderDjSoldTracks: (playlistId: string, trackIds: string[]) => Promise<void>
+  shareDjSoldPlaylist: (playlistId: string, toUserIds: string[]) => Promise<void>
+  broadcastDjSoldPlaylistPublic: (playlistId: string) => Promise<number>
   approveDjSoldShare: (shareId: string, action: 'approve' | 'reject') => Promise<void>
   setUploadedPlaylistPinned: (uploadedPlaylistId: string, isPinned: boolean) => Promise<void>
   toggleLike: (track: Track) => Promise<void>
   createPlaylist: (name: string, firstTrack?: Track, isPublic?: boolean) => Promise<void>
+  renamePlaylist: (playlistId: string, name: string) => Promise<void>
   setPlaylistVisibility: (playlistId: string, isPublic: boolean) => Promise<void>
   setPlaylistPinned: (playlistId: string, isPinned: boolean) => Promise<void>
   addToPlaylist: (playlistId: string, track: Track) => Promise<void>
@@ -178,6 +286,23 @@ const toAPITrack = (track: Track) => ({
   bpm: getEffectiveTrackBpm(track),
 })
 
+const withPersistBucket = (track: Track): Track => ({ ...track, persist_bucket: true })
+const withPersistBucketTracks = (tracks: Track[] = []): Track[] => tracks.map(withPersistBucket)
+const withPersistBucketPlaylists = <T extends { tracks: Track[] }>(playlists: T[] = []): T[] =>
+  playlists.map((playlist) => ({ ...playlist, tracks: withPersistBucketTracks(playlist.tracks) }))
+const trackOrderRefs = (track: Track) =>
+  Array.from(new Set([track.trackId, track.id].map((id) => String(id || '').trim()).filter(Boolean)))
+const trackOrderRank = (rank: Map<string, number>, track: Track) => {
+  for (const ref of trackOrderRefs(track)) {
+    if (rank.has(ref)) return rank.get(ref)!
+  }
+  return Number.MAX_SAFE_INTEGER
+}
+const getResponseError = async (res: Response, fallback: string) => {
+  const data = await res.json().catch(() => ({}))
+  return typeof data?.error === 'string' && data.error.trim() ? data.error : fallback
+}
+
 const getTokenHeader = () => {
   const token = useAuthStore.getState().token
   return token ? { Authorization: `Bearer ${token}` } : {}
@@ -186,6 +311,11 @@ const getTokenHeader = () => {
 const hasActiveSession = () => {
   const auth = useAuthStore.getState()
   return Boolean(auth.isAuthenticated && auth.token)
+}
+
+const canFetchOwnedDjSoldPlaylists = () => {
+  const role = String(useAuthStore.getState().user?.role || '').toUpperCase()
+  return role === 'DJ' || role === 'ADMINISTRADOR' || role === 'ROOT'
 }
 
 const isOfflineMode = () => typeof navigator !== 'undefined' && !navigator.onLine
@@ -246,6 +376,13 @@ const formatDurationRawFromSeconds = (seconds: number): string => {
 
 const LIBRARY_CACHE_KEY = 'xtreme_library_cache_v1'
 const LIBRARY_FETCH_TIMEOUT_MS = 7000
+const NOTIFICATIONS_FETCH_TIMEOUT_MS = 12000
+
+const isAbortLikeError = (error: unknown) => {
+  const name = String((error as any)?.name || '').toLowerCase()
+  const message = String((error as any)?.message || '').toLowerCase()
+  return name === 'aborterror' || message.includes('aborted') || message.includes('abort')
+}
 
 const fetchWithTimeout = async (input: RequestInfo | URL, init?: RequestInit, timeoutMs = LIBRARY_FETCH_TIMEOUT_MS) => {
   const controller = new AbortController()
@@ -282,6 +419,105 @@ const buildDurationMapByFileName = async (files: File[]) => {
   return Object.fromEntries(pairs.filter(([, durationRaw]) => !!durationRaw))
 }
 
+const mapPromotionFromApi = (item: any): TrackPromotionItem => ({
+  // Covers can come as relative backend path; always resolve against API base
+  // so they never depend on current frontend host.
+  coverUrl: (() => {
+    const raw = String(item?.coverUrl || '').trim()
+    if (!raw) return ''
+    if (/^https?:\/\//i.test(raw) || raw.startsWith('data:')) return raw
+    return getApiUrl(raw)
+  })(),
+  id: String(item?.id || ''),
+  title: String(item?.title || ''),
+  releaseDate: String(item?.releaseDate || ''),
+  endDate: item?.endDate || null,
+  propagate: !!item?.propagate,
+  active: item?.active !== false,
+  priceNow: Number(item?.priceNow || 0),
+  createdAt: item?.createdAt,
+  updatedAt: item?.updatedAt,
+  djUser: {
+    id: String(item?.djUser?.id || ''),
+    name: String(item?.djUser?.name || ''),
+    lastName: String(item?.djUser?.lastName || ''),
+    email: String(item?.djUser?.email || ''),
+    username: item?.djUser?.username || null,
+  },
+  track: {
+    id: String(item?.track?.id || ''),
+    title: String(item?.track?.title || ''),
+    durationRaw: String(item?.track?.durationRaw || ''),
+    thumbnail: item?.track?.thumbnail || '',
+    previewUrl: item?.track?.previewUrl || '',
+    djSoldPlaylistId: item?.track?.djSoldPlaylistId ? String(item.track.djSoldPlaylistId) : undefined,
+  },
+  tracks: Array.isArray(item?.tracks)
+    ? item.tracks.map((track: any) => ({
+        id: String(track?.id || ''),
+        title: String(track?.title || ''),
+        durationRaw: String(track?.durationRaw || ''),
+        thumbnail: track?.thumbnail || '',
+        previewUrl: track?.previewUrl || '',
+        djSoldPlaylistId: track?.djSoldPlaylistId ? String(track.djSoldPlaylistId) : undefined,
+      }))
+    : [],
+  purchase: item?.purchase
+    ? {
+        id: String(item.purchase.id),
+        status: item.purchase.status,
+        releasedAt: item.purchase.releasedAt || null,
+      }
+    : null,
+  purchases: Array.isArray(item?.purchases)
+    ? item.purchases.map((purchase: any) => ({
+        id: String(purchase?.id || ''),
+        status: purchase?.status,
+        createdAt: String(purchase?.createdAt || ''),
+        releasedAt: purchase?.releasedAt || null,
+        instructorUser: {
+          id: String(purchase?.instructorUser?.id || ''),
+          name: String(purchase?.instructorUser?.name || ''),
+          lastName: String(purchase?.instructorUser?.lastName || ''),
+          email: String(purchase?.instructorUser?.email || ''),
+          username: purchase?.instructorUser?.username || null,
+        },
+      }))
+    : [],
+})
+
+const resolveNotificationId = (item: any): string => {
+  const id = String(item?.id ?? '').trim()
+  if (id) return id
+  const eventId = String(item?.eventId ?? '').trim()
+  const userId = String(item?.userId ?? '').trim()
+  const createdAt = String(item?.createdAt ?? '').trim()
+  if (eventId) return [eventId, userId || 'u', createdAt || 't'].join(':')
+  return `local:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`
+}
+
+const normalizeNotificationItem = (item: any): NotificationItem => ({
+  id: resolveNotificationId(item),
+  type: String(item?.type || 'SYSTEM') as NotificationItem['type'],
+  title: String(item?.title || ''),
+  message: String(item?.message || ''),
+  payload: item?.payload || undefined,
+  isRead: !!item?.isRead,
+  createdAt: String(item?.createdAt || new Date().toISOString()),
+})
+
+const mapNotificationListFromAnyResponse = (payload: any, unreadOnly = false): NotificationItem[] => {
+  const maybeItems = Array.isArray(payload?.data?.items)
+    ? payload.data.items
+    : Array.isArray(payload?.data)
+      ? payload.data
+      : Array.isArray(payload?.items)
+        ? payload.items
+        : []
+  const normalized = maybeItems.map(normalizeNotificationItem)
+  return unreadOnly ? normalized.filter((item) => !item.isRead) : normalized
+}
+
 export const useLibraryStore = create<LibraryState>()(
   persist(
     (set, get) => ({
@@ -291,6 +527,9 @@ export const useLibraryStore = create<LibraryState>()(
   uploadDrafts: [],
   djSoldPlaylists: [],
   djSharedPlaylists: [],
+  activePromotions: [],
+  myPromotions: [],
+  promotionSales: [],
   users: [],
   notifications: [],
   sharedPlaylists: [],
@@ -315,13 +554,12 @@ export const useLibraryStore = create<LibraryState>()(
         uploadedRes.json(),
       ])
       set({
-        likedSongs: likesData.data || [],
-        playlists: sortPinnedFirst(plData.data || []),
+        likedSongs: withPersistBucketTracks(likesData.data || []),
+        playlists: sortPinnedFirst(withPersistBucketPlaylists(plData.data || [])),
         uploadedPlaylists: sortPinnedFirst(uploadedData.data || []),
       })
-      if (useAuthStore.getState().hasScope('dj_sale:read')) {
-        await Promise.all([get().fetchDjSoldPlaylists(), get().fetchDjSharedPlaylists()])
-      }
+      if (canFetchOwnedDjSoldPlaylists()) await get().fetchDjSoldPlaylists()
+      if (useAuthStore.getState().hasScope('dj_sale:read')) await get().fetchDjSharedPlaylists()
     } catch (e) {
       console.error('fetchLibrary error', e)
     } finally {
@@ -338,19 +576,58 @@ export const useLibraryStore = create<LibraryState>()(
     if (res.ok) set({ users: data.data || [] })
   },
 
+  upsertNotification: (notification) => {
+    const normalized = normalizeNotificationItem(notification)
+    if (!normalized.id) return
+    set((s) => {
+      const withoutCurrent = s.notifications.filter((n) => n.id !== normalized.id)
+      const next = [normalized, ...withoutCurrent]
+      next.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+      return { notifications: next.slice(0, 100) }
+    })
+  },
+
+  dismissNotificationLocal: (id) => {
+    if (!id) return
+    set((s) => ({ notifications: s.notifications.filter((n) => n.id !== id) }))
+  },
+
+  clearNotifications: async () => {
+    if (!hasActiveSession()) return
+    const headers = useAuthStore.getState().getHeaders()
+    const res = await fetch(getNotificationApiUrl('/clear'), {
+      method: 'POST',
+      headers,
+    })
+    if (!res.ok) throw new Error('No se pudieron limpiar las notificaciones')
+
+    set({ notifications: [] })
+  },
+
   fetchNotifications: async () => {
     if (isOfflineMode()) return
     if (!hasActiveSession()) return
-    const headers = useAuthStore.getState().getHeaders()
-    const res = await fetchWithTimeout(getApiUrl('/library/notifications'), { headers })
-    const data = await res.json()
-    if (res.ok) set({ notifications: data.data || [] })
+    try {
+      const headers = useAuthStore.getState().getHeaders()
+      const res = await fetchWithTimeout(
+        getNotificationApiUrl('?unreadOnly=true&limit=40'),
+        { headers },
+        NOTIFICATIONS_FETCH_TIMEOUT_MS
+      )
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) return
+      set({ notifications: mapNotificationListFromAnyResponse(data, true) })
+    } catch (error) {
+      if (isAbortLikeError(error)) return
+      console.error('fetchNotifications error', error)
+    }
   },
 
   markNotificationRead: async (id) => {
     if (!hasActiveSession()) return
     const headers = useAuthStore.getState().getHeaders()
-    await fetch(getApiUrl(`/library/notifications/${id}/read`), { method: 'POST', headers })
+    const res = await fetch(getNotificationApiUrl(`/${id}/read`), { method: 'POST', headers })
+    if (!res.ok) throw new Error('No se pudo marcar la notificación')
     set((s) => ({ notifications: s.notifications.filter((n) => n.id !== id) }))
   },
 
@@ -362,7 +639,6 @@ export const useLibraryStore = create<LibraryState>()(
       headers,
       body: JSON.stringify({ action }),
     })
-    await get().fetchNotifications()
     if (action === 'accept') await get().fetchSharedPlaylists()
   },
 
@@ -377,18 +653,6 @@ export const useLibraryStore = create<LibraryState>()(
 
   setSharedPlaylistPinned: async (shareId, isPinned) => {
     const headers = useAuthStore.getState().getHeaders()
-    if (isPinned) {
-      const currentlyPinned = get().sharedPlaylists.filter((p) => p.isPinned && p.id !== shareId)
-      await Promise.all(
-        currentlyPinned.map((p) =>
-          fetch(getApiUrl(`/library/shared/playlists/${p.id}/pin`), {
-            method: 'PATCH',
-            headers,
-            body: JSON.stringify({ isPinned: false }),
-          }).catch(() => null)
-        )
-      )
-    }
     const res = await fetch(getApiUrl(`/library/shared/playlists/${shareId}/pin`), {
       method: 'PATCH',
       headers,
@@ -401,11 +665,22 @@ export const useLibraryStore = create<LibraryState>()(
         s.sharedPlaylists.map((p) =>
           p.id === shareId
             ? { ...p, isPinned, pinnedAt: isPinned ? nowIso : undefined }
-            : isPinned
-              ? { ...p, isPinned: false, pinnedAt: undefined }
-              : p
+            : p
         )
       ),
+    }))
+  },
+
+  removeSharedPlaylist: async (shareId) => {
+    const headers = useAuthStore.getState().getHeaders()
+    const res = await fetch(getApiUrl(`/library/shared/playlists/${shareId}`), {
+      method: 'DELETE',
+      headers,
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(data?.error || 'No se pudo eliminar compartida')
+    set((s) => ({
+      sharedPlaylists: s.sharedPlaylists.filter((playlist) => String(playlist.id) !== String(shareId)),
     }))
   },
 
@@ -419,6 +694,11 @@ export const useLibraryStore = create<LibraryState>()(
 
   fetchDjSoldPlaylists: async () => {
     if (isOfflineMode()) return
+    if (!hasActiveSession()) return
+    if (!canFetchOwnedDjSoldPlaylists()) {
+      set({ djSoldPlaylists: [] })
+      return
+    }
     const headers = useAuthStore.getState().getHeaders()
     const res = await fetchWithTimeout(getApiUrl('/library/dj-sold/playlists'), { headers })
     const data = await res.json().catch(() => ({}))
@@ -431,6 +711,209 @@ export const useLibraryStore = create<LibraryState>()(
     const res = await fetchWithTimeout(getApiUrl('/library/dj-sold/shared'), { headers })
     const data = await res.json().catch(() => ({}))
     if (res.ok) set({ djSharedPlaylists: data.data || [] })
+  },
+
+  removeDjSharedPlaylist: async (shareId) => {
+    const headers = useAuthStore.getState().getHeaders()
+    const res = await fetch(getApiUrl(`/library/dj-sold/shared/${shareId}`), {
+      method: 'DELETE',
+      headers,
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(data?.error || 'No se pudo eliminar pista compartida')
+    set((s) => ({
+      djSharedPlaylists: s.djSharedPlaylists.filter((playlist) => String(playlist.id) !== String(shareId)),
+    }))
+  },
+
+  fetchActivePromotions: async () => {
+    if (isOfflineMode()) return
+    if (!hasActiveSession()) return
+    const headers = useAuthStore.getState().getHeaders()
+    const res = await fetchWithTimeout(getApiUrl('/library/promotions/active'), { headers })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) return
+    const role = String(useAuthStore.getState().user?.role || '')
+    const promotionsRaw = Array.isArray(data?.data) ? data.data.map(mapPromotionFromApi) : []
+    const promotions = role === 'INSTRUCTOR'
+      ? promotionsRaw.filter((promotion) => promotion.purchase?.status !== 'RELEASED' && promotion.purchase?.status !== 'PENDING')
+      : promotionsRaw
+    set({ activePromotions: promotions })
+  },
+
+  fetchMyPromotions: async () => {
+    if (isOfflineMode()) return
+    if (!hasActiveSession()) return
+    const headers = useAuthStore.getState().getHeaders()
+    const res = await fetchWithTimeout(getApiUrl('/library/promotions/mine'), { headers })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) return
+    const promotions = Array.isArray(data?.data) ? data.data.map(mapPromotionFromApi) : []
+    set({ myPromotions: promotions })
+  },
+
+  fetchPromotionSales: async () => {
+    if (isOfflineMode()) return
+    if (!hasActiveSession()) return
+    const headers = useAuthStore.getState().getHeaders()
+    const res = await fetchWithTimeout(getApiUrl('/library/promotions/sales'), { headers })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) return
+    const sales: PromotionSaleItem[] = Array.isArray(data?.data)
+      ? data.data.map((row: any) => ({
+          id: String(row?.id || ''),
+          status: row?.status || 'PENDING',
+          createdAt: String(row?.createdAt || ''),
+          releasedAt: row?.releasedAt || null,
+          instructorUser: {
+            id: String(row?.instructorUser?.id || ''),
+            name: String(row?.instructorUser?.name || ''),
+            lastName: String(row?.instructorUser?.lastName || ''),
+            email: String(row?.instructorUser?.email || ''),
+            username: row?.instructorUser?.username || null,
+          },
+          promotion: {
+            id: String(row?.promotion?.id || ''),
+            title: String(row?.promotion?.title || ''),
+            coverUrl: (() => {
+              const raw = String(row?.promotion?.coverUrl || '').trim()
+              if (!raw) return ''
+              if (/^https?:\/\//i.test(raw) || raw.startsWith('data:')) return raw
+              return getApiUrl(raw)
+            })(),
+            propagate: !!row?.promotion?.propagate,
+            active: row?.promotion?.active !== false,
+            priceNow: Number(row?.promotion?.priceNow || 0),
+            track: {
+              id: String(row?.promotion?.track?.id || ''),
+              title: String(row?.promotion?.track?.title || ''),
+              durationRaw: String(row?.promotion?.track?.durationRaw || ''),
+              thumbnail: row?.promotion?.track?.thumbnail || '',
+            },
+            tracks: Array.isArray(row?.promotion?.tracks)
+              ? row.promotion.tracks.map((track: any) => ({
+                  id: String(track?.id || ''),
+                  title: String(track?.title || ''),
+                  durationRaw: String(track?.durationRaw || ''),
+                  thumbnail: track?.thumbnail || '',
+                  previewUrl: track?.previewUrl || '',
+                  djSoldPlaylistId: track?.djSoldPlaylistId ? String(track.djSoldPlaylistId) : undefined,
+                }))
+              : [],
+          },
+        }))
+      : []
+    set({ promotionSales: sales })
+  },
+
+  getPromotionById: async (promotionId) => {
+    if (!hasActiveSession()) return null
+    const headers = useAuthStore.getState().getHeaders()
+    const res = await fetchWithTimeout(getApiUrl(`/library/promotions/${promotionId}`), { headers }, 12_000)
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok || !data?.data) return null
+    return mapPromotionFromApi(data.data)
+  },
+
+  createPromotion: async (payload) => {
+    const token = useAuthStore.getState().token
+    const form = new FormData()
+    form.append('title', payload.title)
+    form.append('djSoldPlaylistId', payload.djSoldPlaylistId)
+    if (payload.djSoldTrackId) form.append('djSoldTrackId', payload.djSoldTrackId)
+    form.append('releaseDate', payload.releaseDate)
+    form.append('endDate', payload.endDate ?? '')
+    form.append('propagate', String(!!payload.propagate))
+    form.append('priceNow', String(Number(payload.priceNow || 0)))
+    if (payload.coverFile) form.append('cover', payload.coverFile)
+    const res = await fetch(getApiUrl('/library/promotions'), {
+      method: 'POST',
+      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      body: form,
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok || !data?.data) throw new Error(data?.error || 'No se pudo crear la promoción')
+    const promotion = mapPromotionFromApi(data.data)
+    set((s) => ({ myPromotions: [promotion, ...s.myPromotions.filter((item) => item.id !== promotion.id)] }))
+    await get().fetchActivePromotions()
+    await get().fetchPromotionSales()
+    return promotion
+  },
+
+  updatePromotion: async (promotionId, payload) => {
+    const token = useAuthStore.getState().token
+    const form = new FormData()
+    form.append('title', payload.title)
+    form.append('releaseDate', payload.releaseDate)
+    form.append('endDate', payload.endDate ?? '')
+    form.append('propagate', String(!!payload.propagate))
+    form.append('active', String(!!payload.active))
+    form.append('priceNow', String(Number(payload.priceNow || 0)))
+    if (payload.coverFile) form.append('cover', payload.coverFile)
+    const res = await fetch(getApiUrl(`/library/promotions/${promotionId}`), {
+      method: 'PATCH',
+      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      body: form,
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok || !data?.data) throw new Error(data?.error || 'No se pudo actualizar la promoción')
+    const promotion = mapPromotionFromApi(data.data)
+    set((s) => ({
+      myPromotions: s.myPromotions.map((item) => (item.id === promotion.id ? promotion : item)),
+      activePromotions: s.activePromotions.map((item) => (item.id === promotion.id ? promotion : item)),
+    }))
+    await get().fetchActivePromotions()
+    await get().fetchPromotionSales()
+    return promotion
+  },
+
+  togglePromotionPropagate: async (promotionId, payload) => {
+    const headers = useAuthStore.getState().getHeaders()
+    const res = await fetch(getApiUrl(`/library/promotions/${promotionId}/propagate`), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(data?.error || 'No se pudo cambiar estado de promoción')
+    await Promise.all([get().fetchMyPromotions(), get().fetchActivePromotions()])
+  },
+
+  buyPromotionTrack: async (promotionId) => {
+    const headers = useAuthStore.getState().getHeaders()
+    const res = await fetchWithTimeout(getApiUrl(`/library/promotions/${promotionId}/buy`), {
+      method: 'POST',
+      headers,
+    }, 12_000)
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(data?.error || 'No se pudo comprar la pista')
+    await get().fetchActivePromotions()
+    return {
+      id: String(data?.data?.id || ''),
+      status: data?.data?.status || 'PENDING',
+    }
+  },
+
+  releasePromotionPurchase: async (purchaseId) => {
+    const headers = useAuthStore.getState().getHeaders()
+    const res = await fetchWithTimeout(getApiUrl(`/library/promotions/purchases/${purchaseId}/release`), {
+      method: 'POST',
+      headers,
+    }, 12_000)
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(data?.error || 'No se pudo liberar la pista')
+    await Promise.all([get().fetchPromotionSales(), get().fetchDjSharedPlaylists()])
+  },
+
+  rejectPromotionPurchase: async (purchaseId) => {
+    const headers = useAuthStore.getState().getHeaders()
+    const res = await fetchWithTimeout(getApiUrl(`/library/promotions/purchases/${purchaseId}/reject`), {
+      method: 'POST',
+      headers,
+    }, 12_000)
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(data?.error || 'No se pudo rechazar la compra')
+    await get().fetchPromotionSales()
   },
 
   createDjSoldPlaylist: async (name, files, onProgress) => {
@@ -448,19 +931,19 @@ export const useLibraryStore = create<LibraryState>()(
     return data.id as string
   },
 
-  createEmptyDjSoldPlaylist: async (name) => {
+  createEmptyDjSoldPlaylist: async (name, isPublic = false) => {
     const headers = useAuthStore.getState().getHeaders()
     let res = await fetch(getApiUrl('/library/dj-sold/playlists'), {
       method: 'POST',
       headers,
-      body: JSON.stringify({ name }),
+      body: JSON.stringify({ name, isPublic }),
     })
     if (res.status === 404) {
       // Fallback for environments still running old backend without POST /dj-sold/playlists
       res = await fetch(getApiUrl('/library/dj-sold/playlists/from-library'), {
         method: 'POST',
         headers,
-        body: JSON.stringify({ name, tracks: [] }),
+        body: JSON.stringify({ name, isPublic, tracks: [] }),
       })
     }
     const data = await res.json().catch(() => ({}))
@@ -471,7 +954,37 @@ export const useLibraryStore = create<LibraryState>()(
     return data.id as string
   },
 
-  createDjSoldPlaylistFromLibrary: async (name, tracks) => {
+  renameDjSoldPlaylist: async (playlistId, name) => {
+    const nextName = String(name || '').trim()
+    if (!nextName) throw new Error('Nombre requerido')
+    const headers = useAuthStore.getState().getHeaders()
+    let triedFallback = false
+    let res = await fetch(getApiUrl(`/library/dj-sold/playlists/${playlistId}`), {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ name: nextName }),
+    })
+    if (res.status === 404) {
+      triedFallback = true
+      res = await fetch(getApiUrl(`/library/dj-sold/playlists/${playlistId}/rename`), {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ name: nextName }),
+      })
+    }
+    if (res.status === 404 && triedFallback) {
+      throw new Error('Backend sin ruta de renombrar pista DJ. Debes desplegar la última versión.')
+    }
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(data?.error || 'No se pudo actualizar nombre de pista')
+    set((s) => ({
+      djSoldPlaylists: s.djSoldPlaylists.map((playlist) =>
+        String(playlist.id) === String(playlistId) ? { ...playlist, name: nextName.slice(0, 120) } : playlist
+      ),
+    }))
+  },
+
+  createDjSoldPlaylistFromLibrary: async (name, tracks, isPublic = false) => {
     if (!tracks.length) return
     const headers = useAuthStore.getState().getHeaders()
     const res = await fetch(getApiUrl('/library/dj-sold/playlists/from-library'), {
@@ -479,6 +992,7 @@ export const useLibraryStore = create<LibraryState>()(
       headers,
       body: JSON.stringify({
         name,
+        isPublic,
         tracks: tracks.map((track) => ({
           title: track.title,
           url: track.url,
@@ -586,15 +1100,52 @@ export const useLibraryStore = create<LibraryState>()(
     }))
   },
 
-  shareDjSoldPlaylist: async (playlistId, toUserId) => {
+  reorderDjSoldTracks: async (playlistId, trackIds) => {
+    const headers = useAuthStore.getState().getHeaders()
+    set((s) => ({
+      djSoldPlaylists: s.djSoldPlaylists.map((playlist) => {
+        if (playlist.id !== playlistId) return playlist
+        const rank = new Map(trackIds.map((id, index) => [String(id), index]))
+        const sorted = [...playlist.tracks].sort((a, b) => {
+          const ra = trackOrderRank(rank, a)
+          const rb = trackOrderRank(rank, b)
+          return ra - rb
+        })
+        return { ...playlist, tracks: sorted }
+      }),
+    }))
+    const res = await fetch(getApiUrl(`/library/dj-sold/playlists/${playlistId}/reorder`), {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ trackIds }),
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(data.error || 'No se pudo guardar el orden de la pista')
+  },
+
+  shareDjSoldPlaylist: async (playlistId, toUserIds) => {
+    if (!Array.isArray(toUserIds) || toUserIds.length === 0) {
+      throw new Error('Selecciona al menos un usuario')
+    }
     const headers = useAuthStore.getState().getHeaders()
     const res = await fetch(getApiUrl(`/library/dj-sold/playlists/${playlistId}/share`), {
       method: 'POST',
       headers,
-      body: JSON.stringify({ toUserId }),
+      body: JSON.stringify({ toUserIds }),
     })
     const data = await res.json().catch(() => ({}))
     if (!res.ok) throw new Error(data.error || 'No se pudo compartir pista de DJ')
+  },
+
+  broadcastDjSoldPlaylistPublic: async (playlistId) => {
+    const headers = useAuthStore.getState().getHeaders()
+    const res = await fetch(getApiUrl(`/library/dj-sold/playlists/${playlistId}/broadcast-public`), {
+      method: 'POST',
+      headers,
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(data.error || 'No se pudo propagar la pista pública')
+    return Number(data.sharedCount || 0)
   },
 
   approveDjSoldShare: async (shareId, action) => {
@@ -611,18 +1162,6 @@ export const useLibraryStore = create<LibraryState>()(
 
   setUploadedPlaylistPinned: async (uploadedPlaylistId, isPinned) => {
     const headers = useAuthStore.getState().getHeaders()
-    if (isPinned) {
-      const currentlyPinned = get().uploadedPlaylists.filter((p) => p.isPinned && p.id !== uploadedPlaylistId)
-      await Promise.all(
-        currentlyPinned.map((p) =>
-          fetch(getApiUrl(`/library/uploaded-playlists/${p.id}/pin`), {
-            method: 'PATCH',
-            headers,
-            body: JSON.stringify({ isPinned: false }),
-          }).catch(() => null)
-        )
-      )
-    }
     const res = await fetch(getApiUrl(`/library/uploaded-playlists/${uploadedPlaylistId}/pin`), {
       method: 'PATCH',
       headers,
@@ -635,9 +1174,7 @@ export const useLibraryStore = create<LibraryState>()(
         s.uploadedPlaylists.map((p) =>
           p.id === uploadedPlaylistId
             ? { ...p, isPinned, pinnedAt: isPinned ? nowIso : undefined }
-            : isPinned
-              ? { ...p, isPinned: false, pinnedAt: undefined }
-              : p
+            : p
         )
       ),
     }))
@@ -646,15 +1183,18 @@ export const useLibraryStore = create<LibraryState>()(
   toggleLike: async (track) => {
     if (!hasActiveSession()) return
     const headers = useAuthStore.getState().getHeaders()
-    const liked = get().isLiked(track.id)
+    const targetId = String(track.id || '')
+    const liked = get().likedSongs.some((t) => String(t.id) === targetId || String(t.trackId || '') === targetId)
     if (liked) {
-      set((s) => ({ likedSongs: s.likedSongs.filter((t) => t.id !== track.id) }))
-      await fetch(getApiUrl(`/library/likes/${track.id}`), { method: 'DELETE', headers }).catch((e) => {
-        set((s) => ({ likedSongs: [track, ...s.likedSongs.filter((t) => t.id !== track.id)] }))
+      set((s) => ({ likedSongs: s.likedSongs.filter((t) => String(t.id) !== targetId && String(t.trackId || '') !== targetId) }))
+      await fetch(getApiUrl(`/library/likes/${encodeURIComponent(targetId)}`), { method: 'DELETE', headers }).catch((e) => {
+        const persistedTrack = withPersistBucket(track)
+        set((s) => ({ likedSongs: [persistedTrack, ...s.likedSongs.filter((t) => String(t.id) !== targetId && String(t.trackId || '') !== targetId)] }))
         console.error(e)
       })
     } else {
-      set((s) => ({ likedSongs: [track, ...s.likedSongs.filter((t) => t.id !== track.id)] }))
+      const persistedTrack = withPersistBucket(track)
+      set((s) => ({ likedSongs: [persistedTrack, ...s.likedSongs.filter((t) => String(t.id) !== targetId && String(t.trackId || '') !== targetId)] }))
       const res = await fetch(getApiUrl('/library/likes'), {
         method: 'POST',
         headers,
@@ -664,7 +1204,7 @@ export const useLibraryStore = create<LibraryState>()(
         return null
       })
       if (!res?.ok) {
-        set((s) => ({ likedSongs: s.likedSongs.filter((t) => t.id !== track.id) }))
+        set((s) => ({ likedSongs: s.likedSongs.filter((t) => String(t.id) !== targetId && String(t.trackId || '') !== targetId) }))
       }
     }
   },
@@ -679,13 +1219,45 @@ export const useLibraryStore = create<LibraryState>()(
     })
     const data = await res.json()
     if (res.ok) {
+      const persistedFirstTrack = firstTrack ? withPersistBucket(firstTrack) : undefined
       set((s) => ({
         playlists: sortPinnedFirst([
-          { id: data.id, name: data.name, isPublic: !!data.isPublic, isPinned: !!data.isPinned, tracks: firstTrack ? [firstTrack] : [] },
+          { id: data.id, name: data.name, isPublic: !!data.isPublic, isPinned: !!data.isPinned, tracks: persistedFirstTrack ? [persistedFirstTrack] : [] },
           ...s.playlists,
         ]),
       }))
     }
+  },
+
+  renamePlaylist: async (playlistId, name) => {
+    const nextName = String(name || '').trim()
+    if (!nextName) throw new Error('Nombre requerido')
+    const headers = useAuthStore.getState().getHeaders()
+    let triedFallback = false
+    let res = await fetch(getApiUrl(`/library/playlists/${playlistId}`), {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ name: nextName }),
+    })
+    if (res.status === 404) {
+      triedFallback = true
+      res = await fetch(getApiUrl(`/library/playlists/${playlistId}/rename`), {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ name: nextName }),
+      })
+    }
+    if (res.status === 404 && triedFallback) {
+      throw new Error('Backend sin ruta de renombrar playlist. Debes desplegar la última versión.')
+    }
+    if (!res.ok) throw new Error('No se pudo actualizar el nombre')
+    set((s) => ({
+      playlists: s.playlists.map((p) =>
+        String(p.id) === String(playlistId)
+          ? { ...p, name: nextName.slice(0, 120) }
+          : p
+      ),
+    }))
   },
 
   setPlaylistVisibility: async (playlistId, isPublic) => {
@@ -703,18 +1275,6 @@ export const useLibraryStore = create<LibraryState>()(
 
   setPlaylistPinned: async (playlistId, isPinned) => {
     const headers = useAuthStore.getState().getHeaders()
-    if (isPinned) {
-      const currentlyPinned = get().playlists.filter((p) => p.isPinned && p.id !== playlistId)
-      await Promise.all(
-        currentlyPinned.map((p) =>
-          fetch(getApiUrl(`/library/playlists/${p.id}/pin`), {
-            method: 'PATCH',
-            headers,
-            body: JSON.stringify({ isPinned: false }),
-          }).catch(() => null)
-        )
-      )
-    }
     const res = await fetch(getApiUrl(`/library/playlists/${playlistId}/pin`), {
       method: 'PATCH',
       headers,
@@ -727,9 +1287,7 @@ export const useLibraryStore = create<LibraryState>()(
         s.playlists.map((p) =>
           p.id === playlistId
             ? { ...p, isPinned, pinnedAt: isPinned ? nowIso : undefined }
-            : isPinned
-              ? { ...p, isPinned: false, pinnedAt: undefined }
-              : p
+            : p
         )
       ),
     }))
@@ -737,10 +1295,11 @@ export const useLibraryStore = create<LibraryState>()(
 
   addToPlaylist: async (playlistId, track) => {
     const headers = useAuthStore.getState().getHeaders()
+    const persistedTrack = withPersistBucket(track)
     set((s) => ({
       playlists: s.playlists.map((p) =>
         p.id === playlistId && !p.tracks.some((t) => t.id === track.id)
-          ? { ...p, tracks: [...p.tracks, track] }
+          ? { ...p, tracks: [...p.tracks, persistedTrack] }
           : p
       ),
     }))
@@ -753,17 +1312,19 @@ export const useLibraryStore = create<LibraryState>()(
 
   removeFromPlaylist: async (playlistId, trackId) => {
     const headers = useAuthStore.getState().getHeaders()
+    const resolvedYtId = String(trackId || '')
     set((s) => ({
       playlists: s.playlists.map((p) =>
         p.id === playlistId
-          ? { ...p, tracks: p.tracks.filter((t) => t.id !== trackId) }
+          ? { ...p, tracks: p.tracks.filter((t) => String(t.id) !== resolvedYtId && String(t.trackId || '') !== resolvedYtId) }
           : p
       ),
     }))
-    await fetch(getApiUrl(`/library/playlists/${playlistId}/tracks/${trackId}`), {
+    const res = await fetch(getApiUrl(`/library/playlists/${playlistId}/tracks/${encodeURIComponent(resolvedYtId)}`), {
       method: 'DELETE',
       headers,
-    }).catch(console.error)
+    })
+    if (!res.ok) throw new Error('No se pudo eliminar la canción de la playlist')
   },
 
   deletePlaylist: async (playlistId) => {
@@ -775,19 +1336,20 @@ export const useLibraryStore = create<LibraryState>()(
   reorderLikedSongs: async (trackIds) => {
     const headers = useAuthStore.getState().getHeaders()
     set((s) => {
-      const rank = new Map(trackIds.map((id, index) => [id, index]))
+      const rank = new Map(trackIds.map((id, index) => [String(id), index]))
       const sorted = [...s.likedSongs].sort((a, b) => {
-        const ra = rank.has(a.id) ? rank.get(a.id)! : Number.MAX_SAFE_INTEGER
-        const rb = rank.has(b.id) ? rank.get(b.id)! : Number.MAX_SAFE_INTEGER
+        const ra = trackOrderRank(rank, a)
+        const rb = trackOrderRank(rank, b)
         return ra - rb
       })
       return { likedSongs: sorted }
     })
-    await fetch(getApiUrl('/library/likes/reorder'), {
+    const res = await fetch(getApiUrl('/library/likes/reorder'), {
       method: 'PATCH',
       headers,
       body: JSON.stringify({ trackIds }),
-    }).catch(console.error)
+    })
+    if (!res.ok) throw new Error(await getResponseError(res, 'No se pudo guardar el orden de favoritos'))
   },
 
   reorderPlaylistTracks: async (playlistId, trackIds) => {
@@ -795,20 +1357,21 @@ export const useLibraryStore = create<LibraryState>()(
     set((s) => ({
       playlists: s.playlists.map((playlist) => {
         if (playlist.id !== playlistId) return playlist
-        const rank = new Map(trackIds.map((id, index) => [id, index]))
+        const rank = new Map(trackIds.map((id, index) => [String(id), index]))
         const sorted = [...playlist.tracks].sort((a, b) => {
-          const ra = rank.has(a.id) ? rank.get(a.id)! : Number.MAX_SAFE_INTEGER
-          const rb = rank.has(b.id) ? rank.get(b.id)! : Number.MAX_SAFE_INTEGER
+          const ra = trackOrderRank(rank, a)
+          const rb = trackOrderRank(rank, b)
           return ra - rb
         })
         return { ...playlist, tracks: sorted }
       }),
     }))
-    await fetch(getApiUrl(`/library/playlists/${playlistId}/reorder`), {
+    const res = await fetch(getApiUrl(`/library/playlists/${playlistId}/reorder`), {
       method: 'PATCH',
       headers,
       body: JSON.stringify({ trackIds }),
-    }).catch(console.error)
+    })
+    if (!res.ok) throw new Error(await getResponseError(res, 'No se pudo guardar el orden de la playlist'))
   },
 
   sharePlaylist: async (playlistId, toUserId, authCode) => {
@@ -854,7 +1417,7 @@ export const useLibraryStore = create<LibraryState>()(
     set((s) => ({
       uploadedPlaylists: s.uploadedPlaylists.map((p) =>
         p.id === uploadedPlaylistId
-          ? { ...p, tracks: p.tracks.filter((t) => t.trackId !== trackId) }
+          ? { ...p, tracks: p.tracks.filter((t) => (t.trackId || t.id) !== trackId && t.id !== trackId) }
           : p
       ),
     }))
@@ -865,22 +1428,21 @@ export const useLibraryStore = create<LibraryState>()(
     set((s) => ({
       uploadedPlaylists: s.uploadedPlaylists.map((playlist) => {
         if (playlist.id !== uploadedPlaylistId) return playlist
-        const rank = new Map(trackIds.map((id, index) => [id, index]))
+        const rank = new Map(trackIds.map((id, index) => [String(id), index]))
         const sorted = [...playlist.tracks].sort((a, b) => {
-          const aKey = a.trackId || a.id
-          const bKey = b.trackId || b.id
-          const ra = rank.has(aKey) ? rank.get(aKey)! : Number.MAX_SAFE_INTEGER
-          const rb = rank.has(bKey) ? rank.get(bKey)! : Number.MAX_SAFE_INTEGER
+          const ra = trackOrderRank(rank, a)
+          const rb = trackOrderRank(rank, b)
           return ra - rb
         })
         return { ...playlist, tracks: sorted }
       }),
     }))
-    await fetch(getApiUrl(`/library/uploaded-playlists/${uploadedPlaylistId}/reorder`), {
+    const res = await fetch(getApiUrl(`/library/uploaded-playlists/${uploadedPlaylistId}/reorder`), {
       method: 'PATCH',
       headers,
       body: JSON.stringify({ trackIds }),
-    }).catch(console.error)
+    })
+    if (!res.ok) throw new Error(await getResponseError(res, 'No se pudo guardar el orden de la playlist subida'))
   },
 
   appendTracksToUploadedPlaylist: async (uploadedPlaylistId, files, onProgress) => {
@@ -981,6 +1543,9 @@ export const useLibraryStore = create<LibraryState>()(
       uploadDrafts: [],
       djSoldPlaylists: [],
       djSharedPlaylists: [],
+      activePromotions: [],
+      myPromotions: [],
+      promotionSales: [],
       users: [],
       notifications: [],
       sharedPlaylists: [],
@@ -995,6 +1560,9 @@ export const useLibraryStore = create<LibraryState>()(
         uploadedPlaylists: state.uploadedPlaylists,
         djSoldPlaylists: state.djSoldPlaylists,
         djSharedPlaylists: state.djSharedPlaylists,
+        activePromotions: state.activePromotions,
+        myPromotions: state.myPromotions,
+        promotionSales: state.promotionSales,
         sharedPlaylists: state.sharedPlaylists,
       }),
     }

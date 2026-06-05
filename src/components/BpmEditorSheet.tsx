@@ -10,6 +10,7 @@ type BpmEditorSheetProps = {
   title?: string
   subtitle?: string
   initialBpm: number
+  offsetBottomPx?: number
   onClose: () => void
   onSave: (bpm: number) => void
 }
@@ -19,18 +20,29 @@ export default function BpmEditorSheet({
   title = 'Editar BPM',
   subtitle,
   initialBpm,
+  offsetBottomPx = 70,
   onClose,
   onSave,
 }: BpmEditorSheetProps) {
   const [value, setValue] = useState(String(initialBpm))
   const [error, setError] = useState('')
   const [entered, setEntered] = useState(false)
+  const [swipeStartY, setSwipeStartY] = useState<number | null>(null)
+  const [swipeOffsetY, setSwipeOffsetY] = useState(0)
+  const [swipeDragging, setSwipeDragging] = useState(false)
+  const [swipeClosing, setSwipeClosing] = useState(false)
+  const SWIPE_CLOSE_THRESHOLD = 140
+  const SWIPE_DRAG_RESISTANCE = 0.62
 
   useEffect(() => {
     if (!open) return
     setValue(String(initialBpm))
     setError('')
     setEntered(false)
+    setSwipeStartY(null)
+    setSwipeOffsetY(0)
+    setSwipeDragging(false)
+    setSwipeClosing(false)
     const id = window.requestAnimationFrame(() => setEntered(true))
     return () => window.cancelAnimationFrame(id)
   }, [open, initialBpm])
@@ -49,7 +61,45 @@ export default function BpmEditorSheet({
   if (!open) return null
 
   return (
-    <div className="fixed inset-0 z-[200] flex flex-col justify-end">
+    <div
+      className="fixed inset-0 z-[200] flex flex-col justify-end"
+      onTouchStart={(event) => {
+        if (event.touches.length !== 1) return
+        setSwipeStartY(event.touches[0].clientY)
+        setSwipeDragging(false)
+        setSwipeClosing(false)
+      }}
+      onTouchMove={(event) => {
+        if (event.touches.length !== 1 || swipeStartY == null) return
+        const delta = event.touches[0].clientY - swipeStartY
+        if (delta <= 0) {
+          setSwipeOffsetY(0)
+          setSwipeDragging(false)
+          return
+        }
+        // Softer drag for mobile feel (less abrupt movement)
+        const softened = Math.pow(delta, 0.96) * SWIPE_DRAG_RESISTANCE
+        setSwipeDragging(true)
+        setSwipeOffsetY(softened)
+      }}
+      onTouchEnd={() => {
+        if (!swipeDragging) {
+          setSwipeStartY(null)
+          return
+        }
+        const shouldClose = swipeOffsetY > SWIPE_CLOSE_THRESHOLD
+        if (shouldClose) {
+          setSwipeClosing(true)
+          setSwipeOffsetY(0)
+          setTimeout(() => onClose(), 240)
+        } else {
+          setSwipeOffsetY(0)
+          setSwipeDragging(false)
+          setSwipeClosing(false)
+        }
+        setSwipeStartY(null)
+      }}
+    >
       <button
         type="button"
         onClick={onClose}
@@ -57,9 +107,20 @@ export default function BpmEditorSheet({
         aria-label="Cerrar editor de BPM"
       />
       <div
-        className={`relative liquid-glass-strong rounded-t-2xl p-5 transform transition-transform duration-300 ease-out ${
-          entered ? 'translate-y-0' : 'translate-y-full'
-        }`}
+        className={`transform transition-transform duration-300 ease-out ${entered ? 'translate-y-0' : 'translate-y-full'}`}
+      >
+      <div
+        className="relative liquid-glass-strong rounded-t-2xl p-5"
+        style={{
+          paddingBottom: `calc(20px + ${Math.max(0, offsetBottomPx)}px)`,
+          transform: `translateY(${swipeOffsetY}px)`,
+          transition: swipeDragging
+            ? 'none'
+            : (swipeClosing
+              ? 'transform 240ms cubic-bezier(0.16, 1, 0.3, 1)'
+              : 'transform 320ms cubic-bezier(0.22, 1, 0.36, 1)'),
+          willChange: 'transform',
+        }}
       >
         <div className="w-12 h-1 rounded-full bg-white/20 mx-auto mb-4" />
         <div className="flex items-start gap-3">
@@ -117,6 +178,7 @@ export default function BpmEditorSheet({
             Guardar BPM
           </button>
         </div>
+      </div>
       </div>
     </div>
   )

@@ -2,10 +2,9 @@ import { useParams, useNavigate } from 'react-router-dom'
 import { useEffect, useState } from 'react'
 import { useLibraryStore } from '../stores/libraryStore'
 import { usePlayerStore } from '../stores/playerStore'
-import { useLocalStore } from '../stores/localStore'
 import type { Track } from '../stores/libraryStore'
 import { downloadManyTracksOffline, downloadTrackOffline } from '../utils/download'
-import { cacheTracksInBackground, isTrackCached } from '../audioCache'
+import { isTrackCached, prefetchTracksForPlayback } from '../audioCache'
 import { formatTrackMeta } from '../utils/trackMeta'
 import { getEffectiveTrackBpm, setStoredTrackBpm } from '../utils/bpmStore'
 import BpmEditorSheet from '../components/BpmEditorSheet'
@@ -13,52 +12,82 @@ import BpmEditorSheet from '../components/BpmEditorSheet'
 const Icon = ({ name, className = '' }: { name: string; className?: string }) => (
   <span className={`material-icons ${className}`}>{name}</span>
 )
-const MIX_KEYS = ['1A','2A','3A','4A','5A','6A','7A','8A','1B','2B','3B','4B']
 const DEFAULT_BPM = 120
+const CROSSFADE_OPTIONS = [0, 3, 5, 8, 10, 15, 20, 30]
+
+const getPrefetchTrackIdentity = (track?: Track | null) =>
+  String(track?.trackId || track?.id || track?.url || '').trim()
+
+const orderTracksForPlaybackPrefetch = (tracks: Track[], currentTrack?: Track | null) => {
+  const currentKey = getPrefetchTrackIdentity(currentTrack)
+  if (!currentKey || tracks.length <= 1) return tracks
+  const currentIndex = tracks.findIndex((track) => getPrefetchTrackIdentity(track) === currentKey)
+  if (currentIndex < 0) return tracks
+  return [
+    ...tracks.slice(currentIndex + 1),
+    tracks[currentIndex],
+    ...tracks.slice(0, currentIndex),
+  ]
+}
 
 export default function PlaylistDetail() {
   const { id } = useParams()
   const navigate = useNavigate()
-  
+
   const playlists = useLibraryStore(s => s.playlists)
   const toggleLike = useLibraryStore(s => s.toggleLike)
   const isLiked = useLibraryStore(s => s.isLiked)
   const deletePlaylist = useLibraryStore(s => s.deletePlaylist)
   const setPlaylistVisibility = useLibraryStore(s => s.setPlaylistVisibility)
-  
+
   const play = usePlayerStore(s => s.play)
   const currentTrack = usePlayerStore(s => s.currentTrack)
+  const crossfadeSec = usePlayerStore(s => s.crossfadeSec)
+  const getCrossfadeSecForScope = usePlayerStore(s => s.getCrossfadeSecForScope)
+  const setCrossfadeSecForScope = usePlayerStore(s => s.setCrossfadeSecForScope)
+  const applyCrossfadeScope = usePlayerStore(s => s.applyCrossfadeScope)
 
   const [toast, setToast] = useState('')
   const [cachedTrackIds, setCachedTrackIds] = useState<Record<string, boolean>>({})
   const [bpmTrack, setBpmTrack] = useState<Track | null>(null)
+  const [crossfadeOpen, setCrossfadeOpen] = useState(false)
   const showToast = (msg: string) => {
     setToast(msg)
     setTimeout(() => setToast(''), 2500)
   }
 
   const playlist = playlists.find(p => p.id === id)
+  const crossfadeScopeKey = playlist?.id ? `playlist:${playlist.id}` : null
+  const scopedCrossfadeSec = crossfadeScopeKey ? getCrossfadeSecForScope(crossfadeScopeKey) : crossfadeSec
 
   useEffect(() => {
-    if (!playlist?.tracks?.length) return
-    void cacheTracksInBackground(playlist.tracks, 40)
-  }, [playlist])
+    if (crossfadeScopeKey) applyCrossfadeScope(crossfadeScopeKey)
+  }, [applyCrossfadeScope, crossfadeScopeKey])
 
   useEffect(() => {
     if (!playlist?.tracks?.length) return
     let mounted = true
-    ;(async () => {
-      const next: Record<string, boolean> = {}
-      for (const track of playlist.tracks) {
-        // eslint-disable-next-line no-await-in-loop
-        next[track.id] = await isTrackCached(track)
-      }
-      if (mounted) setCachedTrackIds(next)
-    })()
+      ; (async () => {
+        const next: Record<string, boolean> = {}
+        for (const track of playlist.tracks) {
+          // eslint-disable-next-line no-await-in-loop
+          next[track.id] = await isTrackCached(track)
+        }
+        if (mounted) setCachedTrackIds(next)
+      })()
     return () => {
       mounted = false
     }
   }, [playlist])
+
+  useEffect(() => {
+    if (!playlist?.tracks?.length) return
+    return prefetchTracksForPlayback(orderTracksForPlaybackPrefetch(playlist.tracks, currentTrack), {
+      maxTracks: 80,
+      delayMs: 650,
+      initialDelayMs: 450,
+    })
+  }, [playlist?.id, playlist?.tracks, currentTrack?.id, currentTrack?.trackId, currentTrack?.url])
 
   if (!playlist) {
     return (
@@ -91,17 +120,17 @@ export default function PlaylistDetail() {
     }
   }
 
-  const addToMixer = (song: Track) => {
-    const bpm = getEffectiveTrackBpm(song, DEFAULT_BPM)
-    useLocalStore.getState().setMixerQueue(prev => {
-      if (prev.some(p => p.id === song.id)) return prev
-      return [...prev, {
-        ...song,
-        bpm,
-        key: MIX_KEYS[Math.floor(Math.random() * MIX_KEYS.length)]
-      }]
-    })
-    showToast('Enviada al DJ Mix ✓')
+  const selectCrossfade = (seconds: number) => {
+    if (crossfadeScopeKey) {
+      setCrossfadeSecForScope(crossfadeScopeKey, seconds)
+    }
+    setCrossfadeOpen(false)
+    showToast(seconds > 0 ? `Crossfade: ${seconds}s` : 'Crossfade desactivado')
+  }
+
+  const playWithPlaylistCrossfade = (track: Track, queue: Track[]) => {
+    if (crossfadeScopeKey) applyCrossfadeScope(crossfadeScopeKey)
+    play(track, queue)
   }
 
   return (
@@ -123,7 +152,7 @@ export default function PlaylistDetail() {
             <Icon name="delete_outline" />
           </button>
         </div>
-        
+
         <div className="flex items-end space-x-4">
           <div className="w-32 h-32 bg-[#222] shadow-2xl rounded-xl flex items-center justify-center flex-shrink-0">
             <Icon name="queue_music" className="text-xtreme-blue text-5xl opacity-50" />
@@ -138,13 +167,51 @@ export default function PlaylistDetail() {
 
       {/* Action Bar */}
       <div className="px-5 py-4 flex items-center space-x-4">
-        <button 
-          onClick={() => playlist.tracks.length > 0 && play(playlist.tracks[0], playlist.tracks)}
+        <div className="relative">
+          <button
+            onClick={() => setCrossfadeOpen((prev) => !prev)}
+            className={`relative w-14 h-14 rounded-full shadow-[0_0_20px_rgba(164,212,108,0.3)] flex items-center justify-center hover:scale-105 transition-transform ${
+              scopedCrossfadeSec > 0 ? 'bg-xtreme-blue text-white' : 'bg-xtreme-green text-black'
+            }`}
+            title={scopedCrossfadeSec > 0 ? `Crossfade ${scopedCrossfadeSec}s` : 'Seleccionar crossfade'}
+          >
+            <Icon name="compare_arrows" className="text-3xl" />
+            {scopedCrossfadeSec > 0 && (
+              <span className="absolute -bottom-1.5 rounded-full bg-black/70 px-1.5 py-0.5 text-[9px] font-black leading-none text-white">
+                {scopedCrossfadeSec}s
+              </span>
+            )}
+          </button>
+          {crossfadeOpen && (
+            <div className="absolute left-0 top-16 z-[1200] w-48 rounded-2xl theme-modal-panel p-2 shadow-[0_12px_34px_rgba(0,0,0,0.35)]">
+              <p className="px-2 py-1 text-[10px] font-black uppercase tracking-[0.18em] text-gray-400">
+                Crossfade
+              </p>
+              <div className="grid grid-cols-4 gap-1">
+                {CROSSFADE_OPTIONS.map((seconds) => (
+                  <button
+                    key={seconds}
+                    onClick={() => selectCrossfade(seconds)}
+                    className={`h-9 rounded-xl text-xs font-black transition-colors ${
+                      scopedCrossfadeSec === seconds
+                        ? 'bg-xtreme-green text-black'
+                        : 'theme-soft theme-pressable text-white'
+                    }`}
+                  >
+                    {seconds === 0 ? 'Off' : `${seconds}s`}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+        <button
+          onClick={() => playlist.tracks.length > 0 && playWithPlaylistCrossfade(playlist.tracks[0], playlist.tracks)}
           className="w-14 h-14 bg-xtreme-green text-black rounded-full shadow-[0_0_20px_rgba(164,212,108,0.3)] flex items-center justify-center hover:scale-105 transition-transform"
         >
           <Icon name="play_arrow" className="text-3xl" />
         </button>
-        <button 
+        <button
           onClick={addToMix}
           className="px-6 py-3 border border-gray-600 rounded-full text-sm font-bold flex items-center space-x-2 hover:border-white transition-colors"
         >
@@ -177,7 +244,7 @@ export default function PlaylistDetail() {
         {playlist.tracks.length > 0 ? (
           <div className="space-y-1 list-end-safe">
             {playlist.tracks.map((song, i) => (
-              <div key={song.id} onClick={() => play(song, playlist.tracks)}
+              <div key={song.id} onClick={() => playWithPlaylistCrossfade(song, playlist.tracks)}
                 className="flex items-center space-x-3 p-2.5 rounded-xl cursor-pointer hover:bg-[#1f1f1f] transition-colors group">
                 <span className="text-gray-500 text-sm font-mono w-5 text-center shrink-0 group-hover:text-white">
                   {currentTrack?.id === song.id ? <Icon name="equalizer" className="text-xtreme-green text-sm" /> : i + 1}
@@ -191,12 +258,8 @@ export default function PlaylistDetail() {
                 </div>
                 <button onClick={e => { e.stopPropagation(); toggleLike(song) }}
                   className="px-2 transition-colors">
-                  <Icon name={isLiked(song.id) ? 'favorite' : 'favorite_border'} 
+                  <Icon name={isLiked(song.id) ? 'favorite' : 'favorite_border'}
                     className={`text-lg ${isLiked(song.id) ? 'text-xtreme-green' : 'text-gray-500 hover:text-white'}`} />
-                </button>
-                <button onClick={e => { e.stopPropagation(); addToMixer(song) }}
-                  className="pl-1 pr-2 text-xtreme-blue hover:text-white transition-colors" title="Añadir al DJ Mix">
-                  <Icon name="tune" className="text-lg" />
                 </button>
                 <button
                   onClick={e => { e.stopPropagation(); setBpmTrack(song) }}
@@ -247,6 +310,7 @@ export default function PlaylistDetail() {
         title="Editar BPM"
         subtitle={bpmTrack?.title || ''}
         initialBpm={getEffectiveTrackBpm(bpmTrack, DEFAULT_BPM)}
+        offsetBottomPx={currentTrack ? 120 : 70}
         onClose={() => setBpmTrack(null)}
         onSave={(bpm) => {
           if (!bpmTrack) return

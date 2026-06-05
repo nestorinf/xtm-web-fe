@@ -4,25 +4,25 @@ import { useAuthStore } from './stores/authStore'
 import { getOfflineTrackBlob, isOfflineTrackStored, saveOfflineTrackBlob } from './offlineStorage'
 
 const isYouTubeUrl = (url: string) => /youtube\.com|youtu\.be/i.test(url)
+const isSoundCloudUrl = (url: string) => /soundcloud\.com|snd\.sc/i.test(url)
+const isSafariBrowser = () => {
+  if (typeof navigator === 'undefined') return false
+  const ua = navigator.userAgent || ''
+  const isSafari = /Safari/i.test(ua) && !/Chrome|Chromium|CriOS|FxiOS|Edg/i.test(ua)
+  const isIpadOsDesktopUa = navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1
+  return isSafari || isIpadOsDesktopUa
+}
 const OFFLINE_AUDIO_CACHE = 'xtreme-audio-offline-v1'
 const inFlight = new Map<string, Promise<void>>()
 const blockedStreamUntil = new Map<string, number>()
+let playbackPrefetchRunId = 0
 const BLOCK_TTL_MS = 15 * 60 * 1000
 const ENABLE_YOUTUBE_BACKGROUND_CACHE = import.meta.env.VITE_ENABLE_YOUTUBE_BACKGROUND_CACHE === 'true'
 const ENABLE_YOUTUBE_WARMUP = import.meta.env.VITE_ENABLE_YOUTUBE_WARMUP === 'true'
+const STREAM_PREPARE_TIMEOUT_MS = Number(import.meta.env.VITE_STREAM_PREPARE_TIMEOUT_MS || 45000)
+const STREAM_PREPARE_POLL_MS = Number(import.meta.env.VITE_STREAM_PREPARE_POLL_MS || 1000)
 
 const now = () => Date.now()
-const isIOSStandaloneMode = () => {
-  if (typeof window === 'undefined' || typeof navigator === 'undefined') return false
-  const ua = navigator.userAgent || ''
-  const iOSByUA = /iPad|iPhone|iPod/i.test(ua)
-  const iPadOSDesktopUA = navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1
-  const standalone = !!(
-    (navigator as Navigator & { standalone?: boolean }).standalone ||
-    window.matchMedia?.('(display-mode: standalone)').matches
-  )
-  return (iOSByUA || iPadOSDesktopUA) && standalone
-}
 const getTrackStreamKey = (track: Track) => getTrackStreamUrl(track)
 const shouldSkipTempBlock = (track: Track) => isYouTubeUrl(track.url)
 
@@ -54,11 +54,275 @@ const getTokenHeader = () => {
   return token ? { Authorization: `Bearer ${token}` } : {}
 }
 
+const buildAlternateStreamSrc = (src: string): string | null => {
+  try {
+    const parsed = new URL(src, typeof window !== 'undefined' ? window.location.origin : 'http://localhost')
+    const isM4a = parsed.pathname.endsWith('/stream.m4a')
+    const isStream = parsed.pathname.endsWith('/stream')
+    if (!isM4a && !isStream) return null
+    parsed.pathname = isM4a ? parsed.pathname.replace(/\/stream\.m4a$/, '/stream') : parsed.pathname.replace(/\/stream$/, '/stream.m4a')
+    return parsed.toString()
+  } catch {
+    return null
+  }
+}
+
+type StreamPrepareState = 'pending' | 'ready' | 'failed'
+export type StreamPreparePhase = 'queued' | 'connecting' | 'streaming' | 'ready' | 'failed'
+export type StreamPrepareProvider =
+  | 'yt-dlp'
+  | 'pytubefix'
+  | 'cobalt'
+  | 'cnvmp3'
+  | 'invidious'
+  | 'piped'
+  | string
+export type StreamPrepareProgress = {
+  phase?: StreamPreparePhase
+  provider?: StreamPrepareProvider | null
+  bytes?: number
+  elapsedMs?: number
+}
+type StreamPreparePayload = {
+  ok?: boolean
+  jobId: string
+  status: StreamPrepareState
+  playUrl?: string
+  error?: string
+  phase?: StreamPreparePhase
+  provider?: StreamPrepareProvider | null
+  bytes?: number
+  elapsedMs?: number
+}
+const inFlightPrepare = new Map<string, Promise<void>>()
+
+// Global progress dispatcher — components subscribe by track key, the SSE loop
+// pushes updates. Decouples the audioCache plumbing from React UI code.
+type ProgressListener = (info: StreamPrepareProgress) => void
+const progressListeners = new Map<string, Set<ProgressListener>>()
+
+const emitPrepareProgress = (key: string, info: StreamPrepareProgress) => {
+  const listeners = progressListeners.get(key)
+  if (!listeners) return
+  for (const listener of listeners) {
+    try {
+      listener(info)
+    } catch {
+      // listener errors must not break the SSE loop
+    }
+  }
+}
+
+export const subscribePrepareProgress = (
+  trackUrl: string,
+  persistBucket: boolean,
+  listener: ProgressListener
+): (() => void) => {
+  const key = `${trackUrl}::${persistBucket ? '1' : '0'}`
+  let set = progressListeners.get(key)
+  if (!set) {
+    set = new Set()
+    progressListeners.set(key, set)
+  }
+  set.add(listener)
+  return () => {
+    const current = progressListeners.get(key)
+    if (!current) return
+    current.delete(listener)
+    if (current.size === 0) progressListeners.delete(key)
+  }
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+
+const parseSseEventBlocks = (rawChunk: string) => {
+  const blocks = rawChunk.split('\n\n')
+  const parsed: Array<{ event: string; data: any }> = []
+  for (const blockRaw of blocks) {
+    const block = blockRaw.trim()
+    if (!block) continue
+    const lines = block.split('\n')
+    let event = 'message'
+    const dataLines: string[] = []
+    for (const line of lines) {
+      if (line.startsWith('event:')) {
+        event = line.slice(6).trim() || 'message'
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trim())
+      }
+    }
+    if (!dataLines.length) continue
+    const rawData = dataLines.join('\n')
+    try {
+      parsed.push({ event, data: JSON.parse(rawData) })
+    } catch {
+      // ignore malformed event payload
+    }
+  }
+  return parsed
+}
+
+const waitPrepareWithSse = async (
+  jobId: string,
+  timeoutMs: number,
+  onProgress?: (payload: StreamPreparePayload) => void
+): Promise<void> => {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(new Error('STREAM_PREPARE_TIMEOUT')), timeoutMs)
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null
+  try {
+    const res = await fetch(getApiUrl(`/stream/prepare/events/${encodeURIComponent(jobId)}`), {
+      method: 'GET',
+      headers: {
+        ...getTokenHeader(),
+        Accept: 'text/event-stream',
+      },
+      cache: 'no-store',
+      signal: controller.signal,
+    })
+    if (!res.ok || !res.body) throw new Error(`STREAM_PREPARE_SSE_${res.status}`)
+
+    reader = res.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      const cut = buffer.lastIndexOf('\n\n')
+      if (cut < 0) continue
+      const chunk = buffer.slice(0, cut)
+      buffer = buffer.slice(cut + 2)
+      for (const evt of parseSseEventBlocks(chunk)) {
+        const payload = evt?.data as StreamPreparePayload | undefined
+        if (!payload) continue
+        if (onProgress && (evt.event === 'progress' || evt.event === 'status')) {
+          onProgress(payload)
+        }
+        const status = String(payload.status || '').toLowerCase()
+        if (status === 'ready') return
+        if (status === 'failed') throw new Error(String(payload.error || 'STREAM_PREPARE_FAILED'))
+      }
+    }
+    throw new Error('STREAM_PREPARE_STREAM_CLOSED')
+  } finally {
+    clearTimeout(timer)
+    try {
+      await reader?.cancel()
+    } catch {}
+  }
+}
+
+const waitPrepareWithPolling = async (jobId: string, timeoutMs: number): Promise<void> => {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const res = await fetch(getApiUrl(`/stream/prepare/${encodeURIComponent(jobId)}/status`), {
+      method: 'GET',
+      headers: getTokenHeader(),
+      cache: 'no-store',
+    })
+    if (res.ok) {
+      const data = (await res.json().catch(() => null)) as StreamPreparePayload | null
+      const status = String(data?.status || '').toLowerCase()
+      if (status === 'ready') return
+      if (status === 'failed') throw new Error(String(data?.error || 'STREAM_PREPARE_FAILED'))
+    }
+    await sleep(STREAM_PREPARE_POLL_MS)
+  }
+  throw new Error('STREAM_PREPARE_TIMEOUT')
+}
+
+export const prepareTrackStreamRealtime = async (
+  track: Track,
+  options?: { timeoutMs?: number }
+): Promise<void> => {
+  if (!isYouTubeUrl(track.url)) return
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return
+  const src = getTrackStreamUrl(track)
+  if (!src || src.startsWith('blob:') || src.startsWith('data:')) return
+  try {
+    if (await isOfflineTrackStored(track, src)) return
+    if (canUseBrowserCache()) {
+      const cached = await getCachedResponse(src)
+      if (cached?.ok) return
+    }
+  } catch {}
+  const key = `${track.url}::${track.persist_bucket || (track as any).persistBucket ? '1' : '0'}`
+  const current = inFlightPrepare.get(key)
+  if (current) return current
+
+  const persist_bucket = !!(track.persist_bucket || (track as any).persistBucket)
+  const dispatchProgress = (payload: StreamPreparePayload) => {
+    emitPrepareProgress(key, {
+      phase: payload.phase,
+      provider: payload.provider ?? null,
+      bytes: payload.bytes ?? 0,
+      elapsedMs: payload.elapsedMs ?? 0,
+    })
+  }
+
+  const timeoutMs = Math.max(5000, options?.timeoutMs || STREAM_PREPARE_TIMEOUT_MS)
+  const task = (async () => {
+    const res = await fetch(getApiUrl('/stream/prepare'), {
+      method: 'POST',
+      headers: {
+        ...getTokenHeader(),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ url: track.url, persist_bucket }),
+    })
+    const data = (await res.json().catch(() => null)) as StreamPreparePayload | null
+    if (!res.ok || !data?.jobId) throw new Error(String(data?.error || `STREAM_PREPARE_${res.status}`))
+    dispatchProgress(data)
+    const status = String(data.status || '').toLowerCase()
+    if (status === 'ready') return
+    if (status === 'failed') throw new Error(String(data.error || 'STREAM_PREPARE_FAILED'))
+
+    try {
+      await waitPrepareWithSse(data.jobId, timeoutMs, dispatchProgress)
+    } catch {
+      await waitPrepareWithPolling(data.jobId, timeoutMs)
+    }
+  })().finally(() => {
+    inFlightPrepare.delete(key)
+    emitPrepareProgress(key, { phase: 'ready', elapsedMs: 0 })
+  })
+
+  inFlightPrepare.set(key, task)
+  return task
+}
+
+const fetchStreamWithFallback = async (track: Track, primarySrc: string): Promise<{ response: Response; usedSrc: string }> => {
+  const headers = getTokenHeader()
+  const attempts = [primarySrc]
+  const alternate = isYouTubeUrl(track.url) ? buildAlternateStreamSrc(primarySrc) : null
+  if (alternate && alternate !== primarySrc) attempts.push(alternate)
+
+  let lastError: unknown = null
+  for (const src of attempts) {
+    try {
+      const response = await fetch(new Request(src, { method: 'GET', headers }))
+      if (response.ok) return { response, usedSrc: src }
+      lastError = new Error(`STREAM_FETCH_FAILED_${response.status}`)
+    } catch (error) {
+      lastError = error
+    }
+  }
+
+  throw lastError || new Error('STREAM_FETCH_FAILED')
+}
+
 export const getTrackStreamUrl = (track: Track) => {
   if (track.url.startsWith('blob:') || track.url.startsWith('data:')) return track.url
-  if (isYouTubeUrl(track.url)) {
-    const streamPath = isIOSStandaloneMode() ? '/stream.m4a' : '/stream'
-    return getApiUrl(`${streamPath}?url=${encodeURIComponent(track.url)}`)
+  const source =
+    track.source ||
+    (isYouTubeUrl(track.url) ? 'youtube' : isSoundCloudUrl(track.url) ? 'soundcloud' : null)
+  if (source === 'youtube' || source === 'soundcloud') {
+    // Safari is more reliable with a stable file/range endpoint than live chunked audio.
+    const base = getApiUrl(isSafariBrowser() ? '/stream.m4a' : '/stream')
+    const params = new URLSearchParams({ source, url: track.url })
+    if (track.persist_bucket || (track as any).persistBucket) params.set('persist_bucket', 'true')
+    return `${base}?${params.toString()}`
   }
   if (track.url.startsWith('/')) return getApiUrl(track.url)
   return track.url
@@ -69,9 +333,12 @@ export const warmServerTrack = async (track: Track) => {
   if (!ENABLE_YOUTUBE_WARMUP) return
   if (isTrackTemporarilyBlocked(track)) return
   try {
-    await fetch(getApiUrl(`/stream/cache?url=${encodeURIComponent(track.url)}`), {
+    await fetch(
+      getApiUrl(`/stream/cache?source=youtube&url=${encodeURIComponent(track.url)}${track.persist_bucket || (track as any).persistBucket ? '&persist_bucket=true' : ''}`),
+      {
       method: 'POST',
-    })
+      }
+    )
   } catch {}
 }
 
@@ -114,13 +381,8 @@ export const cacheTrackInBackground = async (track: Track, options?: { force?: b
     return
   }
 
-  const request = new Request(src, {
-    method: 'GET',
-    headers: getTokenHeader(),
-  })
-
   const job = (async () => {
-    const response = await fetch(request)
+    const { response } = await fetchStreamWithFallback(track, src)
     if (!response.ok) {
       if (!shouldSkipTempBlock(track) && response.status === 503) {
         markBlockedKey(src)
@@ -147,9 +409,7 @@ export const cacheTrackInBackground = async (track: Track, options?: { force?: b
   inFlight.set(src, job)
   try {
     await job
-  } catch (error) {
-    console.error('[offline-cache] track cache failed', track.title, error)
-  }
+  } catch {}
 }
 
 export const cacheTracksInBackground = async (tracks: Track[], maxToQueue = 30) => {
@@ -167,6 +427,65 @@ export const cacheTracksInBackground = async (tracks: Track[], maxToQueue = 30) 
       void cacheTrackInBackground(track).catch(() => {})
     }, idx * 180)
   })
+}
+
+export const cancelPlaybackPrefetch = () => {
+  playbackPrefetchRunId += 1
+}
+
+export const prefetchTracksForPlayback = (
+  tracks: Track[],
+  options?: {
+    maxTracks?: number
+    delayMs?: number
+    initialDelayMs?: number
+  }
+) => {
+  if (typeof window === 'undefined') return () => {}
+
+  const runId = ++playbackPrefetchRunId
+  const maxTracks = Math.max(1, options?.maxTracks ?? 80)
+  const delayMs = Math.max(0, options?.delayMs ?? 650)
+  const initialDelayMs = Math.max(0, options?.initialDelayMs ?? 350)
+
+  const unique = new Map<string, Track>()
+  for (const track of tracks) {
+    if (!track?.url) continue
+    const key = getTrackStreamUrl(track)
+    if (!key || key.startsWith('blob:') || key.startsWith('data:') || unique.has(key)) continue
+    unique.set(key, track)
+    if (unique.size >= maxTracks) break
+  }
+
+  let stopped = false
+  const shouldStop = () => stopped || runId !== playbackPrefetchRunId
+
+  const timer = window.setTimeout(() => {
+    void (async () => {
+      for (const track of unique.values()) {
+        if (shouldStop()) return
+        if (typeof navigator !== 'undefined' && !navigator.onLine) return
+        if (typeof document !== 'undefined' && document.hidden) return
+
+        try {
+          if (await isTrackCached(track)) continue
+          if (isYouTubeUrl(track.url)) {
+            await prepareTrackStreamRealtime(track, { timeoutMs: Math.max(STREAM_PREPARE_TIMEOUT_MS, 60000) }).catch(() => {})
+          }
+          if (shouldStop()) return
+          await cacheTrackInBackground(track, { force: true })
+        } catch {}
+
+        if (delayMs > 0) await sleep(delayMs)
+      }
+    })()
+  }, initialDelayMs)
+
+  return () => {
+    stopped = true
+    window.clearTimeout(timer)
+    if (playbackPrefetchRunId === runId) playbackPrefetchRunId += 1
+  }
 }
 
 export const isTrackCached = async (track: Track): Promise<boolean> => {
@@ -187,13 +506,7 @@ export const getCachedTrackObjectUrl = async (track: Track): Promise<string | nu
     if (offlineBlob && offlineBlob.size) {
       return URL.createObjectURL(offlineBlob)
     }
-  } catch (error) {
-    console.warn('[offline-cache] indexeddb read failed, skip blob cache', {
-      trackId: track.id,
-      title: track.title,
-      error,
-    })
-  }
+  } catch {}
 
   const cached = await getCachedResponse(src)
   if (!cached || !cached.ok) return null
@@ -208,11 +521,7 @@ export const fetchTrackObjectUrlForPlayback = async (track: Track): Promise<stri
   if (src.startsWith('blob:') || src.startsWith('data:')) return src
   if (!shouldSkipTempBlock(track) && isBlockedKey(src)) throw new Error('TRACK_BLOCKED_TEMPORARILY')
 
-  const response = await fetch(new Request(src, { method: 'GET', headers: getTokenHeader() }))
-  if (!response.ok) {
-    if (!shouldSkipTempBlock(track) && response.status === 503) markBlockedKey(src)
-    throw new Error(`STREAM_FETCH_FAILED_${response.status}`)
-  }
+  const { response } = await fetchStreamWithFallback(track, src)
 
   const clone = response.clone()
   const blob = await response.blob()

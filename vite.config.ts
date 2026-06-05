@@ -9,8 +9,8 @@ export default defineConfig({
       registerType: 'autoUpdate',
       includeAssets: ['favicon.ico', 'pwa-192x192.png', 'pwa-512x512.png'],
       manifest: {
-        name: 'Xtreme Bike Music',
-        short_name: 'XtremeBike',
+        name: 'XTM',
+        short_name: 'XTM',
         description: 'Tu música, en cualquier momento',
         theme_color: '#000000',
         background_color: '#000000',

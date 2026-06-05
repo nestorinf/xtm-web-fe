@@ -15,6 +15,8 @@ export default function ResetPassword() {
   const [nextPassword, setNextPassword] = useState('')
   const [confirmPassword, setConfirmPassword] = useState('')
   const [showNext, setShowNext] = useState(false)
+  const [mfaCode, setMfaCode] = useState('')
+  const [mfaRequired, setMfaRequired] = useState(false)
   const [loading, setLoading] = useState(false)
   const [validating, setValidating] = useState(true)
   const [isValidToken, setIsValidToken] = useState(false)
@@ -40,6 +42,7 @@ export default function ResetPassword() {
         if (!mounted) return
         setIsValidToken(result.valid)
         setEmailHint(result.emailHint || '')
+        setMfaRequired(Boolean(result.mfaRequired))
       } catch (err: any) {
         if (!mounted) return
         setIsValidToken(false)
@@ -70,10 +73,14 @@ export default function ResetPassword() {
       setError('Las contraseñas no coinciden')
       return
     }
+    if (mfaRequired && !/^\d{6}$/.test(mfaCode.trim())) {
+      setError('Ingresa el código MFA de 6 dígitos')
+      return
+    }
 
     setLoading(true)
     try {
-      await resetPasswordWithToken(token, nextPassword, confirmPassword)
+      await resetPasswordWithToken(token, nextPassword, confirmPassword, mfaRequired ? mfaCode.trim() : undefined)
       logout()
       navigate('/login', {
         replace: true,
@@ -143,6 +150,20 @@ export default function ResetPassword() {
                   </div>
                 </div>
               ))}
+              {mfaRequired && (
+                <div>
+                  <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Código MFA</label>
+                  <input
+                    type="text"
+                    value={mfaCode}
+                    onChange={(e) => setMfaCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                    placeholder="123456"
+                    inputMode="numeric"
+                    maxLength={6}
+                    className="mt-1 w-full bg-[#1a1a1a] border border-gray-800 rounded-xl px-4 py-3 text-white text-sm outline-none focus:border-xtreme-green transition-colors tracking-[0.4em]"
+                  />
+                </div>
+              )}
 
               {error && <p className="text-red-400 text-sm">{error}</p>}
               <button

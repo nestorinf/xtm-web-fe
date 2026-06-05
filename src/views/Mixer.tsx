@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, useCallback } from 'react'
 import { createPortal } from 'react-dom'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { useLibraryStore } from '../stores/libraryStore'
@@ -8,7 +8,7 @@ import { useAuthStore } from '../stores/authStore'
 import { getApiUrl } from '../config'
 import type { Track } from '../stores/libraryStore'
 import { downloadManyTracksOffline, downloadTrackOffline } from '../utils/download'
-import { cacheTracksInBackground, fetchTrackObjectUrlForPlayback, isTrackCached } from '../audioCache'
+import { fetchTrackObjectUrlForPlayback, isTrackCached } from '../audioCache'
 import { getEffectiveTrackBpm } from '../utils/bpmStore'
 import { formatTrackMeta, getTrackBpmValue, getTrackDurationLabel } from '../utils/trackMeta'
 import { DndContext, MouseSensor, TouchSensor, closestCenter, useSensor, useSensors } from '@dnd-kit/core'
@@ -417,28 +417,31 @@ export default function Mixer() {
     } catch { }
   }, [savedMixes])
 
-  useEffect(() => {
+  const refreshSavedMixes = useCallback(async () => {
     if (typeof navigator !== 'undefined' && !navigator.onLine) return
-    let mounted = true
-      ; (async () => {
-        try {
-          const headers = useAuthStore.getState().getHeaders()
-          const res = await fetch(getApiUrl('/mixer'), { headers })
-          const data = await res.json()
-          if (mounted && res.ok) setSavedMixes(data.data || [])
-        } catch (error) {
-          console.error('fetch saved mixes error', error)
-        }
-      })()
-    return () => {
-      mounted = false
+    try {
+      const headers = useAuthStore.getState().getHeaders()
+      const res = await fetch(getApiUrl('/mixer'), { headers })
+      const data = await res.json()
+      if (res.ok) setSavedMixes(data.data || [])
+    } catch (error) {
+      console.error('fetch saved mixes error', error)
     }
   }, [])
 
   useEffect(() => {
-    if (!queue.length) return
-    void cacheTracksInBackground(queue, 50)
-  }, [queue])
+    void refreshSavedMixes()
+  }, [refreshSavedMixes])
+
+  useEffect(() => {
+    const onMixRefresh = () => {
+      void refreshSavedMixes()
+    }
+    window.addEventListener('xtm:mixes:refresh', onMixRefresh)
+    return () => {
+      window.removeEventListener('xtm:mixes:refresh', onMixRefresh)
+    }
+  }, [refreshSavedMixes])
 
   // Si el reproductor global se cierra, limpiamos "Mix sonando"
   // para evitar que queden canciones visibles como si siguieran activas.
@@ -498,7 +501,7 @@ export default function Mixer() {
     showToast(completed ? 'Mix disponible offline' : 'Algunas canciones no se descargaron')
   }
 
-  const toTrackFromSaved = (track: SavedMixTrack): Track => ({
+  const toTrackFromSaved = (track: SavedMixTrack, preserveClip = false): Track => ({
     trackId: track.id,
     id: track.ytId || track.id,
     title: track.title,
@@ -506,8 +509,8 @@ export default function Mixer() {
     thumbnail: track.thumbnail || '',
     url: track.url,
     durationRaw: track.durationRaw || '',
-    clipStartSec: track.clipStartSec,
-    clipEndSec: track.clipEndSec,
+    clipStartSec: preserveClip && typeof track.clipStartSec === 'number' ? track.clipStartSec : undefined,
+    clipEndSec: preserveClip && typeof track.clipEndSec === 'number' ? track.clipEndSec : undefined,
   })
 
   const toRenderedTrackFromMix = (mix: SavedMix): Track | null => {
@@ -544,7 +547,7 @@ export default function Mixer() {
 
     if (!mix.tracks.length) return
     const mixTracks = mix.tracks.map((track) => ({
-      ...toTrackFromSaved(track),
+      ...toTrackFromSaved(track, !!mix.isClipMix),
       bpm: getEffectiveTrackBpm(track, DEFAULT_BPM),
       key: track.keyring || '1A',
     }))
@@ -663,7 +666,7 @@ export default function Mixer() {
 
   const openClipBuilderFromSavedMix = (mix: SavedMix, focusTrackId?: string, seedClipMix?: SavedMix | null) => {
     if (!mix.tracks.length) return showToast('Este mix no tiene canciones')
-    const baseMixTracks = mix.tracks.map((track) => toTrackFromSaved(track))
+    const baseMixTracks = mix.tracks.map((track) => toTrackFromSaved(track, !!mix.isClipMix))
     const savedKeySet = new Set(baseMixTracks.map((track) => `${track.id}::${track.url || ''}`))
     const queueNow = useLocalStore.getState().mixerQueue
     const queuedExtras = queueNow.filter((track) => {
@@ -677,7 +680,7 @@ export default function Mixer() {
         ...baseSourceTracks.filter((track) => !(track.trackId === focusTrackId || track.id === focusTrackId)),
       ]
       : baseSourceTracks
-    const seedTracks = (seedClipMix?.tracks || []).map((track) => toTrackFromSaved(track))
+    const seedTracks = (seedClipMix?.tracks || []).map((track) => toTrackFromSaved(track, true))
     const seedByTrackId = new Map<string, Track>()
     const seedByTitle = new Map<string, Track>()
     seedTracks.forEach((track) => {
@@ -1098,7 +1101,7 @@ export default function Mixer() {
     const selectedTracks = queue.filter((track) => updateTrackIds[track.id])
     if (!selectedTracks.length) return showToast('Selecciona al menos una canción')
 
-    const existingMixTracks = (targetMix.tracks || []).map((track) => toTrackFromSaved(track))
+    const existingMixTracks = (targetMix.tracks || []).map((track) => toTrackFromSaved(track, !!targetMix.isClipMix))
     const tracksForUpdate = clearQueueAfterUpdate
       ? [...existingMixTracks, ...selectedTracks]
       : selectedTracks
@@ -1142,7 +1145,7 @@ export default function Mixer() {
       setPlayingMix((prev) => {
         if (!prev || prev.id !== updatedMix.id || updatedMix.isClipMix) return prev
         const updatedTracks = updatedMix.tracks.map((track) => ({
-          ...toTrackFromSaved(track),
+          ...toTrackFromSaved(track, false),
           bpm: getEffectiveTrackBpm(track, DEFAULT_BPM),
           key: track.keyring || '1A',
         }))
