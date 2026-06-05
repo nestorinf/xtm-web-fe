@@ -4,7 +4,7 @@ import { useLibraryStore } from '../stores/libraryStore'
 import { usePlayerStore } from '../stores/playerStore'
 import type { Track } from '../stores/libraryStore'
 import { downloadManyTracksOffline, downloadTrackOffline } from '../utils/download'
-import { isTrackCached, prefetchTracksForPlayback } from '../audioCache'
+import { isTrackCached } from '../audioCache'
 import { formatTrackMeta } from '../utils/trackMeta'
 import { getEffectiveTrackBpm, setStoredTrackBpm } from '../utils/bpmStore'
 import BpmEditorSheet from '../components/BpmEditorSheet'
@@ -14,21 +14,6 @@ const Icon = ({ name, className = '' }: { name: string; className?: string }) =>
 )
 const DEFAULT_BPM = 120
 const CROSSFADE_OPTIONS = [0, 3, 5, 8, 10, 15, 20, 30]
-
-const getPrefetchTrackIdentity = (track?: Track | null) =>
-  String(track?.trackId || track?.id || track?.url || '').trim()
-
-const orderTracksForPlaybackPrefetch = (tracks: Track[], currentTrack?: Track | null) => {
-  const currentKey = getPrefetchTrackIdentity(currentTrack)
-  if (!currentKey || tracks.length <= 1) return tracks
-  const currentIndex = tracks.findIndex((track) => getPrefetchTrackIdentity(track) === currentKey)
-  if (currentIndex < 0) return tracks
-  return [
-    ...tracks.slice(currentIndex + 1),
-    tracks[currentIndex],
-    ...tracks.slice(0, currentIndex),
-  ]
-}
 
 export default function PlaylistDetail() {
   const { id } = useParams()
@@ -41,6 +26,7 @@ export default function PlaylistDetail() {
   const setPlaylistVisibility = useLibraryStore(s => s.setPlaylistVisibility)
 
   const play = usePlayerStore(s => s.play)
+  const playContinuous = usePlayerStore(s => s.playContinuous)
   const currentTrack = usePlayerStore(s => s.currentTrack)
   const crossfadeSec = usePlayerStore(s => s.crossfadeSec)
   const getCrossfadeSecForScope = usePlayerStore(s => s.getCrossfadeSecForScope)
@@ -79,15 +65,6 @@ export default function PlaylistDetail() {
       mounted = false
     }
   }, [playlist])
-
-  useEffect(() => {
-    if (!playlist?.tracks?.length) return
-    return prefetchTracksForPlayback(orderTracksForPlaybackPrefetch(playlist.tracks, currentTrack), {
-      maxTracks: 80,
-      delayMs: 650,
-      initialDelayMs: 450,
-    })
-  }, [playlist?.id, playlist?.tracks, currentTrack?.id, currentTrack?.trackId, currentTrack?.url])
 
   if (!playlist) {
     return (
@@ -130,6 +107,10 @@ export default function PlaylistDetail() {
 
   const playWithPlaylistCrossfade = (track: Track, queue: Track[]) => {
     if (crossfadeScopeKey) applyCrossfadeScope(crossfadeScopeKey)
+    if (scopedCrossfadeSec > 0) {
+      playContinuous(track, queue, scopedCrossfadeSec)
+      return
+    }
     play(track, queue)
   }
 

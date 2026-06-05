@@ -19,6 +19,7 @@ let playbackPrefetchRunId = 0
 const BLOCK_TTL_MS = 15 * 60 * 1000
 const ENABLE_YOUTUBE_BACKGROUND_CACHE = import.meta.env.VITE_ENABLE_YOUTUBE_BACKGROUND_CACHE === 'true'
 const ENABLE_YOUTUBE_WARMUP = import.meta.env.VITE_ENABLE_YOUTUBE_WARMUP === 'true'
+const ENABLE_STREAM_PREPARE_REALTIME = false
 const STREAM_PREPARE_TIMEOUT_MS = Number(import.meta.env.VITE_STREAM_PREPARE_TIMEOUT_MS || 45000)
 const STREAM_PREPARE_POLL_MS = Number(import.meta.env.VITE_STREAM_PREPARE_POLL_MS || 1000)
 
@@ -236,6 +237,7 @@ export const prepareTrackStreamRealtime = async (
   track: Track,
   options?: { timeoutMs?: number }
 ): Promise<void> => {
+  if (!ENABLE_STREAM_PREPARE_REALTIME) return
   if (!isYouTubeUrl(track.url)) return
   if (typeof navigator !== 'undefined' && !navigator.onLine) return
   const src = getTrackStreamUrl(track)
@@ -326,6 +328,15 @@ export const getTrackStreamUrl = (track: Track) => {
   }
   if (track.url.startsWith('/')) return getApiUrl(track.url)
   return track.url
+}
+
+export const canUseContinuousStreamTrack = (track?: Track | null) => {
+  if (!track?.url) return false
+  if (track.url.startsWith('blob:') || track.url.startsWith('data:')) return false
+  const source =
+    track.source ||
+    (isYouTubeUrl(track.url) ? 'youtube' : isSoundCloudUrl(track.url) ? 'soundcloud' : null)
+  return source === 'youtube' || source === 'soundcloud'
 }
 
 export const warmServerTrack = async (track: Track) => {
@@ -469,9 +480,6 @@ export const prefetchTracksForPlayback = (
 
         try {
           if (await isTrackCached(track)) continue
-          if (isYouTubeUrl(track.url)) {
-            await prepareTrackStreamRealtime(track, { timeoutMs: Math.max(STREAM_PREPARE_TIMEOUT_MS, 60000) }).catch(() => {})
-          }
           if (shouldStop()) return
           await cacheTrackInBackground(track, { force: true })
         } catch {}
@@ -539,4 +547,259 @@ export const fetchTrackObjectUrlForPlayback = async (track: Track): Promise<stri
   }
 
   return URL.createObjectURL(blob)
+}
+
+// ─── Client-side continuous crossfade render ─────────────────────────────────
+// Replaces the backend `/stream/continuous/session` endpoint. Instead of asking
+// the server to render a crossfaded stream (CPU/encode heavy, re-rendered per hop),
+// we decode the already-cached track blobs locally, mix them with equal-power
+// crossfade curves into a single OfflineAudioContext render, and expose the result
+// as ONE WAV object URL. A single <audio> element playing one plain media URL is
+// the only thing iOS keeps alive on the lock screen, so the crossfade survives
+// background/lockscreen — without any backend involvement.
+
+type ContinuousRenderResult = {
+  objectUrl: string
+  durations: number[]
+  totalDuration: number
+}
+
+const EQ_POWER_STEPS = 96
+let eqPowerFadeInCurve: Float32Array | null = null
+let eqPowerFadeOutCurve: Float32Array | null = null
+
+const getEqualPowerCurves = () => {
+  if (!eqPowerFadeInCurve || !eqPowerFadeOutCurve) {
+    const fadeIn = new Float32Array(EQ_POWER_STEPS)
+    const fadeOut = new Float32Array(EQ_POWER_STEPS)
+    for (let i = 0; i < EQ_POWER_STEPS; i += 1) {
+      const t = i / (EQ_POWER_STEPS - 1)
+      // Equal-power: in/out gains keep constant perceived loudness through the overlap.
+      fadeIn[i] = Math.cos((1 - t) * 0.5 * Math.PI)
+      fadeOut[i] = Math.cos(t * 0.5 * Math.PI)
+    }
+    eqPowerFadeInCurve = fadeIn
+    eqPowerFadeOutCurve = fadeOut
+  }
+  return { fadeIn: eqPowerFadeInCurve, fadeOut: eqPowerFadeOutCurve }
+}
+
+const DECODE_SAMPLE_RATE = 44100
+let decodeAudioContext: BaseAudioContext | null = null
+
+const getDecodeContext = (): BaseAudioContext => {
+  if (decodeAudioContext) return decodeAudioContext
+  const OfflineCtor =
+    (typeof window !== 'undefined' &&
+      ((window as any).OfflineAudioContext || (window as any).webkitOfflineAudioContext)) ||
+    null
+  if (!OfflineCtor) throw new Error('CONTINUOUS_RENDER_UNSUPPORTED')
+  // Decoding only needs a context for its sample rate; length is irrelevant.
+  decodeAudioContext = new OfflineCtor(2, 1, DECODE_SAMPLE_RATE) as BaseAudioContext
+  return decodeAudioContext
+}
+
+const decodeArrayBuffer = (ctx: BaseAudioContext, data: ArrayBuffer): Promise<AudioBuffer> =>
+  new Promise<AudioBuffer>((resolve, reject) => {
+    try {
+      // Promise form (modern) with callback fallback (older Safari).
+      const maybePromise = ctx.decodeAudioData(data, resolve, reject)
+      if (maybePromise && typeof (maybePromise as Promise<AudioBuffer>).then === 'function') {
+        ;(maybePromise as Promise<AudioBuffer>).then(resolve, reject)
+      }
+    } catch (error) {
+      reject(error)
+    }
+  })
+
+// Get the full compressed audio for a track as a Blob (required for decoding —
+// a partial stream is not decodable). Reuses the cached blob if present;
+// otherwise fetches it once (with provider fallback) and persists it for reuse.
+const getTrackBlobForRender = async (track: Track): Promise<Blob> => {
+  const src = getTrackStreamUrl(track)
+  if (!src) throw new Error('INVALID_STREAM_URL')
+
+  try {
+    const offline = await getOfflineTrackBlob(track, src)
+    if (offline && offline.size) return offline
+  } catch {}
+
+  if (canUseBrowserCache()) {
+    const cached = await getCachedResponse(src)
+    if (cached?.ok) {
+      const blob = await cached.blob()
+      if (blob.size) return blob
+    }
+  }
+
+  const { response } = await fetchStreamWithFallback(track, src)
+  const clone = response.clone()
+  const blob = await response.blob()
+  if (!blob.size) throw new Error('STREAM_BLOB_EMPTY')
+
+  try {
+    await saveOfflineTrackBlob(track, src, blob)
+  } catch {}
+  if (canUseBrowserCache()) {
+    try {
+      const cache = await caches.open(OFFLINE_AUDIO_CACHE)
+      await cache.put(src, clone)
+    } catch {}
+  }
+  return blob
+}
+
+const getRenderClipBounds = (track: Track, bufferDuration: number) => {
+  const rawStart = Number.isFinite(track.clipStartSec) ? Math.max(0, Number(track.clipStartSec)) : 0
+  const rawEnd = Number.isFinite(track.clipEndSec) ? Math.max(0, Number(track.clipEndSec)) : null
+  const clipStart = Math.min(rawStart, Math.max(0, bufferDuration - 0.05))
+  const clipEnd = rawEnd !== null ? Math.min(rawEnd, bufferDuration) : bufferDuration
+  return { clipStart, clipEnd: Math.max(clipStart, clipEnd) }
+}
+
+const audioBufferToWavBlob = (buffer: AudioBuffer): Blob => {
+  const numChannels = buffer.numberOfChannels
+  const sampleRate = buffer.sampleRate
+  const numFrames = buffer.length
+  const bytesPerSample = 2
+  const blockAlign = numChannels * bytesPerSample
+  const dataSize = numFrames * blockAlign
+  const arrayBuffer = new ArrayBuffer(44 + dataSize)
+  const view = new DataView(arrayBuffer)
+
+  const writeString = (offset: number, value: string) => {
+    for (let i = 0; i < value.length; i += 1) view.setUint8(offset + i, value.charCodeAt(i))
+  }
+
+  writeString(0, 'RIFF')
+  view.setUint32(4, 36 + dataSize, true)
+  writeString(8, 'WAVE')
+  writeString(12, 'fmt ')
+  view.setUint32(16, 16, true)
+  view.setUint16(20, 1, true) // PCM
+  view.setUint16(22, numChannels, true)
+  view.setUint32(24, sampleRate, true)
+  view.setUint32(28, sampleRate * blockAlign, true)
+  view.setUint16(32, blockAlign, true)
+  view.setUint16(34, 16, true)
+  writeString(36, 'data')
+  view.setUint32(40, dataSize, true)
+
+  const channels: Float32Array[] = []
+  for (let c = 0; c < numChannels; c += 1) channels.push(buffer.getChannelData(c))
+
+  let offset = 44
+  for (let frame = 0; frame < numFrames; frame += 1) {
+    for (let c = 0; c < numChannels; c += 1) {
+      let sample = channels[c][frame]
+      sample = Math.max(-1, Math.min(1, sample))
+      view.setInt16(offset, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true)
+      offset += 2
+    }
+  }
+
+  return new Blob([arrayBuffer], { type: 'audio/wav' })
+}
+
+export const renderContinuousBlob = async (
+  tracks: Track[],
+  crossfadeSec: number,
+  startOffsetSec = 0,
+): Promise<ContinuousRenderResult> => {
+  if (!Array.isArray(tracks) || tracks.length < 2) {
+    throw new Error('CONTINUOUS_RENDER_NEEDS_TWO_TRACKS')
+  }
+  const OfflineCtor =
+    (typeof window !== 'undefined' &&
+      ((window as any).OfflineAudioContext || (window as any).webkitOfflineAudioContext)) ||
+    null
+  if (!OfflineCtor) throw new Error('CONTINUOUS_RENDER_UNSUPPORTED')
+
+  const decodeCtx = getDecodeContext()
+  const buffers = await Promise.all(
+    tracks.map(async (track) => {
+      const blob = await getTrackBlobForRender(track)
+      const arrayBuffer = await blob.arrayBuffer()
+      return decodeArrayBuffer(decodeCtx, arrayBuffer)
+    }),
+  )
+
+  const sampleRate = buffers[0]?.sampleRate || DECODE_SAMPLE_RATE
+  const numChannels = Math.min(2, Math.max(1, ...buffers.map((b) => b.numberOfChannels)))
+  const safeCrossfade = Math.max(0, crossfadeSec)
+
+  // Per-track FULL playable durations (clipEnd - clipStart). We deliberately do NOT
+  // subtract the start offset here: the timeline math (mirrored in playerStore's
+  // buildContinuousTimeline) applies the offset itself, so returning full durations
+  // keeps the rendered audio and the on-screen progress mapping perfectly in sync.
+  const fullDurations = tracks.map((track, i) => {
+    const { clipStart, clipEnd } = getRenderClipBounds(track, buffers[i].duration)
+    return Math.max(0, clipEnd - clipStart)
+  })
+
+  const firstDuration = fullDurations[0] || 0
+  const safeStartOffset = Math.max(0, Math.min(startOffsetSec || 0, Math.max(0, firstDuration - 0.05)))
+
+  // Replicate buildContinuousTimeline's cursor math exactly.
+  const starts: number[] = []
+  const effectiveDurations: number[] = []
+  let cursor = 0
+  fullDurations.forEach((duration, index) => {
+    starts[index] = Math.max(0, cursor)
+    const effectiveDuration = index === 0 ? Math.max(0, duration - safeStartOffset) : duration
+    effectiveDurations[index] = effectiveDuration
+    cursor += effectiveDuration
+    if (index < fullDurations.length - 1) {
+      cursor -= Math.min(safeCrossfade, Math.max(0, effectiveDuration - 0.25))
+    }
+  })
+  const totalDuration = Math.max(0, cursor)
+  const totalFrames = Math.max(1, Math.ceil(totalDuration * sampleRate))
+
+  const offline = new OfflineCtor(numChannels, totalFrames, sampleRate) as OfflineAudioContext
+  const { fadeIn, fadeOut } = getEqualPowerCurves()
+
+  tracks.forEach((track, i) => {
+    const buffer = buffers[i]
+    const effectiveDuration = effectiveDurations[i]
+    if (effectiveDuration <= 0) return
+
+    const { clipStart } = getRenderClipBounds(track, buffer.duration)
+    const offsetIntoBuffer = clipStart + (i === 0 ? safeStartOffset : 0)
+    const startAt = starts[i]
+
+    // Overlap shared with the previous/next track (matches the cursor subtraction).
+    const overlapIn = i > 0 ? Math.min(safeCrossfade, Math.max(0, effectiveDurations[i - 1] - 0.25)) : 0
+    const overlapOut =
+      i < tracks.length - 1 ? Math.min(safeCrossfade, Math.max(0, effectiveDuration - 0.25)) : 0
+
+    const source = offline.createBufferSource()
+    source.buffer = buffer
+    const gain = offline.createGain()
+    source.connect(gain).connect(offline.destination)
+
+    const fadeInDur = Math.min(overlapIn, effectiveDuration)
+    if (fadeInDur > 0) {
+      gain.gain.setValueCurveAtTime(fadeIn, startAt, fadeInDur)
+    } else {
+      gain.gain.setValueAtTime(1, startAt)
+    }
+
+    if (overlapOut > 0) {
+      // Keep the fade-out strictly after any fade-in window to avoid curve overlap.
+      const fadeOutStart = Math.max(startAt + fadeInDur, startAt + effectiveDuration - overlapOut)
+      const fadeOutDur = Math.max(0, startAt + effectiveDuration - fadeOutStart)
+      if (fadeOutDur > 0) gain.gain.setValueCurveAtTime(fadeOut, fadeOutStart, fadeOutDur)
+    }
+
+    source.start(startAt, offsetIntoBuffer, effectiveDuration)
+  })
+
+  const rendered = await offline.startRendering()
+  const wavBlob = audioBufferToWavBlob(rendered)
+  return {
+    objectUrl: URL.createObjectURL(wavBlob),
+    durations: fullDurations,
+    totalDuration,
+  }
 }

@@ -7,7 +7,7 @@ import { useAuthStore } from '../stores/authStore'
 import { useLocation, useNavigate } from 'react-router-dom'
 import type { DjSoldShareItem, Track, TrackPromotionItem } from '../stores/libraryStore'
 import { downloadManyTracksOffline, downloadTrackOffline } from '../utils/download'
-import { fetchTrackObjectUrlForPlayback, isTrackCached, prefetchTracksForPlayback } from '../audioCache'
+import { fetchTrackObjectUrlForPlayback, isTrackCached } from '../audioCache'
 import { getApiUrl } from '../config'
 import { getEffectiveTrackBpm, setStoredTrackBpm } from '../utils/bpmStore'
 import { formatTrackMeta, getTrackBpmValue } from '../utils/trackMeta'
@@ -270,28 +270,11 @@ const normalizeCollectionView = (view: CollectionView): CollectionView => ({
     : [],
 })
 
-const canPrefetchCollectionPlayback = (collection?: CollectionView | null) =>
-  !!collection && ['liked', 'playlist', 'uploaded', 'shared'].includes(collection.kind)
-
-const getPrefetchTrackIdentity = (track?: Track | null) =>
-  String(track?.trackId || track?.id || track?.url || '').trim()
-
-const orderTracksForPlaybackPrefetch = (tracks: Track[], currentTrack?: Track | null) => {
-  const currentKey = getPrefetchTrackIdentity(currentTrack)
-  if (!currentKey || tracks.length <= 1) return tracks
-  const currentIndex = tracks.findIndex((track) => getPrefetchTrackIdentity(track) === currentKey)
-  if (currentIndex < 0) return tracks
-  return [
-    ...tracks.slice(currentIndex + 1),
-    tracks[currentIndex],
-    ...tracks.slice(0, currentIndex),
-  ]
-}
-
 export default function Library() {
   const location = useLocation()
   const navigate = useNavigate()
   const play = usePlayerStore((s) => s.play)
+  const playContinuous = usePlayerStore((s) => s.playContinuous)
   const currentTrack = usePlayerStore((s) => s.currentTrack)
   const isPlaying = usePlayerStore((s) => s.isPlaying)
   const togglePlay = usePlayerStore((s) => s.togglePlay)
@@ -1505,17 +1488,6 @@ export default function Library() {
   const flattenCollectionTracks = (groups: CollectionView['groups']) =>
     dedupeTracks(groups.flatMap((group) => group.tracks))
 
-  useEffect(() => {
-    if (!canPrefetchCollectionPlayback(activeCollection)) return
-    const tracks = orderTracksForPlaybackPrefetch(flattenCollectionTracks(activeCollection.groups), currentTrack)
-    if (!tracks.length) return
-    return prefetchTracksForPlayback(tracks, {
-      maxTracks: 80,
-      delayMs: 650,
-      initialDelayMs: 450,
-    })
-  }, [activeCollection, currentTrack?.id, currentTrack?.trackId, currentTrack?.url])
-
   const activeCollectionCrossfadeScope = getCollectionCrossfadeScope(activeCollection)
   const activeCollectionCrossfadeSec = activeCollectionCrossfadeScope
     ? getCrossfadeSecForScope(activeCollectionCrossfadeScope)
@@ -1535,12 +1507,23 @@ export default function Library() {
   }
 
   const playWithCollectionCrossfade = (collection: CollectionView | null | undefined, track: Track, queue: Track[]) => {
-    applyCrossfadeScope(getCollectionCrossfadeScope(collection))
+    const scopeKey = getCollectionCrossfadeScope(collection)
+    applyCrossfadeScope(scopeKey)
+    const scopedSec = scopeKey ? getCrossfadeSecForScope(scopeKey) : crossfadeSec
+    if (canUseCollectionCrossfade(collection) && scopedSec > 0) {
+      playContinuous(track, queue, scopedSec)
+      return
+    }
     play(track, queue)
   }
 
   const playWithCrossfadeScope = (scopeKey: string | null | undefined, track: Track, queue: Track[]) => {
     applyCrossfadeScope(scopeKey)
+    const scopedSec = scopeKey ? getCrossfadeSecForScope(scopeKey) : crossfadeSec
+    if (scopedSec > 0) {
+      playContinuous(track, queue, scopedSec)
+      return
+    }
     play(track, queue)
   }
 

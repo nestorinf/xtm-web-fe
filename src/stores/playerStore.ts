@@ -1,13 +1,14 @@
 import { create } from 'zustand'
 import type { Track } from './libraryStore'
 import {
+  canUseContinuousStreamTrack,
   cacheTrackInBackground,
+  renderContinuousBlob,
   fetchTrackObjectUrlForPlayback,
   getCachedTrackObjectUrl,
   getTrackStreamUrl,
   isTrackTemporarilyBlocked,
   markTrackTemporarilyBlocked,
-  prepareTrackStreamRealtime
 } from '../audioCache'
 import { getApiUrl } from '../config'
 import { useAuthStore } from './authStore'
@@ -194,6 +195,88 @@ const getEffectiveCrossfadeSec = (
   return Math.max(0, effective)
 }
 
+type ContinuousPlayback = {
+  queueKey: string
+  queue: Track[]
+  durations: number[]
+  starts: number[]
+  startIndex: number
+  crossfadeSec: number
+  startOffsetSec: number
+}
+
+let continuousPlayback: ContinuousPlayback | null = null
+let continuousSeekTimer: ReturnType<typeof setTimeout> | null = null
+let continuousSeekTargetSec: number | null = null
+const CONTINUOUS_STREAM_WINDOW_SIZE = 2
+
+const clearContinuousSeekTimer = () => {
+  if (!continuousSeekTimer) return
+  clearTimeout(continuousSeekTimer)
+  continuousSeekTimer = null
+}
+
+const buildQueueKey = (queue: Track[]) => queue.map(getTrackIdentity).join('||')
+
+const getTrackDurationForTimeline = (track: Track) => {
+  const parsed = parseDuration(track.durationRaw)
+  const duration = getTrackPlayableDurationSec(track, parsed)
+  return duration > 0 ? duration : 1
+}
+
+const buildContinuousTimeline = (
+  queue: Track[],
+  startIndex: number,
+  crossfadeSec: number,
+  startOffsetSec = 0,
+  maxTracks = Number.POSITIVE_INFINITY,
+  explicitDurations?: number[],
+): ContinuousPlayback => {
+  const ordered = queue.slice(startIndex, startIndex + Math.max(1, maxTracks))
+  const durations =
+    explicitDurations && explicitDurations.length === ordered.length
+      ? explicitDurations.map((value, index) =>
+          Number.isFinite(value) && value > 0 ? value : getTrackDurationForTimeline(ordered[index]),
+        )
+      : ordered.map(getTrackDurationForTimeline)
+  const safeCrossfade = Math.max(0, crossfadeSec)
+  const firstDuration = durations[0] || 0
+  const safeStartOffset = Math.max(0, Math.min(startOffsetSec || 0, Math.max(0, firstDuration - 0.05)))
+  const starts: number[] = []
+  let cursor = 0
+  durations.forEach((duration, index) => {
+    starts[index] = Math.max(0, cursor)
+    const effectiveDuration = index === 0 ? Math.max(0, duration - safeStartOffset) : duration
+    cursor += effectiveDuration
+    if (index < durations.length - 1) cursor -= Math.min(safeCrossfade, Math.max(0, effectiveDuration - 0.25))
+  })
+  return {
+    queueKey: buildQueueKey(queue),
+    queue: ordered,
+    durations,
+    starts,
+    startIndex,
+    crossfadeSec: safeCrossfade,
+    startOffsetSec: safeStartOffset,
+  }
+}
+
+const mapContinuousTime = (mode: ContinuousPlayback, totalTime: number) => {
+  let index = 0
+  for (let i = 0; i < mode.starts.length; i += 1) {
+    const start = mode.starts[i]
+    const nextStart = mode.starts[i + 1] ?? Number.POSITIVE_INFINITY
+    if (totalTime >= start && totalTime < nextStart) {
+      index = i
+      break
+    }
+    if (totalTime >= start) index = i
+  }
+  const localOffset = index === 0 ? mode.startOffsetSec : 0
+  const progress = Math.max(0, totalTime - (mode.starts[index] || 0) + localOffset)
+  return { index, track: mode.queue[index], progress }
+}
+
 let activeObjectUrlA: string | null = null
 let activeObjectUrlB: string | null = null
 let playRequestSeq = 0
@@ -266,30 +349,6 @@ const assignAudioSource = async (engine: 'A' | 'B', track: Track) => {
     !isOffline &&
     isYouTubeLikeUrl(track.url) &&
     !isProtectedMixerRenderSource(streamUrl)
-
-  if (
-    isYouTubeLikeUrl(track.url) &&
-    !isProtectedMixerRenderSource(streamUrl) &&
-    (typeof navigator === 'undefined' || navigator.onLine)
-  ) {
-    // Race the prepare against a short UI deadline. If the backend takes longer
-    // than UI_PREPARE_DEADLINE_MS, we hand off to direct playback immediately —
-    // the prepare keeps running in the background and the file will be cached
-    // for the next request. Avoids freezing the UI when the provider chain is slow.
-    const UI_PREPARE_DEADLINE_MS = 5000
-    const preparePromise = prepareTrackStreamRealtime(track).catch(() => {})
-    try {
-      await Promise.race([
-        preparePromise,
-        new Promise<void>((_, reject) =>
-          setTimeout(() => reject(new Error('UI_PREPARE_DEADLINE')), UI_PREPARE_DEADLINE_MS)
-        ),
-      ])
-    } catch {
-      // UI deadline reached — let the audio element try to play directly.
-      // The prepare job continues server-side and the cache will be ready for retry.
-    }
-  }
 
   // For iOS background we prefer direct stream to avoid silent lockscreen handoff issues.
   if (preferDirectInIosBackground) {
@@ -607,6 +666,7 @@ interface PlayerState {
   setCrossfadeSecForScope: (scopeKey: string, sec: number) => void
   applyCrossfadeScope: (scopeKey?: string | null) => void
   play: (track: Track, newQueue?: Track[]) => void
+  playContinuous: (track: Track, newQueue: Track[], crossfadeSec?: number, startOffsetSec?: number) => void
   togglePlay: () => void
   seek: (time: number) => void
   next: () => void
@@ -1112,10 +1172,6 @@ const triggerPrefetch = (state: PlayerState) => {
   const nextIdx = (state.queueIndex + 1) % state.queue.length
   const nextTrack = state.queue[nextIdx]
 
-  if (isYouTubeLikeUrl(nextTrack?.url) && (typeof navigator === 'undefined' || navigator.onLine)) {
-    void prepareTrackStreamRealtime(nextTrack).catch(() => {})
-  }
-
   const passiveEngine: 'A' | 'B' = activeEngine === 'A' ? 'B' : 'A'
   const prepareKey = `${passiveEngine}:${getTrackKey(nextTrack)}`
   if (nextPrepareKey === prepareKey && nextPreparePromise) return
@@ -1141,10 +1197,6 @@ const prewarmNextForCrossfade = (state: PlayerState, remainingSec: number) => {
   const passiveEngine: 'A' | 'B' = activeEngine === 'A' ? 'B' : 'A'
   const prepareKey = `${passiveEngine}:${getTrackKey(nextTrack)}`
   if (nextPrepareKey === prepareKey && nextPreparePromise) return
-
-  if (isYouTubeLikeUrl(nextTrack.url) && (typeof navigator === 'undefined' || navigator.onLine)) {
-    void prepareTrackStreamRealtime(nextTrack).catch(() => {})
-  }
 
   nextPrepareKey = prepareKey
   nextPreparePromise = prepareTrackOnPassive(passiveEngine, nextTrack)
@@ -1181,12 +1233,7 @@ const prefetchAdjacentForIOS = (state: PlayerState) => {
     const track = state.queue[idx]
     if (!track) return
     const cacheBlob = () => cacheTrackInBackground(track, { force: true }).catch(() => {})
-    if (isYouTubeLikeUrl(track.url)) {
-      // YouTube needs the server-side stream prepared before the blob can be fetched.
-      void prepareTrackStreamRealtime(track).then(cacheBlob).catch(() => {})
-    } else {
-      void cacheBlob()
-    }
+    void cacheBlob()
   })
 }
 
@@ -1242,6 +1289,44 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
     const audio = getActive()
     const state = get()
     const track = state.currentTrack
+
+    if (continuousPlayback) {
+      // The continuous WAV blob is large; the element can emit spurious
+      // loadstart/waiting/stalled events while it keeps reading the local data.
+      // Those flip isBuffering on, but no further canplay/playing fires to clear it
+      // (playback never actually stopped). Clear it here whenever audio is truly
+      // advancing, so the "Cargando audio" spinner doesn't stay stuck.
+      if (state.isBuffering && !audio.paused && audio.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+        set({ isBuffering: false })
+      }
+      if (continuousSeekTargetSec !== null) {
+        state.setProgress(continuousSeekTargetSec)
+        return
+      }
+      const totalTime = Number.isFinite(audio.currentTime) ? audio.currentTime : 0
+      const mapped = mapContinuousTime(continuousPlayback, totalTime)
+      if (mapped.track) {
+        const absoluteIndex = continuousPlayback.startIndex + mapped.index
+        if (getTrackIdentity(state.currentTrack) !== getTrackIdentity(mapped.track)) {
+          reportCompletedPlay(state.currentTrack)
+          set({
+            currentTrack: mapped.track,
+            queueIndex: absoluteIndex,
+            duration: getTrackDurationForTimeline(mapped.track),
+            progress: Math.min(mapped.progress, getTrackDurationForTimeline(mapped.track)),
+          })
+          setNowPlayingMetadata(mapped.track)
+        } else {
+          state.setProgress(Math.min(mapped.progress, state.duration || getTrackDurationForTimeline(mapped.track)))
+        }
+      }
+      const nowMs = Date.now()
+      if (nowMs - lastPositionStateSyncAt >= 900) {
+        lastPositionStateSyncAt = nowMs
+        setMediaSessionPositionState(get().progress || 0, get().duration || 0, audio.playbackRate || 1)
+      }
+      return
+    }
 
     // During a crossfade, we don't want the slider to rapidly jump to 0.
     // We let the active audio dictate progress until the fade completes.
@@ -1446,6 +1531,14 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
   const handleLoadedMetadata = (engine: 'A' | 'B') => () => {
     if (activeEngine !== engine) return
     const audio = getActive()
+    if (continuousPlayback) {
+      const currentTrack = get().currentTrack
+      if (!currentTrack) return
+      const effectiveDuration = getTrackDurationForTimeline(currentTrack)
+      get().setDuration(effectiveDuration)
+      setMediaSessionPositionState(get().progress || 0, effectiveDuration, audio.playbackRate || 1)
+      return
+    }
     if (isFinite(audio.duration) && audio.duration > 0) {
       const currentTrack = get().currentTrack
       const effectiveDuration = getValidatedDurationSec(currentTrack, audio.duration)
@@ -1462,6 +1555,19 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
     if (activeEngine !== engine) return
     const state = get()
     if (!state.currentTrack) return
+    if (continuousPlayback) {
+      reportCompletedPlay(state.currentTrack)
+      const hasMoreInQueue = state.queue.length > 1 && state.queueIndex < state.queue.length - 1
+      if (hasMoreInQueue && state.crossfadeSec > 0) {
+        get().next()
+        return
+      }
+      continuousSeekTargetSec = null
+      continuousPlayback = null
+      set({ isPlaying: false, isBuffering: false, progress: 0 })
+      setMediaSessionPlaybackState(false)
+      return
+    }
     advanceFromTrackEnd('ended')
   }
 
@@ -1700,8 +1806,109 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
     setBuffering: (v) => set({ isBuffering: v }),
     setExpanded: (v) => set({ isExpanded: v }),
 
+    playContinuous: (track, newQueue, requestedCrossfadeSec, requestedStartOffsetSec = 0) => {
+      if (track?.canPlay === false) return
+      clearContinuousSeekTimer()
+      const q = (newQueue && newQueue.length ? newQueue : [track]).map((item) => withStoredTrackBpm(item))
+      if (q.length < 2 || !q.every(canUseContinuousStreamTrack)) {
+        get().play(track, q)
+        return
+      }
+
+      const crossfade = Math.max(0, Number(requestedCrossfadeSec ?? get().crossfadeSec ?? 0))
+      if (crossfade <= 0) {
+        get().play(track, q)
+        return
+      }
+
+      ensurePlaybackAudioSession()
+      endAdvanceInFlight = false
+      stopMix()
+      forceIOSSingleAudioElement()
+      nextPrepareKey = null
+      nextPreparePromise = null
+
+      const resolvedTrack = withStoredTrackBpm(track)
+      const targetIdentity = getTrackIdentity(resolvedTrack)
+      const foundIndex = q.findIndex((item) => getTrackIdentity(item) === targetIdentity)
+      const idx = foundIndex < 0 ? 0 : foundIndex
+      const streamQueue = q.slice(idx, idx + CONTINUOUS_STREAM_WINDOW_SIZE)
+      if (streamQueue.length < 2) {
+        get().play(resolvedTrack, q)
+        return
+      }
+      const duration = getTrackDurationForTimeline(resolvedTrack)
+      const startOffset = Math.max(0, Math.min(Number(requestedStartOffsetSec || 0), Math.max(0, duration - 0.05)))
+      const timeline = buildContinuousTimeline(q, idx, crossfade, startOffset, streamQueue.length)
+      continuousPlayback = timeline
+      const requestSeq = ++playRequestSeq
+      const active = getActive()
+
+      set({
+        queue: q,
+        queueIndex: idx,
+        currentTrack: resolvedTrack,
+        progress: startOffset,
+        duration,
+        isBuffering: true,
+      })
+      set({ activeEngine })
+      setNowPlayingMetadata(resolvedTrack)
+      hydrateTrackBpm(resolvedTrack)
+      ensureEngineAudible(activeEngine)
+
+      ;(async () => {
+        try {
+          // Render the crossfaded window entirely on the client (OfflineAudioContext
+          // → single WAV blob). One plain media element playing one URL is what
+          // survives iOS background/lockscreen, so the crossfade keeps working when
+          // the PWA is hidden — with zero backend involvement.
+          const { objectUrl, durations } = await renderContinuousBlob(streamQueue, crossfade, startOffset)
+          if (requestSeq !== playRequestSeq) {
+            URL.revokeObjectURL(objectUrl)
+            return
+          }
+          // Rebuild the mapping timeline from the REAL rendered durations so the
+          // on-screen track/progress stays in sync with the baked audio.
+          continuousPlayback = buildContinuousTimeline(q, idx, crossfade, startOffset, streamQueue.length, durations)
+          continuousSeekTargetSec = null
+          const passiveEngine: 'A' | 'B' = activeEngine === 'A' ? 'B' : 'A'
+          const passive = passiveEngine === 'A' ? audioA : audioB
+          passive.pause()
+          if (passiveEngine === 'A' && activeObjectUrlA) {
+            URL.revokeObjectURL(activeObjectUrlA)
+            activeObjectUrlA = null
+          }
+          if (passiveEngine === 'B' && activeObjectUrlB) {
+            URL.revokeObjectURL(activeObjectUrlB)
+            activeObjectUrlB = null
+          }
+          passive.removeAttribute('src')
+          // assignObjectUrlSource revokes the previous active blob and tracks the new
+          // one so it is freed on the next assignment (prevents WAV blob leaks).
+          assignObjectUrlSource(activeEngine, objectUrl)
+          active.load()
+          active.currentTime = 0
+          await active.play()
+          if (requestSeq !== playRequestSeq) return
+          set({ isPlaying: true, isBuffering: false })
+          setMediaSessionPlaybackState(true)
+          refreshMediaSessionTransportControls()
+          scheduleMediaSessionTransportRefresh()
+        } catch {
+          if (requestSeq !== playRequestSeq) return
+          continuousSeekTargetSec = null
+          continuousPlayback = null
+          get().play(resolvedTrack, q)
+        }
+      })()
+    },
+
     play: (track, newQueue) => {
       if (track?.canPlay === false) return
+      clearContinuousSeekTimer()
+      continuousSeekTargetSec = null
+      continuousPlayback = null
       ensurePlaybackAudioSession()
       const resolvedTrack = withStoredTrackBpm(track)
 
@@ -1981,6 +2188,29 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
     seek: (time) => {
       stopMix()
       const active = getActive()
+      const state = get()
+      if (continuousPlayback && state.currentTrack && state.queue.length > 1 && state.crossfadeSec > 0) {
+        const duration = state.duration || getTrackDurationForTimeline(state.currentTrack)
+        const target = Math.max(0, Math.min(Number(time || 0), Math.max(0, duration - 0.05)))
+        continuousSeekTargetSec = target
+        try {
+          active.pause()
+        } catch {}
+        set({ progress: target, isBuffering: true })
+        suppressCrossfadeUntil = Date.now() + 3000
+        if (continuousSeekTimer) {
+          clearTimeout(continuousSeekTimer)
+          continuousSeekTimer = null
+        }
+        const track = state.currentTrack
+        const queue = state.queue
+        const crossfade = state.crossfadeSec
+        continuousSeekTimer = setTimeout(() => {
+          continuousSeekTimer = null
+          get().playContinuous(track, queue, crossfade, target)
+        }, 220)
+        return
+      }
       const baseStart = getClipStartSec(get().currentTrack)
       active.currentTime = baseStart + Math.max(0, time)
       set({ progress: Math.max(0, time) })
@@ -1990,8 +2220,10 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
 
     next: () => {
       endAdvanceInFlight = false
+      clearContinuousSeekTimer()
+      continuousSeekTargetSec = null
       stopMix()
-      const { queue, queueIndex, play } = get()
+      const { queue, queueIndex, play, playContinuous, crossfadeSec } = get()
       if (!queue.length) return
       if (queue.length === 1) {
         const active = getActive()
@@ -2006,22 +2238,36 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
       }
       const next = (queueIndex + 1) % queue.length
       set({ queueIndex: next })
+      if (continuousPlayback && crossfadeSec > 0) {
+        playContinuous(queue[next], queue, crossfadeSec)
+        return
+      }
       play(queue[next], queue)
     },
 
     prev: () => {
       endAdvanceInFlight = false
+      clearContinuousSeekTimer()
+      continuousSeekTargetSec = null
       stopMix()
-      const { queue, queueIndex, play } = get()
+      const { queue, queueIndex, play, playContinuous, crossfadeSec } = get()
       if (!queue.length) return
-      const prev = (queueIndex - 1 + queue.length) % queue.length
-      set({ queueIndex: prev })
-      play(queue[prev], queue)
+      const currentProgress = get().progress || 0
+      const target = currentProgress > 3 ? queueIndex : (queueIndex - 1 + queue.length) % queue.length
+      set({ queueIndex: target })
+      if (continuousPlayback && crossfadeSec > 0) {
+        playContinuous(queue[target], queue, crossfadeSec)
+        return
+      }
+      play(queue[target], queue)
     },
 
     stopAndClose: () => {
       endAdvanceInFlight = false
+      clearContinuousSeekTimer()
+      continuousSeekTargetSec = null
       stopMix()
+      continuousPlayback = null
       nextPrepareKey = null
       nextPreparePromise = null
       playRequestSeq += 1
