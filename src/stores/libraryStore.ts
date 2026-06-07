@@ -1093,8 +1093,8 @@ export const useLibraryStore = create<LibraryState>()(
     if (!res.ok) throw new Error(data.error || 'No se pudo eliminar la canción de la pista')
     set((s) => ({
       djSoldPlaylists: s.djSoldPlaylists.map((playlist) =>
-        playlist.id === playlistId
-          ? { ...playlist, tracks: playlist.tracks.filter((track) => (track.trackId || track.id) !== trackId) }
+        String(playlist.id) === String(playlistId)
+          ? { ...playlist, tracks: playlist.tracks.filter((track) => String(track.trackId || track.id) !== String(trackId)) }
           : playlist
       ),
     }))
@@ -1104,7 +1104,7 @@ export const useLibraryStore = create<LibraryState>()(
     const headers = useAuthStore.getState().getHeaders()
     set((s) => ({
       djSoldPlaylists: s.djSoldPlaylists.map((playlist) => {
-        if (playlist.id !== playlistId) return playlist
+        if (String(playlist.id) !== String(playlistId)) return playlist
         const rank = new Map(trackIds.map((id, index) => [String(id), index]))
         const sorted = [...playlist.tracks].sort((a, b) => {
           const ra = trackOrderRank(rank, a)
@@ -1315,7 +1315,7 @@ export const useLibraryStore = create<LibraryState>()(
     const resolvedYtId = String(trackId || '')
     set((s) => ({
       playlists: s.playlists.map((p) =>
-        p.id === playlistId
+        String(p.id) === String(playlistId)
           ? { ...p, tracks: p.tracks.filter((t) => String(t.id) !== resolvedYtId && String(t.trackId || '') !== resolvedYtId) }
           : p
       ),
@@ -1356,7 +1356,7 @@ export const useLibraryStore = create<LibraryState>()(
     const headers = useAuthStore.getState().getHeaders()
     set((s) => ({
       playlists: s.playlists.map((playlist) => {
-        if (playlist.id !== playlistId) return playlist
+        if (String(playlist.id) !== String(playlistId)) return playlist
         const rank = new Map(trackIds.map((id, index) => [String(id), index]))
         const sorted = [...playlist.tracks].sort((a, b) => {
           const ra = trackOrderRank(rank, a)
@@ -1416,8 +1416,8 @@ export const useLibraryStore = create<LibraryState>()(
     if (!res.ok) throw new Error('No se pudo eliminar la cancion')
     set((s) => ({
       uploadedPlaylists: s.uploadedPlaylists.map((p) =>
-        p.id === uploadedPlaylistId
-          ? { ...p, tracks: p.tracks.filter((t) => (t.trackId || t.id) !== trackId && t.id !== trackId) }
+        String(p.id) === String(uploadedPlaylistId)
+          ? { ...p, tracks: p.tracks.filter((t) => String(t.trackId || t.id) !== String(trackId) && String(t.id) !== String(trackId)) }
           : p
       ),
     }))
@@ -1427,7 +1427,7 @@ export const useLibraryStore = create<LibraryState>()(
     const headers = useAuthStore.getState().getHeaders()
     set((s) => ({
       uploadedPlaylists: s.uploadedPlaylists.map((playlist) => {
-        if (playlist.id !== uploadedPlaylistId) return playlist
+        if (String(playlist.id) !== String(uploadedPlaylistId)) return playlist
         const rank = new Map(trackIds.map((id, index) => [String(id), index]))
         const sorted = [...playlist.tracks].sort((a, b) => {
           const ra = trackOrderRank(rank, a)

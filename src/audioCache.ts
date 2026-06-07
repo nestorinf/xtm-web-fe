@@ -271,7 +271,13 @@ export const prepareTrackStreamRealtime = async (
         ...getTokenHeader(),
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ url: track.url, persist_bucket }),
+      body: JSON.stringify({
+        url: track.url,
+        persist_bucket,
+        title: track.title || '',
+        channel: track.channel || '',
+        durationRaw: track.durationRaw || '',
+      }),
     })
     const data = (await res.json().catch(() => null)) as StreamPreparePayload | null
     if (!res.ok || !data?.jobId) throw new Error(String(data?.error || `STREAM_PREPARE_${res.status}`))
@@ -323,7 +329,12 @@ export const getTrackStreamUrl = (track: Track) => {
     // Safari is more reliable with a stable file/range endpoint than live chunked audio.
     const base = getApiUrl(isSafariBrowser() ? '/stream.m4a' : '/stream')
     const params = new URLSearchParams({ source, url: track.url })
-    if (track.persist_bucket || (track as any).persistBucket) params.set('persist_bucket', 'true')
+    if (track.persist_bucket || (track as any).persistBucket) {
+      params.set('persist_bucket', 'true')
+      if (track.title) params.set('title', track.title)
+      if (track.channel) params.set('channel', track.channel)
+      if (track.durationRaw) params.set('durationRaw', track.durationRaw)
+    }
     return `${base}?${params.toString()}`
   }
   if (track.url.startsWith('/')) return getApiUrl(track.url)
@@ -560,28 +571,12 @@ export const fetchTrackObjectUrlForPlayback = async (track: Track): Promise<stri
 
 type ContinuousRenderResult = {
   objectUrl: string
+  // The underlying WAV blob is retained so the player can mint a FRESH object URL
+  // on an iOS lock-screen resume (re-assigning the same URL is a no-op and leaves
+  // the element routed to silence; a new URL forces a real reload).
+  blob: Blob
   durations: number[]
   totalDuration: number
-}
-
-const EQ_POWER_STEPS = 96
-let eqPowerFadeInCurve: Float32Array | null = null
-let eqPowerFadeOutCurve: Float32Array | null = null
-
-const getEqualPowerCurves = () => {
-  if (!eqPowerFadeInCurve || !eqPowerFadeOutCurve) {
-    const fadeIn = new Float32Array(EQ_POWER_STEPS)
-    const fadeOut = new Float32Array(EQ_POWER_STEPS)
-    for (let i = 0; i < EQ_POWER_STEPS; i += 1) {
-      const t = i / (EQ_POWER_STEPS - 1)
-      // Equal-power: in/out gains keep constant perceived loudness through the overlap.
-      fadeIn[i] = Math.cos((1 - t) * 0.5 * Math.PI)
-      fadeOut[i] = Math.cos(t * 0.5 * Math.PI)
-    }
-    eqPowerFadeInCurve = fadeIn
-    eqPowerFadeOutCurve = fadeOut
-  }
-  return { fadeIn: eqPowerFadeInCurve, fadeOut: eqPowerFadeOutCurve }
 }
 
 const DECODE_SAMPLE_RATE = 44100
@@ -657,20 +652,17 @@ const getRenderClipBounds = (track: Track, bufferDuration: number) => {
   return { clipStart, clipEnd: Math.max(clipStart, clipEnd) }
 }
 
-const audioBufferToWavBlob = (buffer: AudioBuffer): Blob => {
-  const numChannels = buffer.numberOfChannels
-  const sampleRate = buffer.sampleRate
-  const numFrames = buffer.length
-  const bytesPerSample = 2
-  const blockAlign = numChannels * bytesPerSample
-  const dataSize = numFrames * blockAlign
-  const arrayBuffer = new ArrayBuffer(44 + dataSize)
-  const view = new DataView(arrayBuffer)
-
+// Encode an interleaved 16-bit PCM buffer as a WAV blob (little-endian, as WAV
+// requires; all target platforms are little-endian so the Int16Array copy is
+// byte-correct). `pcm` holds numChannels-interleaved samples.
+const pcmToWavBlob = (pcm: Int16Array, sampleRate: number, numChannels: number): Blob => {
+  const blockAlign = numChannels * 2
+  const dataSize = pcm.length * 2
+  const buffer = new ArrayBuffer(44 + dataSize)
+  const view = new DataView(buffer)
   const writeString = (offset: number, value: string) => {
     for (let i = 0; i < value.length; i += 1) view.setUint8(offset + i, value.charCodeAt(i))
   }
-
   writeString(0, 'RIFF')
   view.setUint32(4, 36 + dataSize, true)
   writeString(8, 'WAVE')
@@ -684,21 +676,8 @@ const audioBufferToWavBlob = (buffer: AudioBuffer): Blob => {
   view.setUint16(34, 16, true)
   writeString(36, 'data')
   view.setUint32(40, dataSize, true)
-
-  const channels: Float32Array[] = []
-  for (let c = 0; c < numChannels; c += 1) channels.push(buffer.getChannelData(c))
-
-  let offset = 44
-  for (let frame = 0; frame < numFrames; frame += 1) {
-    for (let c = 0; c < numChannels; c += 1) {
-      let sample = channels[c][frame]
-      sample = Math.max(-1, Math.min(1, sample))
-      view.setInt16(offset, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true)
-      offset += 2
-    }
-  }
-
-  return new Blob([arrayBuffer], { type: 'audio/wav' })
+  new Int16Array(buffer, 44).set(pcm)
+  return new Blob([buffer], { type: 'audio/wav' })
 }
 
 export const renderContinuousBlob = async (
@@ -709,96 +688,94 @@ export const renderContinuousBlob = async (
   if (!Array.isArray(tracks) || tracks.length < 2) {
     throw new Error('CONTINUOUS_RENDER_NEEDS_TWO_TRACKS')
   }
-  const OfflineCtor =
-    (typeof window !== 'undefined' &&
-      ((window as any).OfflineAudioContext || (window as any).webkitOfflineAudioContext)) ||
-    null
-  if (!OfflineCtor) throw new Error('CONTINUOUS_RENDER_UNSUPPORTED')
-
+  const SR = DECODE_SAMPLE_RATE
   const decodeCtx = getDecodeContext()
-  const buffers = await Promise.all(
-    tracks.map(async (track) => {
-      const blob = await getTrackBlobForRender(track)
-      const arrayBuffer = await blob.arrayBuffer()
-      return decodeArrayBuffer(decodeCtx, arrayBuffer)
-    }),
-  )
-
-  const sampleRate = buffers[0]?.sampleRate || DECODE_SAMPLE_RATE
-  const numChannels = Math.min(2, Math.max(1, ...buffers.map((b) => b.numberOfChannels)))
   const safeCrossfade = Math.max(0, crossfadeSec)
 
-  // Per-track FULL playable durations (clipEnd - clipStart). We deliberately do NOT
-  // subtract the start offset here: the timeline math (mirrored in playerStore's
-  // buildContinuousTimeline) applies the offset itself, so returning full durations
-  // keeps the rendered audio and the on-screen progress mapping perfectly in sync.
-  const fullDurations = tracks.map((track, i) => {
-    const { clipStart, clipEnd } = getRenderClipBounds(track, buffers[i].duration)
-    return Math.max(0, clipEnd - clipStart)
-  })
+  // PASS 1 — fetch + decode each track once just to measure its real clipped playable
+  // duration, then drop the decoded buffer. Keeping the (small, compressed) blobs lets
+  // pass 2 re-decode without re-fetching. This keeps memory bounded to ~one decoded
+  // track at a time even when baking a whole playlist into a single blob.
+  const blobs: Blob[] = []
+  const clipStarts: number[] = []
+  const fullDurations: number[] = []
+  for (let i = 0; i < tracks.length; i += 1) {
+    const blob = await getTrackBlobForRender(tracks[i])
+    blobs.push(blob)
+    const decoded = await decodeArrayBuffer(decodeCtx, await blob.arrayBuffer())
+    const { clipStart, clipEnd } = getRenderClipBounds(tracks[i], decoded.duration)
+    clipStarts.push(clipStart)
+    fullDurations.push(Math.max(0, clipEnd - clipStart))
+  }
 
   const firstDuration = fullDurations[0] || 0
   const safeStartOffset = Math.max(0, Math.min(startOffsetSec || 0, Math.max(0, firstDuration - 0.05)))
 
-  // Replicate buildContinuousTimeline's cursor math exactly.
+  // Timeline cursor math — identical to playerStore's buildContinuousTimeline.
   const starts: number[] = []
   const effectiveDurations: number[] = []
   let cursor = 0
   fullDurations.forEach((duration, index) => {
     starts[index] = Math.max(0, cursor)
-    const effectiveDuration = index === 0 ? Math.max(0, duration - safeStartOffset) : duration
-    effectiveDurations[index] = effectiveDuration
-    cursor += effectiveDuration
+    const eff = index === 0 ? Math.max(0, duration - safeStartOffset) : duration
+    effectiveDurations[index] = eff
+    cursor += eff
     if (index < fullDurations.length - 1) {
-      cursor -= Math.min(safeCrossfade, Math.max(0, effectiveDuration - 0.25))
+      cursor -= Math.min(safeCrossfade, Math.max(0, eff - 0.25))
     }
   })
   const totalDuration = Math.max(0, cursor)
-  const totalFrames = Math.max(1, Math.ceil(totalDuration * sampleRate))
+  const totalFrames = Math.max(1, Math.ceil(totalDuration * SR))
+  const out = new Int16Array(totalFrames * 2) // interleaved stereo mix buffer
 
-  const offline = new OfflineCtor(numChannels, totalFrames, sampleRate) as OfflineAudioContext
-  const { fadeIn, fadeOut } = getEqualPowerCurves()
+  // PASS 2 — decode each track again and sum it into the output (stereo, preserving
+  // both channels) with equal-power crossfades on the overlaps. Each decoded buffer
+  // is released before decoding the next one.
+  for (let i = 0; i < tracks.length; i += 1) {
+    const eff = effectiveDurations[i]
+    if (eff <= 0) continue
+    let decoded: AudioBuffer | null = await decodeArrayBuffer(decodeCtx, await blobs[i].arrayBuffer())
+    const ch0 = decoded.getChannelData(0)
+    const ch1 = decoded.numberOfChannels > 1 ? decoded.getChannelData(1) : ch0 // mono source → centered
 
-  tracks.forEach((track, i) => {
-    const buffer = buffers[i]
-    const effectiveDuration = effectiveDurations[i]
-    if (effectiveDuration <= 0) return
+    const offsetFrame = Math.round((clipStarts[i] + (i === 0 ? safeStartOffset : 0)) * SR)
+    const startFrame = Math.round(starts[i] * SR)
+    const playFrames = Math.min(Math.round(eff * SR), ch0.length - offsetFrame)
 
-    const { clipStart } = getRenderClipBounds(track, buffer.duration)
-    const offsetIntoBuffer = clipStart + (i === 0 ? safeStartOffset : 0)
-    const startAt = starts[i]
+    const overlapInFrames =
+      i > 0 ? Math.round(Math.min(safeCrossfade, Math.max(0, effectiveDurations[i - 1] - 0.25)) * SR) : 0
+    const overlapOutFrames =
+      i < tracks.length - 1 ? Math.round(Math.min(safeCrossfade, Math.max(0, eff - 0.25)) * SR) : 0
+    const fadeOutStartFrame = Math.max(overlapInFrames, playFrames - overlapOutFrames)
 
-    // Overlap shared with the previous/next track (matches the cursor subtraction).
-    const overlapIn = i > 0 ? Math.min(safeCrossfade, Math.max(0, effectiveDurations[i - 1] - 0.25)) : 0
-    const overlapOut =
-      i < tracks.length - 1 ? Math.min(safeCrossfade, Math.max(0, effectiveDuration - 0.25)) : 0
-
-    const source = offline.createBufferSource()
-    source.buffer = buffer
-    const gain = offline.createGain()
-    source.connect(gain).connect(offline.destination)
-
-    const fadeInDur = Math.min(overlapIn, effectiveDuration)
-    if (fadeInDur > 0) {
-      gain.gain.setValueCurveAtTime(fadeIn, startAt, fadeInDur)
-    } else {
-      gain.gain.setValueAtTime(1, startAt)
+    for (let k = 0; k < playFrames; k += 1) {
+      const srcIdx = offsetFrame + k
+      if (srcIdx < 0 || srcIdx >= ch0.length) continue
+      let gain = 1
+      if (overlapInFrames > 0 && k < overlapInFrames) {
+        gain = Math.cos((1 - k / overlapInFrames) * 0.5 * Math.PI) // equal-power fade-in
+      } else if (overlapOutFrames > 0 && k >= fadeOutStartFrame) {
+        const t = Math.min(1, (k - fadeOutStartFrame) / overlapOutFrames)
+        gain = Math.cos(t * 0.5 * Math.PI) // equal-power fade-out
+      }
+      const o = (startFrame + k) * 2
+      if (o < 0 || o + 1 >= out.length) continue
+      let l = out[o] + ch0[srcIdx] * gain * 32767
+      if (l > 32767) l = 32767
+      else if (l < -32768) l = -32768
+      out[o] = l
+      let r = out[o + 1] + ch1[srcIdx] * gain * 32767
+      if (r > 32767) r = 32767
+      else if (r < -32768) r = -32768
+      out[o + 1] = r
     }
+    decoded = null // release before decoding the next track
+  }
 
-    if (overlapOut > 0) {
-      // Keep the fade-out strictly after any fade-in window to avoid curve overlap.
-      const fadeOutStart = Math.max(startAt + fadeInDur, startAt + effectiveDuration - overlapOut)
-      const fadeOutDur = Math.max(0, startAt + effectiveDuration - fadeOutStart)
-      if (fadeOutDur > 0) gain.gain.setValueCurveAtTime(fadeOut, fadeOutStart, fadeOutDur)
-    }
-
-    source.start(startAt, offsetIntoBuffer, effectiveDuration)
-  })
-
-  const rendered = await offline.startRendering()
-  const wavBlob = audioBufferToWavBlob(rendered)
+  const wavBlob = pcmToWavBlob(out, SR, 2)
   return {
     objectUrl: URL.createObjectURL(wavBlob),
+    blob: wavBlob,
     durations: fullDurations,
     totalDuration,
   }

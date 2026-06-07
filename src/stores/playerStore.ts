@@ -206,9 +206,21 @@ type ContinuousPlayback = {
 }
 
 let continuousPlayback: ContinuousPlayback | null = null
+// Retained WAV blob of the active continuous render, so iOS lock-screen resume can
+// mint a fresh object URL (forces a real reload → re-routes audio out of silence).
+let continuousBlob: Blob | null = null
+// Pre-rendered NEXT window blob, prepared ahead of the boundary so the transition
+// only needs a blob swap (no OfflineAudioContext / no network) — which is the only
+// thing that works while the screen is locked on iOS.
+let continuousNextBlob: { startIndex: number; blob: Blob; durations: number[] } | null = null
+let continuousNextRenderKey: string | null = null
+
+const resetContinuousNextRender = () => {
+  continuousNextBlob = null
+  continuousNextRenderKey = null
+}
 let continuousSeekTimer: ReturnType<typeof setTimeout> | null = null
 let continuousSeekTargetSec: number | null = null
-const CONTINUOUS_STREAM_WINDOW_SIZE = 2
 
 const clearContinuousSeekTimer = () => {
   if (!continuousSeekTimer) return
@@ -222,6 +234,25 @@ const getTrackDurationForTimeline = (track: Track) => {
   const parsed = parseDuration(track.durationRaw)
   const duration = getTrackPlayableDurationSec(track, parsed)
   return duration > 0 ? duration : 1
+}
+
+// Single-blob crossfade must cover as much of the queue as memory allows so the
+// background session never needs to reassign src (which silences audio on iOS).
+// Cap by track count and total duration to keep the stereo WAV mix bounded
+// (stereo 16-bit @ 44.1k ≈ 10.6 MB/min, so ~20 min ≈ 210 MB).
+const CONTINUOUS_MAX_WINDOW_TRACKS = 8
+const CONTINUOUS_MAX_WINDOW_SEC = 20 * 60
+
+const computeContinuousWindow = (queue: Track[], startIndex: number): Track[] => {
+  const out: Track[] = []
+  let total = 0
+  for (let i = startIndex; i < queue.length; i += 1) {
+    out.push(queue[i])
+    total += getTrackDurationForTimeline(queue[i])
+    if (out.length >= CONTINUOUS_MAX_WINDOW_TRACKS) break
+    if (total >= CONTINUOUS_MAX_WINDOW_SEC && out.length >= 2) break
+  }
+  return out
 }
 
 const buildContinuousTimeline = (
@@ -275,6 +306,38 @@ const mapContinuousTime = (mode: ContinuousPlayback, totalTime: number) => {
   const localOffset = index === 0 ? mode.startOffsetSec : 0
   const progress = Math.max(0, totalTime - (mode.starts[index] || 0) + localOffset)
   return { index, track: mode.queue[index], progress }
+}
+
+// Render the NEXT continuous window ahead of time (while the current blob is still
+// playing). Storing the finished blob lets the boundary transition be a pure swap,
+// which is the only path that stays audible while the screen is locked on iOS
+// (OfflineAudioContext rendering and fresh network fetches do not run reliably in
+// the background).
+const prerenderNextContinuousWindow = (fullQueue: Track[]) => {
+  if (!continuousPlayback) return
+  const crossfade = continuousPlayback.crossfadeSec
+  if (crossfade <= 0) return
+  const windowSize = continuousPlayback.queue.length
+  const nextStart = continuousPlayback.startIndex + windowSize
+  if (nextStart >= fullQueue.length) return
+  const nextWindow = computeContinuousWindow(fullQueue, nextStart)
+  if (nextWindow.length < 2 || !nextWindow.every(canUseContinuousStreamTrack)) return
+
+  const key = `${nextStart}:${nextWindow.map(getTrackIdentity).join('|')}:${crossfade}`
+  if (continuousNextRenderKey === key) return // already rendering or ready
+  continuousNextRenderKey = key
+  continuousNextBlob = null
+
+  void renderContinuousBlob(nextWindow, crossfade, 0)
+    .then((res) => {
+      // We only keep the blob; a fresh object URL is minted at swap time.
+      URL.revokeObjectURL(res.objectUrl)
+      if (continuousNextRenderKey !== key) return
+      continuousNextBlob = { startIndex: nextStart, blob: res.blob, durations: res.durations }
+    })
+    .catch(() => {
+      if (continuousNextRenderKey === key) continuousNextRenderKey = null
+    })
 }
 
 let activeObjectUrlA: string | null = null
@@ -666,7 +729,8 @@ interface PlayerState {
   setCrossfadeSecForScope: (scopeKey: string, sec: number) => void
   applyCrossfadeScope: (scopeKey?: string | null) => void
   play: (track: Track, newQueue?: Track[]) => void
-  playContinuous: (track: Track, newQueue: Track[], crossfadeSec?: number, startOffsetSec?: number) => void
+  playContinuous: (track: Track, newQueue: Track[], crossfadeSec?: number, startOffsetSec?: number, autoPlay?: boolean) => void
+  syncQueueOrder: (orderedTracks: Track[]) => void
   togglePlay: () => void
   seek: (time: number) => void
   next: () => void
@@ -881,6 +945,27 @@ const playIOSActiveAudio = async () => {
           ensureEngineAudible(activeEngine)
         }
       } catch {}
+    } else if (continuousPlayback && continuousBlob) {
+      // Continuous crossfade plays a single large WAV blob. While the screen is
+      // locked iOS can release the element's decoded buffer, so a plain play()
+      // resumes silently. The non-blob recovery branch above is skipped because the
+      // source is already a blob — and re-assigning the SAME object URL is a no-op
+      // (no reload), which is why audio stayed silent. Mint a FRESH object URL from
+      // the retained blob to force a real reload and re-route the audio, restoring
+      // the saved timeline position. Mirrors the proven next/prev blob path.
+      const savedPos =
+        iosPausedAtSec !== null && Number.isFinite(iosPausedAtSec) ? iosPausedAtSec : active.currentTime
+      const freshUrl = URL.createObjectURL(continuousBlob)
+      assignObjectUrlSource(activeEngine, freshUrl)
+      const applyPos = () => {
+        try {
+          active.currentTime = savedPos
+        } catch {}
+      }
+      applyPos()
+      active.addEventListener('loadedmetadata', applyPos, { once: true })
+      active.addEventListener('canplay', applyPos, { once: true })
+      ensureEngineAudible(activeEngine)
     }
   } else if (
     // Foreground: only re-seek if the element actually lost its position.
@@ -1284,6 +1369,56 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
     get().next()
   }
 
+  // Boundary transition using the pre-rendered next-window blob: a pure swap (no
+  // re-render, no load()) so it stays audible while locked on iOS. Returns false
+  // if no matching pre-rendered blob is ready (caller falls back to next()).
+  const swapToPrerenderedWindow = (): boolean => {
+    if (!continuousPlayback || !continuousNextBlob) return false
+    const expectedStart = continuousPlayback.startIndex + continuousPlayback.queue.length
+    if (continuousNextBlob.startIndex !== expectedStart) return false
+
+    const fullQueue = get().queue
+    const startIndex = continuousNextBlob.startIndex
+    const windowTracks = computeContinuousWindow(fullQueue, startIndex)
+    if (windowTracks.length < 2) return false
+
+    const firstTrack = windowTracks[0]
+    const blob = continuousNextBlob.blob
+    const durations = continuousNextBlob.durations
+    const crossfade = continuousPlayback.crossfadeSec
+    resetContinuousNextRender()
+
+    const requestSeq = ++playRequestSeq
+    continuousPlayback = buildContinuousTimeline(fullQueue, startIndex, crossfade, 0, windowTracks.length, durations)
+    continuousBlob = blob
+    continuousSeekTargetSec = null
+
+    const active = getActive()
+    // Fresh object URL + no load(): mirrors the proven background next/prev path.
+    assignObjectUrlSource(activeEngine, URL.createObjectURL(blob))
+    try { active.currentTime = 0 } catch {}
+    ensureEngineAudible(activeEngine)
+    set({
+      currentTrack: firstTrack,
+      queueIndex: startIndex,
+      duration: getTrackDurationForTimeline(firstTrack),
+      progress: 0,
+      isBuffering: false,
+    })
+    setNowPlayingMetadata(firstTrack)
+    void active.play()
+      .then(() => {
+        if (requestSeq !== playRequestSeq) return
+        set({ isPlaying: true, isBuffering: false })
+        setMediaSessionPlaybackState(true)
+        ensureEngineAudible(activeEngine)
+        // Prepare the window after this one.
+        prerenderNextContinuousWindow(get().queue)
+      })
+      .catch(() => {})
+    return true
+  }
+
   const handleTimeUpdate = (engine: 'A' | 'B') => () => {
     if (activeEngine !== engine) return
     const audio = getActive()
@@ -1557,6 +1692,9 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
     if (!state.currentTrack) return
     if (continuousPlayback) {
       reportCompletedPlay(state.currentTrack)
+      // Prefer the pre-rendered next window — a pure swap that stays audible while
+      // the screen is locked (no re-render / no network in the background).
+      if (state.crossfadeSec > 0 && swapToPrerenderedWindow()) return
       const hasMoreInQueue = state.queue.length > 1 && state.queueIndex < state.queue.length - 1
       if (hasMoreInQueue && state.crossfadeSec > 0) {
         get().next()
@@ -1564,6 +1702,8 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
       }
       continuousSeekTargetSec = null
       continuousPlayback = null
+      continuousBlob = null
+      resetContinuousNextRender()
       set({ isPlaying: false, isBuffering: false, progress: 0 })
       setMediaSessionPlaybackState(false)
       return
@@ -1806,7 +1946,7 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
     setBuffering: (v) => set({ isBuffering: v }),
     setExpanded: (v) => set({ isExpanded: v }),
 
-    playContinuous: (track, newQueue, requestedCrossfadeSec, requestedStartOffsetSec = 0) => {
+    playContinuous: (track, newQueue, requestedCrossfadeSec, requestedStartOffsetSec = 0, autoPlay = true) => {
       if (track?.canPlay === false) return
       clearContinuousSeekTimer()
       const q = (newQueue && newQueue.length ? newQueue : [track]).map((item) => withStoredTrackBpm(item))
@@ -1832,7 +1972,7 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
       const targetIdentity = getTrackIdentity(resolvedTrack)
       const foundIndex = q.findIndex((item) => getTrackIdentity(item) === targetIdentity)
       const idx = foundIndex < 0 ? 0 : foundIndex
-      const streamQueue = q.slice(idx, idx + CONTINUOUS_STREAM_WINDOW_SIZE)
+      const streamQueue = computeContinuousWindow(q, idx)
       if (streamQueue.length < 2) {
         get().play(resolvedTrack, q)
         return
@@ -1841,6 +1981,8 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
       const startOffset = Math.max(0, Math.min(Number(requestedStartOffsetSec || 0), Math.max(0, duration - 0.05)))
       const timeline = buildContinuousTimeline(q, idx, crossfade, startOffset, streamQueue.length)
       continuousPlayback = timeline
+      continuousBlob = null
+      resetContinuousNextRender()
       const requestSeq = ++playRequestSeq
       const active = getActive()
 
@@ -1863,11 +2005,12 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
           // → single WAV blob). One plain media element playing one URL is what
           // survives iOS background/lockscreen, so the crossfade keeps working when
           // the PWA is hidden — with zero backend involvement.
-          const { objectUrl, durations } = await renderContinuousBlob(streamQueue, crossfade, startOffset)
+          const { objectUrl, blob, durations } = await renderContinuousBlob(streamQueue, crossfade, startOffset)
           if (requestSeq !== playRequestSeq) {
             URL.revokeObjectURL(objectUrl)
             return
           }
+          continuousBlob = blob
           // Rebuild the mapping timeline from the REAL rendered durations so the
           // on-screen track/progress stays in sync with the baked audio.
           continuousPlayback = buildContinuousTimeline(q, idx, crossfade, startOffset, streamQueue.length, durations)
@@ -1889,19 +2032,65 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
           assignObjectUrlSource(activeEngine, objectUrl)
           active.load()
           active.currentTime = 0
-          await active.play()
-          if (requestSeq !== playRequestSeq) return
-          set({ isPlaying: true, isBuffering: false })
-          setMediaSessionPlaybackState(true)
-          refreshMediaSessionTransportControls()
-          scheduleMediaSessionTransportRefresh()
+          if (autoPlay) {
+            await active.play()
+            if (requestSeq !== playRequestSeq) return
+            set({ isPlaying: true, isBuffering: false })
+            setMediaSessionPlaybackState(true)
+            refreshMediaSessionTransportControls()
+            scheduleMediaSessionTransportRefresh()
+          } else {
+            // Re-baked while paused (e.g. reorder during pause): keep it paused at the
+            // current position; it resumes in the new order when the user plays.
+            try { active.pause() } catch {}
+            iosPausedAtSec = Number.isFinite(active.currentTime) ? active.currentTime : 0
+            if (requestSeq !== playRequestSeq) return
+            set({ isPlaying: false, isBuffering: false })
+            setMediaSessionPlaybackState(false)
+          }
+          // Pre-render the NEXT window now (while still in foreground if possible)
+          // so the boundary transition is a pure swap that survives lockscreen.
+          prerenderNextContinuousWindow(q)
         } catch {
           if (requestSeq !== playRequestSeq) return
           continuousSeekTargetSec = null
           continuousPlayback = null
+          continuousBlob = null
+          resetContinuousNextRender()
           get().play(resolvedTrack, q)
         }
       })()
+    },
+
+    // Apply a new order to the queue currently playing (e.g. after drag&drop reorder
+    // of the same collection). Updates queue/index, and — since the crossfade order is
+    // baked into the continuous blob — re-bakes it from the current position so the
+    // upcoming crossfades follow the new order.
+    syncQueueOrder: (orderedTracks) => {
+      const state = get()
+      const current = state.currentTrack
+      if (!current || !Array.isArray(orderedTracks) || !orderedTracks.length) return
+
+      // Only act when the reordered list is the SAME set of tracks that's playing,
+      // so reordering a different collection never disturbs playback.
+      const currentKeys = new Set(state.queue.map(getTrackIdentity))
+      if (currentKeys.size !== orderedTracks.length) return
+      for (const track of orderedTracks) {
+        if (!currentKeys.has(getTrackIdentity(track))) return
+      }
+
+      const q = orderedTracks.map((item) => withStoredTrackBpm(item))
+      const newIndex = q.findIndex((item) => getTrackIdentity(item) === getTrackIdentity(current))
+      if (newIndex < 0) return
+
+      set({ queue: q, queueIndex: newIndex })
+
+      // Re-bake the continuous blob from the current track at its current position so
+      // the next crossfade respects the new order — whether playing or paused (paused
+      // re-bakes without resuming). Plain playback just uses the queue on next().
+      if (continuousPlayback && state.crossfadeSec > 0) {
+        get().playContinuous(current, q, state.crossfadeSec, state.progress || 0, state.isPlaying)
+      }
     },
 
     play: (track, newQueue) => {
@@ -1909,6 +2098,8 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
       clearContinuousSeekTimer()
       continuousSeekTargetSec = null
       continuousPlayback = null
+      continuousBlob = null
+      resetContinuousNextRender()
       ensurePlaybackAudioSession()
       const resolvedTrack = withStoredTrackBpm(track)
 
@@ -2268,6 +2459,8 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
       continuousSeekTargetSec = null
       stopMix()
       continuousPlayback = null
+      continuousBlob = null
+      resetContinuousNextRender()
       nextPrepareKey = null
       nextPreparePromise = null
       playRequestSeq += 1

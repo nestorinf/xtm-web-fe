@@ -1482,11 +1482,26 @@ export default function Library() {
       groups: [{ ...group, tracks: nextTracks }],
     }
     setActiveCollection(nextCollection)
+    // Keep the player in sync: if this collection is the one currently playing,
+    // apply the new order (and re-bake the crossfade) so the next track respects it.
+    usePlayerStore.getState().syncQueueOrder(nextTracks)
     await persistCollectionOrder(nextCollection, nextTracks)
   }
 
   const flattenCollectionTracks = (groups: CollectionView['groups']) =>
     dedupeTracks(groups.flatMap((group) => group.tracks))
+
+  // Total playtime as "M:SS" (NOT rounded). Shown on the right of each listed song
+  // section for liked / playlist / shared / DJ collections.
+  const formatTotalDuration = (totalSec: number) => {
+    const safe = Math.max(0, Math.floor(totalSec))
+    const minutes = Math.floor(safe / 60)
+    const seconds = safe % 60
+    return `${minutes}:${String(seconds).padStart(2, '0')}`
+  }
+  const sumTracksDurationSec = (tracks: Track[]) =>
+    tracks.reduce((acc, track) => acc + parseDurationSec(track.durationRaw), 0)
+  const showCollectionTotals = !!activeCollection && ['liked', 'playlist', 'shared'].includes(activeCollection.kind)
 
   const activeCollectionCrossfadeScope = getCollectionCrossfadeScope(activeCollection)
   const activeCollectionCrossfadeSec = activeCollectionCrossfadeScope
@@ -2409,8 +2424,8 @@ export default function Library() {
                 </button>
               </div>
             ) : (
-              <div className="flex items-center gap-2">
-                <h1 className="text-3xl sm:text-5xl font-black leading-tight break-words theme-collection-hero-title">{activeCollection.title}</h1>
+              <div className="flex items-start gap-2">
+                <h1 className="flex-1 min-w-0 text-3xl sm:text-5xl font-black leading-tight break-words theme-collection-hero-title">{activeCollection.title}</h1>
                 {canEditCollectionTitle && (
                   <button
                     onClick={startCollectionTitleEdit}
@@ -2592,9 +2607,17 @@ export default function Library() {
               <div className="space-y-4 list-end-safe">
                 {visibleGroups.map((group) => (
                   <section key={`${activeCollection.id}_${group.id}`} className="rounded-xl bg-transparent">
-                    <div className="px-2 pb-1">
-                      <h3 className="text-sm font-bold text-gray-300 truncate">{group.name}</h3>
-                      <p className="text-xs text-gray-500">{group.tracks.length} canciones</p>
+                    <div className="px-2 pb-1 flex items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <h3 className="text-sm font-bold text-gray-300 truncate">{group.name}</h3>
+                        <p className="text-xs text-gray-500">{group.tracks.length} canciones</p>
+                      </div>
+                      {showCollectionTotals && group.tracks.length > 0 && (
+                        <div className="shrink-0 mt-0.5 flex items-center gap-1 text-xs font-semibold theme-text-secondary whitespace-nowrap">
+                          <Icon name="schedule" className="text-[14px]" />
+                          <span>{formatTotalDuration(sumTracksDurationSec(group.tracks))} min</span>
+                        </div>
+                      )}
                     </div>
                     <DndContext
                       sensors={sensors}

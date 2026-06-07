@@ -1,11 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useLibraryStore } from '../stores/libraryStore'
 import { useAuthStore } from '../stores/authStore'
 import { getApiUrl } from '../config'
 import { useNavigate } from 'react-router-dom'
 import { formatTrackMeta } from '../utils/trackMeta'
 import { usePlayerStore } from '../stores/playerStore'
-import type { Track } from '../stores/libraryStore'
+import type { Track, TrackPromotionItem } from '../stores/libraryStore'
 
 const Icon = ({ name, className = '' }: { name: string; className?: string }) => (
   <span className={`material-icons ${className}`}>{name}</span>
@@ -32,6 +32,7 @@ export default function Home() {
   const authUser = useAuthStore(s => s.user)
   const [activePromotionIndex, setActivePromotionIndex] = useState(0)
   const [promotionsSheetOpen, setPromotionsSheetOpen] = useState(false)
+  const [detailPromotion, setDetailPromotion] = useState<TrackPromotionItem | null>(null)
   const [buyingPromotionId, setBuyingPromotionId] = useState<string | null>(null)
   const [homeToast, setHomeToast] = useState('')
   const [topTracks, setTopTracks] = useState<Array<{
@@ -57,6 +58,123 @@ export default function Home() {
   const showHomeToast = (message: string) => {
     setHomeToast(message)
     window.setTimeout(() => setHomeToast(''), 2200)
+  }
+
+  // ─── Hero promotions: invisible swipe / edge navigation ──────────────
+  const promoTouchStartX = useRef<number | null>(null)
+  const promoCount = promotionsView.length
+  const goToPromotion = (dir: 1 | -1) => {
+    if (promoCount <= 1) return
+    setActivePromotionIndex((index) => (index + dir + promoCount) % promoCount)
+  }
+  const onPromoTouchStart = (e: React.TouchEvent) => {
+    promoTouchStartX.current = e.touches[0]?.clientX ?? null
+  }
+  const onPromoTouchEnd = (e: React.TouchEvent) => {
+    if (promoTouchStartX.current === null) return
+    const deltaX = (e.changedTouches[0]?.clientX ?? promoTouchStartX.current) - promoTouchStartX.current
+    promoTouchStartX.current = null
+    if (Math.abs(deltaX) < 40) return
+    goToPromotion(deltaX < 0 ? 1 : -1) // swipe left → next, swipe right → prev
+  }
+
+  const openPromotionDetail = (promotion: TrackPromotionItem | null) => {
+    if (!promotion) return
+    setPromotionsSheetOpen(false)
+    setDetailPromotion(promotion)
+  }
+
+  // ─── Bottom-sheet swipe-down to close (shared by both promo modals) ──
+  const [sheetSwipeY, setSheetSwipeY] = useState(0)
+  const [sheetDragging, setSheetDragging] = useState(false)
+  const sheetSwipeStart = useRef<{ y: number; at: number } | null>(null)
+  const onSheetTouchStart = (e: React.TouchEvent) => {
+    const touch = e.touches[0]
+    if (!touch) return
+    sheetSwipeStart.current = { y: touch.clientY, at: Date.now() }
+    setSheetDragging(true)
+  }
+  const onSheetTouchMove = (e: React.TouchEvent) => {
+    const start = sheetSwipeStart.current
+    if (!start) return
+    const el = e.currentTarget as HTMLDivElement
+    const deltaY = (e.touches[0]?.clientY ?? start.y) - start.y
+    // Only drag the sheet when its content is scrolled to the top and the user
+    // pulls downward; otherwise let the inner list scroll normally.
+    if (deltaY <= 0 || el.scrollTop > 0) {
+      if (sheetSwipeY !== 0) setSheetSwipeY(0)
+      return
+    }
+    setSheetSwipeY(Math.min(deltaY, 260))
+  }
+  const endSheetSwipe = (close: () => void) => {
+    const start = sheetSwipeStart.current
+    const offset = sheetSwipeY
+    setSheetDragging(false)
+    setSheetSwipeY(0)
+    sheetSwipeStart.current = null
+    if (!start) return
+    const elapsed = Math.max(1, Date.now() - start.at)
+    if (offset > 96 || offset / elapsed > 0.75) close()
+  }
+  const sheetSwipeStyle = {
+    transform: `translateY(${sheetSwipeY}px)`,
+    transition: sheetDragging ? 'none' : 'transform 180ms ease-out',
+    willChange: 'transform',
+  } as const
+  const hasMiniPlayer = !!currentTrack
+  const listSheetRef = useRef<HTMLDivElement | null>(null)
+  const detailSheetRef = useRef<HTMLDivElement | null>(null)
+
+  // Close the promotions list on any tap/click outside its panel — including the
+  // bottom nav / drawer (which sits above the sheet and isn't covered by it).
+  useEffect(() => {
+    if (!promotionsSheetOpen) return
+    const onOutside = (event: MouseEvent | TouchEvent) => {
+      const target = event.target as Node | null
+      if (target && listSheetRef.current?.contains(target)) return
+      setPromotionsSheetOpen(false)
+    }
+    document.addEventListener('mousedown', onOutside)
+    document.addEventListener('touchstart', onOutside, { passive: true })
+    return () => {
+      document.removeEventListener('mousedown', onOutside)
+      document.removeEventListener('touchstart', onOutside)
+    }
+  }, [promotionsSheetOpen])
+
+  // Same for the promotion detail sheet.
+  useEffect(() => {
+    if (!detailPromotion) return
+    const onOutside = (event: MouseEvent | TouchEvent) => {
+      const target = event.target as Node | null
+      if (target && detailSheetRef.current?.contains(target)) return
+      setDetailPromotion(null)
+    }
+    document.addEventListener('mousedown', onOutside)
+    document.addEventListener('touchstart', onOutside, { passive: true })
+    return () => {
+      document.removeEventListener('mousedown', onOutside)
+      document.removeEventListener('touchstart', onOutside)
+    }
+  }, [detailPromotion])
+
+  const buyPromotion = async (promotion: TrackPromotionItem) => {
+    if (promotion.purchase?.status === 'PENDING') return
+    if (promotion.purchase?.status === 'RELEASED') {
+      showHomeToast('Ya tienes esta pista disponible')
+      return
+    }
+    try {
+      setBuyingPromotionId(promotion.id)
+      await buyPromotionTrack(promotion.id)
+      await Promise.all([fetchActivePromotions(), fetchDjSharedPlaylists()])
+      showHomeToast('Solicitud enviada al DJ')
+    } catch (error: any) {
+      showHomeToast(error?.message || 'No se pudo comprar la promoción')
+    } finally {
+      setBuyingPromotionId(null)
+    }
   }
 
   const toPlayableTopTrack = (track: {
@@ -142,7 +260,12 @@ export default function Home() {
   return (
     <div className="theme-app-bg min-h-screen pb-28">
       <div className="px-4 pt-5">
-        <div className="rounded-[28px] p-4 theme-hero relative overflow-hidden">
+        <div
+          className="group rounded-[28px] p-4 theme-hero relative overflow-hidden"
+          onTouchStart={promoCount > 1 ? onPromoTouchStart : undefined}
+          onTouchEnd={promoCount > 1 ? onPromoTouchEnd : undefined}
+          style={promoCount > 1 ? { touchAction: 'pan-y' } : undefined}
+        >
           {activePromotion?.coverUrl && (
             <>
               <img
@@ -154,7 +277,10 @@ export default function Home() {
               <div className="absolute inset-0 bg-gradient-to-b from-black/15 via-black/35 to-black/55" />
             </>
           )}
-          <div className="relative z-[1]">
+          <div
+            className={`relative z-[1] ${activePromotion ? 'cursor-pointer' : ''}`}
+            onClick={activePromotion ? () => openPromotionDetail(activePromotion) : undefined}
+          >
             <p className="text-[11px] tracking-[0.2em] uppercase theme-text-muted mb-2">Playing now</p>
             <h1 className="text-[30px] leading-none font-black">Inicio</h1>
             <p className="text-sm theme-text-secondary mt-2">
@@ -171,7 +297,8 @@ export default function Home() {
               {activePromotion ? (
                 <>
                   <button
-                    onClick={() => {
+                    onClick={(e) => {
+                      e.stopPropagation()
                       void fetchActivePromotions()
                       if (isAdmin) void fetchMyPromotions()
                       setPromotionsSheetOpen(true)
@@ -180,18 +307,6 @@ export default function Home() {
                   >
                     Ver promociones
                   </button>
-                  {promotionsView.length > 1 && (
-                    <div className="flex items-center gap-1.5">
-                      {promotionsView.map((promo, index) => (
-                        <button
-                          key={promo.id}
-                          onClick={() => setActivePromotionIndex(index)}
-                          className={`w-2.5 h-2.5 rounded-full transition-all ${index === activePromotionIndex ? 'bg-xtreme-green scale-110' : 'bg-white/50'}`}
-                          aria-label={`Promoción ${index + 1}`}
-                        />
-                      ))}
-                    </div>
-                  )}
                 </>
               ) : (
                 <>
@@ -205,6 +320,29 @@ export default function Home() {
               )}
             </div>
           </div>
+
+          {/* Visible left/right arrows to move between promotions.
+              The whole hero is also swipeable on touch devices. */}
+          {promoCount > 1 && (
+            <>
+              <button
+                type="button"
+                aria-label="Promoción anterior"
+                onClick={(e) => { e.stopPropagation(); goToPromotion(-1) }}
+                className="absolute left-2 top-1/2 -translate-y-1/2 w-9 h-9 rounded-full bg-black/35 backdrop-blur-sm text-white flex items-center justify-center z-[3] active:scale-95 transition-opacity duration-200 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100"
+              >
+                <Icon name="chevron_left" className="text-[22px]" />
+              </button>
+              <button
+                type="button"
+                aria-label="Promoción siguiente"
+                onClick={(e) => { e.stopPropagation(); goToPromotion(1) }}
+                className="absolute right-2 top-1/2 -translate-y-1/2 w-9 h-9 rounded-full bg-black/35 backdrop-blur-sm text-white flex items-center justify-center z-[3] active:scale-95 transition-opacity duration-200 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100"
+              >
+                <Icon name="chevron_right" className="text-[22px]" />
+              </button>
+            </>
+          )}
         </div>
       </div>
 
@@ -356,9 +494,17 @@ export default function Home() {
       )}
 
       {promotionsSheetOpen && (
-        <div className="fixed inset-0 z-[220] flex flex-col">
-          <div className="absolute inset-0 bg-black/55" onClick={() => setPromotionsSheetOpen(false)} />
-          <div className="relative mt-[56px] liquid-glass-strong border-b border-white/10 rounded-b-2xl px-4 py-4 max-h-[72dvh] overflow-y-auto no-scrollbar top-sheet-in">
+        <div className="fixed inset-0 z-[41] flex flex-col justify-end pointer-events-none">
+          <div
+            ref={listSheetRef}
+            className={`relative pointer-events-auto liquid-glass-strong rounded-t-2xl px-4 pt-2 max-h-[calc(100dvh-140px)] overflow-y-auto no-scrollbar overscroll-contain promotion-sheet-in ${hasMiniPlayer ? 'pb-[calc(max(env(safe-area-inset-bottom),110px)+34px)]' : 'pb-[calc(max(env(safe-area-inset-bottom),60px)+14px)]'}`}
+            style={{ ...sheetSwipeStyle, marginBottom: 'max(env(safe-area-inset-bottom), 0px)' }}
+            onTouchStart={onSheetTouchStart}
+            onTouchMove={onSheetTouchMove}
+            onTouchEnd={() => endSheetSwipe(() => setPromotionsSheetOpen(false))}
+            onTouchCancel={() => endSheetSwipe(() => setPromotionsSheetOpen(false))}
+          >
+            <div className="mx-auto mb-2 h-1.5 w-10 rounded-full bg-white/25" />
             <div className="flex items-center justify-between mb-3">
               <h3 className="font-black text-lg">Promociones disponibles</h3>
               <button
@@ -394,33 +540,14 @@ export default function Home() {
                     </div>
                     <div className="mt-3 flex items-center gap-2">
                       <button
-                        onClick={() => {
-                          setPromotionsSheetOpen(false)
-                          navigate('/', { state: { openPromotionId: promotion.id } })
-                        }}
+                        onClick={() => openPromotionDetail(promotion)}
                         className="btn-base btn-primary px-3 py-1.5 rounded-lg text-xs font-bold"
                       >
                         Ver
                       </button>
                       {canBuyPromotions && (
                         <button
-                          onClick={async () => {
-                            if (promotion.purchase?.status === 'PENDING') return
-                            if (promotion.purchase?.status === 'RELEASED') {
-                              showHomeToast('Ya tienes esta pista disponible')
-                              return
-                            }
-                            try {
-                              setBuyingPromotionId(promotion.id)
-                              await buyPromotionTrack(promotion.id)
-                              await Promise.all([fetchActivePromotions(), fetchDjSharedPlaylists()])
-                              showHomeToast('Solicitud enviada al DJ')
-                            } catch (error: any) {
-                              showHomeToast(error?.message || 'No se pudo comprar la promoción')
-                            } finally {
-                              setBuyingPromotionId(null)
-                            }
-                          }}
+                          onClick={() => void buyPromotion(promotion)}
                           disabled={buyingPromotionId === promotion.id || promotion.purchase?.status === 'PENDING'}
                           className="px-3 py-1.5 rounded-lg bg-white/10 text-white text-xs font-bold disabled:opacity-60"
                         >
@@ -437,6 +564,90 @@ export default function Home() {
                   </div>
                 ))}
               </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Promotion detail modal — slides up from the bottom (from the menu) */}
+      {detailPromotion && (
+        <div className="fixed inset-0 z-[41] flex flex-col justify-end pointer-events-none">
+          <div
+            ref={detailSheetRef}
+            className={`relative pointer-events-auto liquid-glass-strong rounded-t-2xl px-4 pt-2 max-h-[calc(100dvh-140px)] overflow-y-auto no-scrollbar overscroll-contain promotion-sheet-in ${hasMiniPlayer ? 'pb-[calc(max(env(safe-area-inset-bottom),110px)+34px)]' : 'pb-[calc(max(env(safe-area-inset-bottom),60px)+14px)]'}`}
+            style={{ ...sheetSwipeStyle, marginBottom: 'max(env(safe-area-inset-bottom), 0px)' }}
+            onTouchStart={onSheetTouchStart}
+            onTouchMove={onSheetTouchMove}
+            onTouchEnd={() => endSheetSwipe(() => setDetailPromotion(null))}
+            onTouchCancel={() => endSheetSwipe(() => setDetailPromotion(null))}
+          >
+            <div className="mx-auto mb-2 h-1.5 w-10 rounded-full bg-white/25" />
+            <div className="flex items-center justify-between mb-3">
+              <h3 className="font-black text-lg truncate pr-2">{detailPromotion.title}</h3>
+              <button
+                className="w-9 h-9 rounded-full theme-soft flex items-center justify-center shrink-0"
+                onClick={() => setDetailPromotion(null)}
+              >
+                <Icon name="close" className="text-[18px]" />
+              </button>
+            </div>
+
+            {detailPromotion.coverUrl ? (
+              <img
+                src={detailPromotion.coverUrl}
+                alt={detailPromotion.title}
+                className="w-full max-h-[42dvh] object-contain rounded-xl bg-black/20"
+              />
+            ) : (
+              <div className="w-full h-40 rounded-xl theme-soft flex items-center justify-center">
+                <Icon name="campaign" className="text-xtreme-green text-3xl" />
+              </div>
+            )}
+
+            <div className="mt-3 space-y-1">
+              <p className="text-sm theme-text-secondary">
+                {detailPromotion.djUser.name} {detailPromotion.djUser.lastName}
+                {detailPromotion.djUser.username ? ` · @${detailPromotion.djUser.username}` : ''}
+              </p>
+              <p className="text-xs text-gray-400">
+                Desde {new Date(detailPromotion.releaseDate).toLocaleDateString()} · ${Number(detailPromotion.priceNow || 0).toFixed(2)}
+              </p>
+            </div>
+
+            {!!(detailPromotion.tracks?.length || detailPromotion.track) && (
+              <div className="mt-4 space-y-2">
+                {(detailPromotion.tracks?.length ? detailPromotion.tracks : [detailPromotion.track]).map((t) => (
+                  <div key={t.id} className="flex items-center gap-3 rounded-xl theme-surface border border-white/10 p-2">
+                    {t.thumbnail ? (
+                      <img src={t.thumbnail} alt={t.title} className="w-10 h-10 rounded-lg object-cover shrink-0" />
+                    ) : (
+                      <div className="w-10 h-10 rounded-lg theme-soft flex items-center justify-center shrink-0">
+                        <Icon name="music_note" className="text-xtreme-green text-[18px]" />
+                      </div>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <p className="text-sm font-semibold truncate">{t.title}</p>
+                      {t.durationRaw && <p className="text-[11px] text-gray-500">{t.durationRaw}</p>}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {canBuyPromotions && (
+              <button
+                onClick={() => void buyPromotion(detailPromotion)}
+                disabled={buyingPromotionId === detailPromotion.id || detailPromotion.purchase?.status === 'PENDING'}
+                className="mt-4 w-full btn-base btn-primary py-3 rounded-xl font-bold disabled:opacity-60"
+              >
+                {buyingPromotionId === detailPromotion.id
+                  ? 'Enviando...'
+                  : detailPromotion.purchase?.status === 'PENDING'
+                    ? 'Solicitud pendiente'
+                    : detailPromotion.purchase?.status === 'RELEASED'
+                      ? 'Disponible en tu biblioteca'
+                      : 'Comprar promoción'}
+              </button>
             )}
           </div>
         </div>

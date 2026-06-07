@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type TouchEvent } from 'react'
+import { useEffect, useMemo, useRef, useState, type TouchEvent } from 'react'
 import { Routes, Route, NavLink, useLocation, Navigate, useNavigate } from 'react-router-dom'
 import { usePlayerStore } from './stores/playerStore'
 import { useLibraryStore } from './stores/libraryStore'
@@ -213,6 +213,29 @@ export default function App() {
   const [mfaPassword, setMfaPassword] = useState('')
   const [mfaLoading, setMfaLoading] = useState(false)
   const [mfaError, setMfaError] = useState('')
+  const [mfaSecretCopied, setMfaSecretCopied] = useState(false)
+
+  // Extract the raw base32 secret from the otpauth:// URI for manual entry in GA.
+  const mfaManualSecret = useMemo(() => {
+    if (!mfaOtpAuth) return ''
+    try {
+      return new URL(mfaOtpAuth).searchParams.get('secret') || ''
+    } catch {
+      const match = mfaOtpAuth.match(/[?&]secret=([^&]+)/i)
+      return match ? decodeURIComponent(match[1]) : ''
+    }
+  }, [mfaOtpAuth])
+
+  const copyMfaSecret = async () => {
+    if (!mfaManualSecret) return
+    try {
+      await navigator.clipboard.writeText(mfaManualSecret)
+      setMfaSecretCopied(true)
+      window.setTimeout(() => setMfaSecretCopied(false), 1800)
+    } catch {
+      setMfaError('No se pudo copiar la clave')
+    }
+  }
   const [sessionDevices, setSessionDevices] = useState<AuthSessionDevice[]>([])
   const [sessionsLoading, setSessionsLoading] = useState(false)
   const [sessionsError, setSessionsError] = useState('')
@@ -2264,9 +2287,20 @@ export default function App() {
                       <div className="bg-white rounded-2xl p-3">
                         <img src={mfaQrDataUrl} alt="QR MFA" className="w-full rounded-xl" />
                       </div>
-                      <p className="text-[11px] theme-text-muted break-all">
-                        {mfaOtpAuth}
+                      <p className="text-[11px] theme-text-muted text-center">
+                        Abre Google Authenticator y escanea el QR. Si no puedes escanear,
+                        copia la clave y añádela manualmente (entrada manual).
                       </p>
+                      {mfaManualSecret && (
+                        <button
+                          type="button"
+                          onClick={() => void copyMfaSecret()}
+                          className="w-full btn-base btn-secondary py-3 rounded-xl flex items-center justify-center gap-2"
+                        >
+                          <Icon name={mfaSecretCopied ? 'check' : 'content_copy'} />
+                          {mfaSecretCopied ? 'Clave copiada' : 'Copiar clave'}
+                        </button>
+                      )}
                       <input
                         value={mfaCode}
                         onChange={(e) => setMfaCode(e.target.value.replace(/\D/g, '').slice(0, 6))}

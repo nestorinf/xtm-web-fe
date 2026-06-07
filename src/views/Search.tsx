@@ -43,8 +43,11 @@ const resolveTrackSource = (track: Track): 'youtube' | 'soundcloud' => {
   return 'youtube'
 }
 
+type SearchSource = 'youtube' | 'xtm'
+
 export default function Search() {
   const [query, setQuery] = useState('')
+  const [searchSource, setSearchSource] = useState<SearchSource>('youtube')
   const [results, setResults] = useState<Track[]>([])
   const [loading, setLoading] = useState(false)
   const [hasSearched, setHasSearched] = useState(false)
@@ -120,9 +123,18 @@ export default function Search() {
     setBpmEditor(null)
   }, [isExpanded])
 
-  const fetchSearchResults = async (term: string) => {
+  const fetchSearchResults = async (term: string, source: SearchSource = searchSource, page = 0) => {
     const headers = useAuthStore.getState().getHeaders()
-    const url = getApiUrl(`/search?q=${encodeURIComponent(term)}&limit=${SEARCH_PAGE_SIZE}&_=${Date.now()}`)
+    const params = new URLSearchParams({
+      q: term,
+      limit: String(SEARCH_PAGE_SIZE),
+      _: String(Date.now()),
+    })
+    if (source === 'xtm') {
+      params.set('source', 'xtm')
+      params.set('page', String(Math.max(0, page)))
+    }
+    const url = getApiUrl(`/search?${params.toString()}`)
     const res = await fetch(url, { headers, cache: 'no-store' })
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
     const json = await res.json()
@@ -133,7 +145,7 @@ export default function Search() {
     })) as Track[]
   }
 
-  const handleSearch = async (q = query, isLoadMore = false) => {
+  const handleSearch = async (q = query, isLoadMore = false, source: SearchSource = searchSource) => {
     const term = q.trim()
     if (!term) return
 
@@ -151,18 +163,31 @@ export default function Search() {
 
     try {
       if (!isLoadMore) {
-        const newItems = await fetchSearchResults(term)
+        const newItems = await fetchSearchResults(term, source, 0)
         setResults(newItems)
         return
       }
 
       const existingKeys = new Set(results.map(getTrackKey))
+      if (source === 'xtm') {
+        const nextPage = searchPage + 1
+        const pageItems = await fetchSearchResults(term, source, nextPage)
+        const newItems = pageItems.filter((track) => !existingKeys.has(getTrackKey(track)))
+        if (newItems.length === 0) {
+          showToast('No encontramos más canciones en XTM')
+          return
+        }
+        setResults((prev) => mergeUniqueTracks(prev, newItems))
+        setSearchPage(nextPage)
+        return
+      }
+
       const newItems: Track[] = []
       let nextPage = searchPage
 
       for (let attempt = 1; attempt <= SEARCH_VARIANTS.length && newItems.length < LOAD_MORE_TARGET; attempt += 1) {
         const pageToFetch = searchPage + attempt
-        const pageItems = await fetchSearchResults(buildSearchTermForPage(term, pageToFetch))
+        const pageItems = await fetchSearchResults(buildSearchTermForPage(term, pageToFetch), source)
         pageItems.forEach((track) => {
           if (newItems.length >= LOAD_MORE_TARGET) return
           const key = getTrackKey(track)
@@ -205,6 +230,16 @@ export default function Search() {
     setHasSearched(false)
     setSearchPage(0)
     lastSearched.current = ''
+  }
+
+  const selectSource = (source: SearchSource) => {
+    if (source === searchSource) return
+    setSearchSource(source)
+    const term = query.trim()
+    if (!term) return
+    // Re-run the current query against the chosen source immediately.
+    lastSearched.current = ''
+    void handleSearch(term, false, source)
   }
 
   const playSong = (song: Track) => {
@@ -334,28 +369,30 @@ export default function Search() {
   const hasMiniPlayer = !!currentTrack && !isExpanded
 
   return (
-    <div className="bg-black min-h-screen text-white pb-32">
-      {/* Sticky search */}
-      <div className="sticky top-0 bg-black z-20 px-4 pt-4 pb-3">
-        <div className="flex items-center bg-white rounded-xl overflow-hidden shadow-md">
-          <Icon name="search" className="text-gray-500 ml-3 text-xl" />
-          <input
-            value={query}
-            onChange={e => setQuery(e.target.value)}
-            onKeyDown={e => e.key === 'Enter' && handleSearch(e.currentTarget.value)}
-            placeholder="¿Qué quieres escuchar?"
-            className="flex-1 py-3 px-3 text-[15px] text-black font-medium placeholder-gray-400 bg-transparent outline-none"
-
-          />
-          {query && !loading && (
-            <button onClick={clearSearch} className="text-gray-400 mr-1">
-              <Icon name="close" className="text-xl" />
-            </button>
-          )}
-          {loading
-            ? <div className="mr-3 w-5 h-5 border-2 border-gray-400 border-t-transparent rounded-full animate-spin" />
-            : <button onClick={() => handleSearch(query)} className="text-gray-500 mr-2"><Icon name="keyboard_return" className="text-xl" /></button>
-          }
+    <div className="theme-app-bg min-h-screen pb-32">
+      {/* Sticky top: source toggle (recents/results stay below it) */}
+      <div className="sticky top-0 theme-app-bg z-20 px-4 pt-4 pb-3">
+        <div className="flex p-1 rounded-full theme-soft border">
+          {([
+            { id: 'youtube' as const, label: 'YouTube' },
+            { id: 'xtm' as const, label: 'XTM' },
+          ]).map((opt) => {
+            const isActive = searchSource === opt.id
+            return (
+              <button
+                key={opt.id}
+                onClick={() => selectSource(opt.id)}
+                className={`flex-1 py-2.5 rounded-full text-sm font-bold transition-all ${
+                  isActive
+                    ? 'theme-surface shadow-[var(--press-shadow-soft)]'
+                    : 'theme-text-secondary'
+                }`}
+                aria-pressed={isActive}
+              >
+                {opt.label}
+              </button>
+            )
+          })}
         </div>
       </div>
 
@@ -369,7 +406,10 @@ export default function Search() {
 
       {/* Results */}
       {!loading && results.length > 0 && (
-        <div className="px-3 flex flex-col h-[calc(100dvh-210px)]">
+        <div
+          className="px-3 flex flex-col"
+          style={{ height: hasMiniPlayer ? 'calc(100dvh - 300px)' : 'calc(100dvh - 230px)' }}
+        >
           <div className="grid grid-cols-[2.25rem_minmax(0,1fr)_3.5rem_4.5rem] items-center border-b border-white/10 px-1 pb-2 text-xs font-semibold uppercase tracking-widest text-gray-500 flex-shrink-0">
             <span className="text-center">#</span>
             <span>Título</span>
@@ -476,9 +516,12 @@ export default function Search() {
         </div>
       )}
 
-      {/* Browse + Recent Searches */}
+      {/* Browse + Recent Searches (stay at the top, below the toggle) */}
       {showBrowse && (
-        <div className="px-4 mt-2">
+        <div
+          className="px-4 mt-2 overflow-y-auto no-scrollbar"
+          style={{ maxHeight: hasMiniPlayer ? 'calc(100dvh - 300px)' : 'calc(100dvh - 230px)' }}
+        >
           {recentSearches.length > 0 ? (
             <>
               <div className="flex items-center justify-between mb-3">
@@ -729,6 +772,37 @@ export default function Search() {
           setBpmEditor(null)
         }}
       />
+
+      {/* Fixed bottom search bar (sits above the mini-player / nav) */}
+      <div
+        className="fixed left-0 right-0 z-[55] px-4"
+        style={{
+          bottom: hasMiniPlayer
+            ? 'calc(max(env(safe-area-inset-bottom), 8px) + 138px)'
+            : 'calc(max(env(safe-area-inset-bottom), 8px) + 78px)',
+        }}
+      >
+        <div className="flex items-center theme-surface border rounded-xl overflow-hidden shadow-md">
+          <Icon name="search" className="theme-text-muted ml-3 text-xl" />
+          <input
+            value={query}
+            onChange={e => setQuery(e.target.value)}
+            onKeyDown={e => e.key === 'Enter' && handleSearch(e.currentTarget.value)}
+            placeholder="Artistas, canciones, letras y más"
+            className="flex-1 py-3 px-3 text-[15px] font-medium bg-transparent outline-none placeholder:text-[color:var(--text-muted)]"
+            style={{ color: 'var(--text-primary)' }}
+          />
+          {query && !loading && (
+            <button onClick={clearSearch} className="theme-text-muted mr-1">
+              <Icon name="close" className="text-xl" />
+            </button>
+          )}
+          {loading
+            ? <div className="mr-3 w-5 h-5 border-2 border-gray-400 border-t-transparent rounded-full animate-spin" />
+            : <button onClick={() => handleSearch(query)} className="theme-text-muted mr-2"><Icon name="keyboard_return" className="text-xl" /></button>
+          }
+        </div>
+      </div>
 
       {toast && (
         <div className="fixed bottom-28 left-1/2 -translate-x-1/2 bg-[#282828] text-white text-sm font-semibold px-5 py-2.5 rounded-full shadow-xl z-50 fade-in-up">

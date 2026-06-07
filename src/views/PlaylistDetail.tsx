@@ -15,6 +15,23 @@ const Icon = ({ name, className = '' }: { name: string; className?: string }) =>
 const DEFAULT_BPM = 120
 const CROSSFADE_OPTIONS = [0, 3, 5, 8, 10, 15, 20, 30]
 
+const parseDurationToSec = (raw?: string) => {
+  const value = String(raw || '').trim()
+  if (!value) return 0
+  const parts = value.split(':').map((p) => Number(p))
+  if (parts.some((p) => Number.isNaN(p))) return 0
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2]
+  if (parts.length === 2) return parts[0] * 60 + parts[1]
+  return parts[0] || 0
+}
+
+const formatTotalDuration = (totalSec: number) => {
+  const safe = Math.max(0, Math.floor(totalSec))
+  const minutes = Math.floor(safe / 60)
+  const seconds = safe % 60
+  return `${minutes}:${String(seconds).padStart(2, '0')}`
+}
+
 export default function PlaylistDetail() {
   const { id } = useParams()
   const navigate = useNavigate()
@@ -141,7 +158,15 @@ export default function PlaylistDetail() {
           <div>
             <p className="text-xs font-bold uppercase tracking-widest text-gray-400 mb-1">{playlist.isPublic ? 'Playlist Pública' : 'Playlist Privada'}</p>
             <h1 className="text-3xl font-black mb-2 leading-tight">{playlist.name}</h1>
-            <p className="text-sm text-gray-400">{playlist.tracks.length} canciones</p>
+            <div className="flex items-center justify-between gap-2 text-sm text-gray-400">
+              <span>{playlist.tracks.length} canciones</span>
+              {playlist.tracks.length > 0 && (
+                <span className="flex items-center gap-1 shrink-0">
+                  <Icon name="schedule" className="text-[15px]" />
+                  {formatTotalDuration(playlist.tracks.reduce((acc, t) => acc + parseDurationToSec(t.durationRaw), 0))} min
+                </span>
+              )}
+            </div>
           </div>
         </div>
       </div>
