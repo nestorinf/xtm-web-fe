@@ -49,6 +49,9 @@ function SortableRow({
   )
 }
 
+// DJ albums are a frontend-only (simulated) grouping layer ON TOP of djSold
+// playlists (the "carpetas"). Persisted locally until backend support exists:
+// Álbum → Carpeta(djSold) → Pistas.
 type ShareTarget =
   | { type: 'playlist'; id: string; name: string; ownerUserId?: string }
   | { type: 'uploaded'; id: string; name: string; ownerUserId?: string }
@@ -177,7 +180,7 @@ function ActionsDropdown({
   children: React.ReactNode
 }) {
   const triggerRef = useRef<HTMLButtonElement | null>(null)
-  const [menuPos, setMenuPos] = useState<{ top: number; left: number } | null>(null)
+  const [menuPos, setMenuPos] = useState<{ top: number; left: number; openUp: boolean } | null>(null)
 
   useEffect(() => {
     if (!open) return
@@ -187,8 +190,13 @@ function ActionsDropdown({
       const rect = trigger.getBoundingClientRect()
       const menuWidth = 220
       const left = Math.min(window.innerWidth - menuWidth - 8, Math.max(8, rect.right - menuWidth))
-      const top = Math.max(8, rect.top - 10)
-      setMenuPos({ top, left })
+      // Open downward by default; flip up only when there isn't enough room below
+      // (and there is more room above). Prevents the menu from getting cut off at the top.
+      const spaceBelow = window.innerHeight - rect.bottom
+      const spaceAbove = rect.top
+      const openUp = spaceBelow < 240 && spaceAbove > spaceBelow
+      const top = openUp ? Math.max(8, rect.top - 6) : rect.bottom + 6
+      setMenuPos({ top, left, openUp })
     }
     updatePos()
     window.addEventListener('resize', updatePos)
@@ -215,7 +223,7 @@ function ActionsDropdown({
       {open && menuPos && createPortal(
         <div
           className="fixed theme-dropdown-layer min-w-[196px] max-w-[220px] max-h-[44vh] overflow-y-auto no-scrollbar rounded-2xl theme-modal-panel p-1.5"
-          style={{ top: menuPos.top, left: menuPos.left, transform: 'translateY(-100%)' }}
+          style={{ top: menuPos.top, left: menuPos.left, transform: menuPos.openUp ? 'translateY(-100%)' : 'none' }}
           onClick={(e) => e.stopPropagation()}
         >
           <div className="flex flex-col gap-1 [&>button]:min-h-[42px] [&>button]:px-3.5 [&>button]:rounded-xl [&>button]:text-[13px] [&>button]:font-semibold [&>button]:transition-colors">{children}</div>
@@ -302,6 +310,7 @@ export default function Library() {
   const reorderLikedSongs = useLibraryStore((s) => s.reorderLikedSongs)
   const reorderPlaylistTracks = useLibraryStore((s) => s.reorderPlaylistTracks)
   const createPlaylist = useLibraryStore((s) => s.createPlaylist)
+  const addToPlaylist = useLibraryStore((s) => s.addToPlaylist)
   const renamePlaylist = useLibraryStore((s) => s.renamePlaylist)
   const setPlaylistVisibility = useLibraryStore((s) => s.setPlaylistVisibility)
   const setPlaylistPinned = useLibraryStore((s) => s.setPlaylistPinned)
@@ -329,6 +338,12 @@ export default function Library() {
   const fetchSharedPlaylists = useLibraryStore((s) => s.fetchSharedPlaylists)
   const fetchUploadedPlaylists = useLibraryStore((s) => s.fetchUploadedPlaylists)
   const fetchDjSoldPlaylists = useLibraryStore((s) => s.fetchDjSoldPlaylists)
+  const djAlbums = useLibraryStore((s) => s.djAlbums)
+  const fetchDjAlbums = useLibraryStore((s) => s.fetchDjAlbums)
+  const createDjAlbum = useLibraryStore((s) => s.createDjAlbum)
+  const renameDjAlbum = useLibraryStore((s) => s.renameDjAlbum)
+  const deleteDjAlbum = useLibraryStore((s) => s.deleteDjAlbum)
+  const assignPlaylistToAlbum = useLibraryStore((s) => s.assignPlaylistToAlbum)
   const fetchDjSharedPlaylists = useLibraryStore((s) => s.fetchDjSharedPlaylists)
   const fetchMyPromotions = useLibraryStore((s) => s.fetchMyPromotions)
   const fetchPromotionSales = useLibraryStore((s) => s.fetchPromotionSales)
@@ -342,6 +357,7 @@ export default function Library() {
   const revokeDjSoldShare = useLibraryStore((s) => s.revokeDjSoldShare)
   const shareDjSoldPlaylist = useLibraryStore((s) => s.shareDjSoldPlaylist)
   const broadcastDjSoldPlaylistPublic = useLibraryStore((s) => s.broadcastDjSoldPlaylistPublic)
+  const setDjSoldVisibility = useLibraryStore((s) => s.setDjSoldVisibility)
 
   const [filter, setFilter] = useState<'Todos' | 'Me Gusta' | 'Playlists' | 'Subidas' | 'Mixes' | 'Compartidas' | 'Mis pistas' | 'Pistas de DJ'>('Todos')
   const viewMode = useLocalStore((s) => s.libraryViewMode)
@@ -356,6 +372,25 @@ export default function Library() {
   const [newPlaylistPublic, setNewPlaylistPublic] = useState(false)
   const [uploadName, setUploadName] = useState('')
   const [uploadFiles, setUploadFiles] = useState<File[]>([])
+  const [albumCoverFile, setAlbumCoverFile] = useState<File | null>(null)
+  const [albumCoverPreview, setAlbumCoverPreview] = useState<string>('')
+  const [djSoldLoading, setDjSoldLoading] = useState(false)
+  const [uploadSheetSwipeY, setUploadSheetSwipeY] = useState(0)
+  const [uploadSheetDragging, setUploadSheetDragging] = useState(false)
+  const uploadSheetStartYRef = useRef<number | null>(null)
+  const [albumTitleEditing, setAlbumTitleEditing] = useState(false)
+  const [albumTitleDraft, setAlbumTitleDraft] = useState('')
+  const [playlistPickerTrack, setPlaylistPickerTrack] = useState<Track | null>(null)
+  const [propagatePrompt, setPropagatePrompt] = useState<{ id: string; name: string } | null>(null)
+  const [propagating, setPropagating] = useState(false)
+  const [pickerSwipeY, setPickerSwipeY] = useState(0)
+  const [pickerDragging, setPickerDragging] = useState(false)
+  const pickerStartYRef = useRef<number | null>(null)
+  // Álbum (backend) → Carpeta(djSold) → Pistas
+  const [activeAlbumId, setActiveAlbumId] = useState<string | null>(null)
+  const [djCreateKind, setDjCreateKind] = useState<'album' | 'carpeta'>('album')
+  // Instructor: which shared-DJ album (group label) is currently open
+  const [activeSharedAlbum, setActiveSharedAlbum] = useState<string | null>(null)
   const [djPlaylistVisibility, setDjPlaylistVisibility] = useState<'PRIVATE' | 'PUBLIC'>('PRIVATE')
   const [djCreateSource, setDjCreateSource] = useState<'upload' | 'library'>('upload')
   const [djLibrarySource, setDjLibrarySource] = useState<'LIKED' | 'PLAYLIST' | 'UPLOADED'>('LIKED')
@@ -374,6 +409,8 @@ export default function Library() {
   const [appendTarget, setAppendTarget] = useState<{ type: 'uploaded' | 'dj_sold'; id: string } | null>(null)
   const [draftAppendTargetId, setDraftAppendTargetId] = useState<string | null>(null)
   const [appendProgress, setAppendProgress] = useState(0)
+  const [isAppending, setIsAppending] = useState(false)
+  const [appendCount, setAppendCount] = useState(0)
   const [uploadingDjSoldPlaylistId, setUploadingDjSoldPlaylistId] = useState<string | null>(null)
   const [syncingDjSoldPlaylistId, setSyncingDjSoldPlaylistId] = useState<string | null>(null)
   const [deletingDjSoldPlaylistId, setDeletingDjSoldPlaylistId] = useState<string | null>(null)
@@ -435,6 +472,7 @@ export default function Library() {
   const isAdmin = authUser?.role === 'ADMINISTRADOR' || authUser?.role === 'ROOT'
   const isDj = authUser?.role === 'DJ'
   const canViewDjSold = isDj || isAdmin
+  const canManageDjSold = isDj || isAdmin
   const canViewDjShared = authUser?.role === 'INSTRUCTOR' || isAdmin
   const canManagePromotions = isDj || isAdmin
   const hideUploadsAndMixes = ['ADMINISTRADOR', 'INSTRUCTOR', 'DJ'].includes(String(authUser?.role || ''))
@@ -557,7 +595,8 @@ export default function Library() {
     fetchSharedPlaylists()
     fetchUploadedPlaylists()
     if (canViewDjSold) {
-      fetchDjSoldPlaylists()
+      setDjSoldLoading(true)
+      Promise.resolve(fetchDjSoldPlaylists()).finally(() => setDjSoldLoading(false))
       fetchMyPromotions()
       fetchPromotionSales()
     }
@@ -573,6 +612,66 @@ export default function Library() {
     canViewDjSold,
     canViewDjShared,
   ])
+
+  // Load DJ albums from backend when the user can manage dj-sold content.
+  useEffect(() => {
+    if (canViewDjSold) void fetchDjAlbums().catch(() => null)
+  }, [canViewDjSold, fetchDjAlbums])
+
+  // Remove deleted album from local navigation (the store does the API call).
+  const handleDeleteDjAlbum = async (albumId: string) => {
+    setActiveAlbumId((prev) => (prev === albumId ? null : prev))
+    try {
+      await deleteDjAlbum(albumId)
+    } catch (error: any) {
+      showToast(error?.message || 'No se pudo eliminar el álbum')
+      void fetchDjAlbums().catch(() => null)
+    }
+  }
+
+  // Carpetas (djSold) not assigned to any album are shown under a "Sin álbum" bucket
+  // so existing pistas remain reachable.
+  const ungroupedDjSold = djSoldPlaylists.filter(
+    (pl) => !djAlbums.some((a) => a.playlistIds.map(String).includes(String(pl.id)))
+  )
+  const currentAlbum = activeAlbumId && activeAlbumId !== '__none__' ? djAlbums.find((a) => a.id === activeAlbumId) || null : null
+  const visibleDjSoldPlaylists = activeAlbumId === '__none__'
+    ? ungroupedDjSold
+    : currentAlbum
+      ? djSoldPlaylists.filter((pl) => currentAlbum.playlistIds.map(String).includes(String(pl.id)))
+      : []
+  const currentAlbumLabel = activeAlbumId === '__none__' ? 'Sin álbum' : currentAlbum?.name || ''
+
+  // For instructors: group shared DJ playlists into Album → Carpetas. The album name
+  // comes from the backend (`albumName`) when available; otherwise we group by DJ.
+  const sharedAlbumLabel = (pl: { albumName?: string }) => {
+    const a = String(pl.albumName || '').trim()
+    return a || 'Sin álbum'
+  }
+  // Album name a carpeta belongs to (sent on share so the instructor sees the DJ's
+  // real album name). Prefer the album that contains the carpeta; if we're sharing
+  // from inside an open album window, fall back to that album's name.
+  const albumNameForCarpeta = (playlistId: string) => {
+    const byMembership = djAlbums.find((a) => a.playlistIds.map(String).includes(String(playlistId)))?.name
+    if (byMembership) return byMembership
+    if (currentAlbum && currentAlbum.id !== '__none__') return currentAlbum.name
+    return ''
+  }
+  // Albums (groups) for the instructor's shared DJ playlists.
+  const sharedAlbumGroups = (() => {
+    const map = new Map<string, typeof djSharedPlaylists>()
+    djSharedPlaylists.forEach((pl) => {
+      const label = sharedAlbumLabel(pl)
+      if (!map.has(label)) map.set(label, [] as unknown as typeof djSharedPlaylists)
+      ;(map.get(label) as any).push(pl)
+    })
+    return Array.from(map.entries())
+      .map(([label, items]) => ({ label, items }))
+      .sort((a, b) => a.label.localeCompare(b.label))
+  })()
+  const activeSharedCarpetas = activeSharedAlbum
+    ? djSharedPlaylists.filter((pl) => sharedAlbumLabel(pl) === activeSharedAlbum)
+    : []
 
   useEffect(() => {
     try {
@@ -1645,8 +1744,9 @@ export default function Library() {
       setShowCreate(true)
       return
     }
-    if (filter === 'Mis pistas' && canViewDjSold) {
+    if (filter === 'Mis pistas' && canManageDjSold) {
       setUploadTarget('dj_sold')
+      setDjCreateKind('album')
       setDjCreateSource('upload')
       setDjPlaylistVisibility('PRIVATE')
       setShowUpload(true)
@@ -1667,7 +1767,7 @@ export default function Library() {
 
   const getFilterActionLabel = () => {
     if (filter === 'Playlists') return 'Crear playlist'
-    if (filter === 'Mis pistas') return 'Crear pista DJ'
+    if (filter === 'Mis pistas') return 'Crear Álbum'
     if (filter === 'Subidas') return 'Subir playlist local'
     if (filter === 'Me Gusta') return 'Subir para Me Gusta'
     if (filter === 'Mixes') return 'Subir para Mix'
@@ -1676,36 +1776,182 @@ export default function Library() {
     return 'Crear'
   }
 
+  const closeUploadModal = () => {
+    setShowUpload(false)
+    setUploadTarget('uploaded')
+    setDjCreateSource('upload')
+    setDjPlaylistVisibility('PRIVATE')
+    setDjLibrarySource('LIKED')
+    setSelectedSourcePlaylistId('')
+    setSelectedLibraryTrackIds([])
+    setUploadName('')
+    setUploadFiles([])
+    setAlbumCoverFile(null)
+    setAlbumCoverPreview('')
+    setUploadSheetSwipeY(0)
+    setUploadSheetDragging(false)
+  }
+  const onUploadSheetTouchStart = (e: React.TouchEvent) => {
+    uploadSheetStartYRef.current = e.touches[0]?.clientY ?? null
+    setUploadSheetDragging(true)
+  }
+  const onUploadSheetTouchMove = (e: React.TouchEvent) => {
+    const start = uploadSheetStartYRef.current
+    if (start == null) return
+    const el = e.currentTarget as HTMLDivElement
+    const dy = (e.touches[0]?.clientY ?? start) - start
+    if (dy <= 0 || el.scrollTop > 0) {
+      if (uploadSheetSwipeY !== 0) setUploadSheetSwipeY(0)
+      return
+    }
+    setUploadSheetSwipeY(Math.min(dy, 260))
+  }
+  const onUploadSheetTouchEnd = () => {
+    const offset = uploadSheetSwipeY
+    setUploadSheetDragging(false)
+    setUploadSheetSwipeY(0)
+    uploadSheetStartYRef.current = null
+    if (offset > 110) closeUploadModal()
+  }
+  const openCreateCarpeta = () => {
+    setUploadTarget('dj_sold')
+    setDjCreateKind('carpeta')
+    setDjCreateSource('upload')
+    setDjPlaylistVisibility('PUBLIC')
+    setShowUpload(true)
+  }
+
+  const closePlaylistPicker = () => {
+    setPlaylistPickerTrack(null)
+    setPickerSwipeY(0)
+    setPickerDragging(false)
+  }
+  const onPickerTouchStart = (e: React.TouchEvent) => {
+    pickerStartYRef.current = e.touches[0]?.clientY ?? null
+    setPickerDragging(true)
+  }
+  const onPickerTouchMove = (e: React.TouchEvent) => {
+    const start = pickerStartYRef.current
+    if (start == null) return
+    const el = e.currentTarget as HTMLDivElement
+    const dy = (e.touches[0]?.clientY ?? start) - start
+    if (dy <= 0 || el.scrollTop > 0) {
+      if (pickerSwipeY !== 0) setPickerSwipeY(0)
+      return
+    }
+    setPickerSwipeY(Math.min(dy, 260))
+  }
+  const onPickerTouchEnd = () => {
+    const offset = pickerSwipeY
+    setPickerDragging(false)
+    setPickerSwipeY(0)
+    pickerStartYRef.current = null
+    if (offset > 110) closePlaylistPicker()
+  }
+
+  // "Editar perfil" style sheet: sits below the nav (z-[41]) so the menu stays
+  // visible, slides up, closes on outside tap and swipe-down. Rendered inside each
+  // window (collection view + main) so it appears where it was invoked.
+  const playlistPickerSheet = playlistPickerTrack ? (
+    <div className="fixed inset-0 z-[41] flex flex-col justify-end">
+      <div className="absolute inset-0 bg-black/40" onClick={closePlaylistPicker} />
+      <div
+        className={`relative liquid-glass-strong rounded-t-2xl px-5 pt-2 overflow-y-auto no-scrollbar overscroll-contain max-h-[calc(100dvh-140px)] ${hasMiniPlayer ? 'pb-[calc(max(env(safe-area-inset-bottom),110px)+34px)]' : 'pb-[calc(max(env(safe-area-inset-bottom),60px)+14px)]'}`}
+        style={{
+          marginBottom: 'max(env(safe-area-inset-bottom), 0px)',
+          transform: `translateY(${pickerSwipeY}px)`,
+          transition: pickerDragging ? 'none' : 'transform 200ms ease-out',
+        }}
+        onTouchStart={onPickerTouchStart}
+        onTouchMove={onPickerTouchMove}
+        onTouchEnd={onPickerTouchEnd}
+        onTouchCancel={onPickerTouchEnd}
+      >
+        <div className="mx-auto mb-2 h-1.5 w-10 rounded-full bg-white/25" />
+        <div className="flex items-center justify-between mb-3">
+          <h3 className="font-bold text-lg">Agregar a Playlist</h3>
+          <button onClick={closePlaylistPicker} className="w-8 h-8 rounded-full theme-soft flex items-center justify-center shrink-0" aria-label="Cerrar">
+            <Icon name="close" className="text-[18px]" />
+          </button>
+        </div>
+        <p className="text-xs text-gray-400 mb-3">Elige una playlist para agregar la canción.</p>
+        <div className="space-y-1 list-end-safe">
+          {playlists.map((pl) => (
+            <button
+              key={pl.id}
+              onClick={() => {
+                if (!playlistPickerTrack) return
+                addToPlaylist(pl.id, playlistPickerTrack)
+                closePlaylistPicker()
+                showToast('Agregada a la playlist ✓')
+              }}
+              className="w-full flex items-center gap-3 p-2.5 rounded-xl theme-pressable text-left"
+            >
+              <div className="w-10 h-10 theme-soft rounded flex items-center justify-center shrink-0">
+                <Icon name="queue_music" className="text-xtreme-blue text-lg" />
+              </div>
+              <div className="min-w-0">
+                <p className="font-semibold text-sm truncate">{pl.name}</p>
+                <p className="text-xs text-gray-500">{pl.tracks.length} canciones</p>
+              </div>
+            </button>
+          ))}
+          {playlists.length === 0 && (
+            <p className="text-center text-gray-600 text-sm py-4">No tienes playlists todavía</p>
+          )}
+        </div>
+      </div>
+    </div>
+  ) : null
+
+  // Full-screen loading shown for the whole upload request (bytes + server
+  // processing). Rendered in every window so it appears wherever the upload starts.
+  const appendingOverlay = isAppending ? (
+    <div className="fixed inset-0 z-[200] flex items-center justify-center bg-black/60">
+      <div className="theme-modal-panel rounded-2xl px-6 py-5 flex flex-col items-center gap-3 min-w-[220px] max-w-[80vw]">
+        <div className="w-10 h-10 border-3 border-xtreme-green border-t-transparent rounded-full animate-spin" style={{ borderWidth: 3 }} />
+        <p className="text-sm font-bold text-center">
+          {appendProgress >= 100 || appendProgress <= 0 ? 'Procesando canciones...' : `Subiendo... ${appendProgress}%`}
+        </p>
+        <p className="text-xs theme-text-muted text-center">
+          {appendCount > 0 ? `${appendCount} ${appendCount === 1 ? 'canción' : 'canciones'}` : 'Espera un momento'}
+        </p>
+        {appendProgress > 0 && appendProgress < 100 && (
+          <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
+            <div className="h-full bg-xtreme-green transition-[width] duration-200" style={{ width: `${appendProgress}%` }} />
+          </div>
+        )}
+      </div>
+    </div>
+  ) : null
+
   const saveUploadDraft = () => {
     if (uploadSubmitting) return
     if (uploadTarget === 'dj_sold') {
-      if (!uploadName.trim()) return showToast('Agrega nombre a la pista')
+      const isAlbum = djCreateKind === 'album'
+      if (!uploadName.trim()) return showToast(isAlbum ? 'Agrega nombre al álbum' : 'Agrega nombre a la carpeta')
       void (async () => {
         try {
           setUploadSubmitting(true)
-          const hasUploadedFiles = uploadFiles.length > 0
-          if (hasUploadedFiles) {
-            const invalid = uploadFiles.find((f) => {
-              const n = f.name.toLowerCase()
-              return !n.endsWith('.mp3')
-            })
-            if (invalid) return showToast(`Archivo no valido: ${invalid.name}`)
+          if (isAlbum) {
+            // Album = backend container (name only). Carpetas (with cover) go inside.
+            await createDjAlbum(uploadName.trim())
+            showToast('Álbum creado')
+          } else {
+            // Carpeta = djSold playlist (with optional cover); assign to active album.
+            const isPublic = djPlaylistVisibility === 'PUBLIC'
+            const newId = await createEmptyDjSoldPlaylist(uploadName.trim(), isPublic, albumCoverFile)
+            if (currentAlbum && newId) await assignPlaylistToAlbum(currentAlbum.id, newId)
+            showToast(isPublic ? 'Carpeta pública creada' : 'Carpeta creada')
+            await fetchDjSoldPlaylists()
           }
-
-          const isPublic = djPlaylistVisibility === 'PUBLIC'
-          const playlistId = await createEmptyDjSoldPlaylist(uploadName.trim(), isPublic)
-
-          if (hasUploadedFiles && playlistId) {
-            await appendTracksToDjSoldPlaylist(playlistId, uploadFiles)
-          }
-
-          showToast(isPublic ? 'Pista pública creada y notificada' : 'Pista creada')
-          await fetchDjSoldPlaylists()
         } catch (error: any) {
-          showToast(error?.message || 'No se pudo crear pista vendida')
+          showToast(error?.message || (isAlbum ? 'No se pudo crear el álbum' : 'No se pudo crear la carpeta'))
         } finally {
           setUploadName('')
           setUploadFiles([])
+          setAlbumCoverFile(null)
+          setAlbumCoverPreview('')
           setSelectedLibraryTrackIds([])
           setDjCreateSource('upload')
           setDjPlaylistVisibility('PRIVATE')
@@ -1945,7 +2191,7 @@ export default function Library() {
       } else if (shareTarget.type === 'uploaded') {
         await shareUploadedPlaylist(shareTarget.id, userId)
       } else if (shareTarget.type === 'dj_sold') {
-        await shareDjSoldPlaylist(shareTarget.id, [userId])
+        await shareDjSoldPlaylist(shareTarget.id, [userId], albumNameForCarpeta(shareTarget.id))
       } else {
         const headers = useAuthStore.getState().getHeaders()
         const res = await fetch(getApiUrl(`/mixer/${shareTarget.id}/share`), {
@@ -1973,7 +2219,7 @@ export default function Library() {
     }
     try {
       setShareSubmitting(true)
-      await shareDjSoldPlaylist(shareTarget.id, selectedShareUserIds)
+      await shareDjSoldPlaylist(shareTarget.id, selectedShareUserIds, albumNameForCarpeta(shareTarget.id))
       setShareTarget(null)
       setShareUserQuery('')
       setSelectedShareUserIds([])
@@ -2055,6 +2301,31 @@ export default function Library() {
     }
   }
 
+  // Toggle a carpeta (djSold) public/private. When it becomes public, ask whether
+  // to propagate (send to all users).
+  const handleToggleDjSoldVisibility = async (playlistId: string, playlistName: string, nextPublic: boolean) => {
+    try {
+      await setDjSoldVisibility(playlistId, nextPublic)
+      showToast(nextPublic ? 'Carpeta ahora pública' : 'Carpeta ahora privada')
+      if (nextPublic) setPropagatePrompt({ id: playlistId, name: playlistName })
+    } catch (error: any) {
+      showToast(error?.message || 'No se pudo cambiar la visibilidad')
+    }
+  }
+  const confirmPropagate = async () => {
+    if (!propagatePrompt || propagating) return
+    try {
+      setPropagating(true)
+      const total = await broadcastDjSoldPlaylistPublic(propagatePrompt.id)
+      showToast(`Enviada a todos (${total} usuarios)`)
+    } catch (error: any) {
+      showToast(error?.message || 'No se pudo propagar')
+    } finally {
+      setPropagating(false)
+      setPropagatePrompt(null)
+    }
+  }
+
   const openAppendFiles = (playlistId: string, type: 'uploaded' | 'dj_sold' = 'uploaded') => {
     setAppendTarget({ type, id: playlistId })
     appendInputRef.current?.click()
@@ -2103,29 +2374,38 @@ export default function Library() {
   const onAppendFilesSelected = async (files: FileList | null) => {
     if (!appendTarget || !files?.length) return
     const selected = Array.from(files)
+    const isDjAlbum = appendTarget.type === 'dj_sold'
     const invalid = selected.find((f) => {
       const n = f.name.toLowerCase()
-      return !n.endsWith('.mp3') && !n.endsWith('.mp4')
+      // DJ album tracks are mp3 only; uploaded playlists allow mp3/mp4.
+      return isDjAlbum ? !n.endsWith('.mp3') : (!n.endsWith('.mp3') && !n.endsWith('.mp4'))
     })
-    if (invalid) return showToast(`Archivo no valido: ${invalid.name}`)
+    if (invalid) return showToast(`Archivo no válido: ${invalid.name}`)
 
     try {
       setAppendProgress(0)
+      setAppendCount(selected.length)
+      setIsAppending(true)
       if (appendTarget.type === 'uploaded') {
         await appendTracksToUploadedPlaylist(appendTarget.id, selected, (percent) => {
           setAppendProgress(percent)
         })
+        // Auto-sync with the server so the new tracks show up immediately.
+        await fetchUploadedPlaylists()
       } else {
         setUploadingDjSoldPlaylistId(appendTarget.id)
         await appendTracksToDjSoldPlaylist(appendTarget.id, selected, (percent) => {
           setAppendProgress(percent)
         })
+        await fetchDjSoldPlaylists()
       }
       showToast(`Se agregaron ${selected.length} canciones`)
     } catch (error: any) {
       showToast(error.message || 'No se pudieron agregar canciones')
     } finally {
       setAppendProgress(0)
+      setIsAppending(false)
+      setAppendCount(0)
       setUploadingDjSoldPlaylistId(null)
       setAppendTarget(null)
       if (appendInputRef.current) appendInputRef.current.value = ''
@@ -2752,7 +3032,7 @@ export default function Library() {
                                         })}
                                         <span>Descargar</span>
                                       </button>
-                                      {activeCollection.kind !== 'draft' && (
+                                      {activeCollection.kind !== 'draft' && !activeCollection.id.startsWith('dj_shared_') && (
                                         <button
                                           onClick={(e) => {
                                             e.preventDefault()
@@ -2795,17 +3075,31 @@ export default function Library() {
                                           <span>Recortar</span>
                                         </button>
                                       )}
+                                      {!activeCollection.id.startsWith('dj_shared_') && (
+                                        <button
+                                          onClick={(e) => {
+                                            e.preventDefault()
+                                            e.stopPropagation()
+                                            setOpenActionsMenuId(null)
+                                            showEditBpm(song.trackId || song.id, getEffectiveTrackBpm(song, DEFAULT_BPM))
+                                          }}
+                                          className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
+                                        >
+                                          <Icon name="speed" className="text-gray-300" />
+                                          <span>Editar BPM</span>
+                                        </button>
+                                      )}
                                       <button
                                         onClick={(e) => {
                                           e.preventDefault()
                                           e.stopPropagation()
                                           setOpenActionsMenuId(null)
-                                          showEditBpm(song.trackId || song.id, getEffectiveTrackBpm(song, DEFAULT_BPM))
+                                          setPlaylistPickerTrack({ ...song })
                                         }}
                                         className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
                                       >
-                                        <Icon name="speed" className="text-gray-300" />
-                                        <span>Editar BPM</span>
+                                        <Icon name="playlist_add" className="text-gray-300" />
+                                        <span>Agregar a Playlist</span>
                                       </button>
                                       {(['liked', 'playlist', 'uploaded', 'mix', 'draft'].includes(activeCollection.kind) ||
                                         (activeCollection.kind === 'shared' && activeCollection.id.startsWith('dj_sold_'))) &&
@@ -3312,25 +3606,6 @@ export default function Library() {
                     className="accent-xtreme-green w-4 h-4"
                   />
                 </label>
-                <label className="block rounded-xl border border-white/10 px-3 py-2.5 theme-soft">
-                  <span className="text-sm font-semibold">Precio en $</span>
-                  <input
-                    type="text"
-                    inputMode="decimal"
-                    value={promotionEditor.priceNow}
-                    onChange={(e) =>
-                      setPromotionEditor((prev) =>
-                        prev ? { ...prev, priceNow: normalizePromotionPriceInput(e.target.value) } : prev
-                      )
-                    }
-                    onBlur={() =>
-                      setPromotionEditor((prev) =>
-                        prev ? { ...prev, priceNow: formatPromotionPrice(prev.priceNow) } : prev
-                      )
-                    }
-                    className="w-full mt-2 bg-[#222] rounded-lg px-3 py-2.5 border border-gray-700 focus:border-xtreme-green outline-none"
-                  />
-                </label>
                 {promotionEditor.mode === 'edit' && (
                   <label className="flex items-center justify-between rounded-xl border border-white/10 px-3 py-2.5 theme-soft">
                     <span className="text-sm font-semibold">Activa</span>
@@ -3416,10 +3691,13 @@ export default function Library() {
         )}
 
         {toast && (
-          <div className="fixed bottom-28 left-1/2 -translate-x-1/2 theme-soft text-white text-sm font-semibold px-5 py-2.5 rounded-full shadow-xl z-[70] fade-in-up">
+          <div className="fixed bottom-36 left-1/2 -translate-x-1/2 theme-soft text-white text-sm font-semibold px-5 py-2.5 rounded-full shadow-xl z-[70] fade-in-up">
             {toast}
           </div>
         )}
+
+        {playlistPickerSheet}
+        {appendingOverlay}
 
         <BpmEditorSheet
           open={!!bpmEditor}
@@ -3459,8 +3737,219 @@ export default function Library() {
     )
   }
 
+  // ── Dedicated album window (overlay): all the carpetas of the selected album.
+  // Rendered as an overlay (not an early return) so the create/share modals at the
+  // bottom of the main return stay mounted and work from here. ──
+  const albumWindow = activeAlbumId ? (
+      <div className="fixed inset-x-0 bottom-0 top-[56px] z-30 theme-app-bg overflow-y-auto pb-28">
+        <div className="sticky top-0 liquid-glass z-10 px-4 pt-3 pb-3 flex items-center gap-2">
+          <button
+            onClick={() => setActiveAlbumId(null)}
+            className="w-9 h-9 rounded-full theme-soft theme-pressable flex items-center justify-center shrink-0"
+            aria-label="Volver"
+          >
+            <Icon name="arrow_back" />
+          </button>
+          {albumTitleEditing && activeAlbumId !== '__none__' ? (
+            <div className="flex items-center gap-2 flex-1 min-w-0">
+              <input
+                value={albumTitleDraft}
+                onChange={(e) => setAlbumTitleDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') { renameDjAlbum(activeAlbumId, albumTitleDraft); setAlbumTitleEditing(false) }
+                  if (e.key === 'Escape') setAlbumTitleEditing(false)
+                }}
+                autoFocus
+                maxLength={80}
+                className="flex-1 min-w-0 bg-transparent border-b border-white/25 text-xl font-bold outline-none"
+              />
+              <button onClick={() => { renameDjAlbum(activeAlbumId, albumTitleDraft); setAlbumTitleEditing(false) }} className="w-8 h-8 rounded-full theme-soft flex items-center justify-center shrink-0" aria-label="Guardar">
+                <Icon name="check" className="text-xtreme-green text-[18px]" />
+              </button>
+              <button onClick={() => setAlbumTitleEditing(false)} className="w-8 h-8 rounded-full theme-soft flex items-center justify-center shrink-0" aria-label="Cancelar">
+                <Icon name="close" className="text-[18px]" />
+              </button>
+            </div>
+          ) : (
+            <div className="flex items-center gap-2 flex-1 min-w-0">
+              <h1 className="text-xl font-bold truncate">{currentAlbumLabel || 'Álbum'}</h1>
+              {canViewDjSold && activeAlbumId !== '__none__' && (
+                <button onClick={() => { setAlbumTitleDraft(currentAlbumLabel); setAlbumTitleEditing(true) }} className="shrink-0 p-1" aria-label="Editar nombre">
+                  <Icon name="edit" className="text-[16px] theme-text-secondary" />
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+        <div className="px-4 mt-3">
+          {canViewDjSold && (
+            <button
+              onClick={openCreateCarpeta}
+              className="w-full mb-3 bg-xtreme-green text-black px-4 py-3 rounded-xl text-sm font-bold flex items-center justify-center gap-2"
+            >
+              <Icon name="create_new_folder" className="text-[18px]" />
+              Crear Carpeta
+            </button>
+          )}
+          {djSoldLoading && visibleDjSoldPlaylists.length === 0 ? (
+            <div className="flex items-center justify-center gap-2 py-10 text-sm text-gray-400">
+              <Icon name="autorenew" className="animate-spin text-[20px]" />
+              Cargando pistas...
+            </div>
+          ) : visibleDjSoldPlaylists.length === 0 ? (
+            <div className="py-6 flex flex-col items-center gap-3 text-center">
+              <p className="text-sm text-gray-500">Este álbum no tiene carpetas todavía.</p>
+            </div>
+          ) : (
+            <div className="space-y-1 list-end-safe">
+              {visibleDjSoldPlaylists.filter((pl) => collectionMatchesQuery(pl.name, pl.tracks)).map((pl) => {
+                const isBusy =
+                  uploadingDjSoldPlaylistId === pl.id ||
+                  syncingDjSoldPlaylistId === pl.id ||
+                  deletingDjSoldPlaylistId === pl.id
+                const openCarpeta = () =>
+                  openCollection({
+                    id: `dj_sold_${pl.id}`,
+                    kind: 'shared',
+                    sourceId: pl.id,
+                    title: pl.name,
+                    subtitle: `${pl.tracks.length} canciones · Mis pistas`,
+                    groups: [{ id: pl.id, name: pl.name, tracks: pl.tracks }],
+                  })
+                return (
+                  <div key={pl.id} className="rounded-xl theme-pressable mb-1">
+                    <div className="flex items-center gap-3 p-3">
+                      <button onClick={openCarpeta} className="w-11 h-11 rounded-lg theme-soft overflow-hidden flex items-center justify-center shrink-0">
+                        {pl.coverUrl ? (
+                          <img src={pl.coverUrl} alt={pl.name} className="w-full h-full object-cover" />
+                        ) : (
+                          <Icon name="folder" className="text-xtreme-green text-xl" />
+                        )}
+                      </button>
+                      <button onClick={openCarpeta} className="flex-1 min-w-0 text-left">
+                        <p className="font-bold truncate">{pl.name}</p>
+                        <p className="text-xs text-gray-400">{pl.tracks.length} canciones · {pl.isPublic ? 'Pública' : 'Privada'}</p>
+                      </button>
+                      <button
+                        onClick={() => {
+                          if (isBusy || !pl.tracks.length) return
+                          currentTrack?.id === pl.tracks[0].id ? togglePlay() : playWithCrossfadeScope(`dj-sold:${pl.id}`, pl.tracks[0], pl.tracks)
+                        }}
+                        className="w-11 h-11 rounded-full bg-[#202226] hover:bg-[#2a2f38] text-white flex items-center justify-center transition-transform active:scale-95 shrink-0"
+                      >
+                        <Icon name={currentTrack?.id === pl.tracks[0]?.id && isPlaying ? 'pause' : 'play_arrow'} className="text-[22px]" />
+                      </button>
+                      {isBusy && <Icon name="autorenew" className="animate-spin text-xtreme-green text-[18px]" />}
+                      <ActionsDropdown
+                        open={openActionsMenuId === `dj-sold:${pl.id}`}
+                        onToggle={() => setOpenActionsMenuId((prev) => (prev === `dj-sold:${pl.id}` || isBusy ? null : `dj-sold:${pl.id}`))}
+                      >
+                        <button onClick={() => { setOpenActionsMenuId(null); if (isBusy) return; openAppendFiles(pl.id, 'dj_sold') }} className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2">
+                          <Icon name="add" className="text-white" /><span>Subir canciones</span>
+                        </button>
+                        <button onClick={() => { setOpenActionsMenuId(null); if (isBusy) return; void syncDjSoldLibrary(pl.id) }} className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2">
+                          <Icon name="sync" className="text-xtreme-blue" /><span>Sincronizar</span>
+                        </button>
+                        <button onClick={() => { setOpenActionsMenuId(null); if (isBusy) return; setShareTarget({ type: 'dj_sold', id: pl.id, name: pl.name, ownerUserId: pl.djUser?.id || authUser?.id }) }} className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2">
+                          <Icon name="send" className="text-xtreme-green" /><span>Compartir</span>
+                        </button>
+                        <button onClick={() => { setOpenActionsMenuId(null); if (isBusy) return; void handleToggleDjSoldVisibility(pl.id, pl.name, !pl.isPublic) }} className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2">
+                          <Icon name={pl.isPublic ? 'lock' : 'public'} className={pl.isPublic ? 'text-gray-300' : 'text-xtreme-green'} /><span>{pl.isPublic ? 'Hacer privada' : 'Hacer pública'}</span>
+                        </button>
+                        {pl.isPublic && pl.tracks.length > 0 && (
+                          <button onClick={() => { setOpenActionsMenuId(null); if (isBusy) return; void handleBroadcastPublicDjSold(pl.id, pl.name) }} className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2">
+                            <Icon name="notification_important" className="text-amber-300" /><span>Notificar a todos</span>
+                          </button>
+                        )}
+                        <button onClick={() => { setOpenActionsMenuId(null); if (isBusy) return; void handleDeleteDjSoldPlaylist(pl.id) }} className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2">
+                          <Icon name="delete" className="text-red-400" /><span>Eliminar</span>
+                        </button>
+                      </ActionsDropdown>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+  ) : null
+
+  // Instructor: dedicated window for a shared-DJ album → its carpetas (read-only:
+  // play + download; per-song "Agregar a Playlist" lives inside each carpeta).
+  const sharedAlbumWindow = activeSharedAlbum ? (
+      <div className="fixed inset-x-0 bottom-0 top-[56px] z-30 theme-app-bg overflow-y-auto pb-28">
+        <div className="sticky top-0 liquid-glass z-10 px-4 pt-3 pb-3 flex items-center gap-2">
+          <button onClick={() => setActiveSharedAlbum(null)} className="w-9 h-9 rounded-full theme-soft theme-pressable flex items-center justify-center shrink-0" aria-label="Volver">
+            <Icon name="arrow_back" />
+          </button>
+          <h1 className="text-xl font-bold truncate flex-1">{activeSharedAlbum}</h1>
+        </div>
+        <div className="px-4 mt-3">
+          {activeSharedCarpetas.length === 0 ? (
+            <p className="text-sm text-gray-500 py-6">No hay carpetas en este álbum.</p>
+          ) : (
+            <div className="space-y-1 list-end-safe">
+              {activeSharedCarpetas.filter((pl) => collectionMatchesQuery(pl.name, pl.tracks)).map((pl) => {
+                const openCarpeta = () =>
+                  openCollection({
+                    id: `dj_shared_${pl.id}`,
+                    kind: 'shared',
+                    sourceId: pl.id,
+                    title: pl.name,
+                    subtitle: `${pl.tracks.length} canciones · DJ ${pl.djUser.username || pl.djUser.name}`,
+                    groups: [{ id: pl.id, name: pl.name, tracks: pl.tracks }],
+                  })
+                return (
+                  <div key={pl.id} className="rounded-xl theme-pressable mb-1">
+                    <div className="flex items-center gap-3 p-3">
+                      <button onClick={openCarpeta} className="w-11 h-11 rounded-lg theme-soft flex items-center justify-center shrink-0">
+                        <Icon name="folder" className="text-xtreme-green text-xl" />
+                      </button>
+                      <button onClick={openCarpeta} className="flex-1 min-w-0 text-left">
+                        <p className="font-bold truncate">{pl.name}</p>
+                        <p className="text-xs text-gray-400 truncate">{pl.tracks.length} canciones · DJ {pl.djUser.username || pl.djUser.name}</p>
+                      </button>
+                      <button
+                        onClick={() => {
+                          if (!pl.canPlay) return showToast('Esta pista no está disponible en este momento')
+                          if (!pl.tracks.length) return
+                          currentTrack?.id === pl.tracks[0].id ? togglePlay() : playWithCrossfadeScope(`dj-sold:${pl.id}`, pl.tracks[0], pl.tracks)
+                        }}
+                        className="w-11 h-11 rounded-full bg-[#202226] hover:bg-[#2a2f38] text-white flex items-center justify-center transition-transform active:scale-95 shrink-0"
+                      >
+                        <Icon name={currentTrack?.id === pl.tracks[0]?.id && isPlaying ? 'pause' : 'play_arrow'} className="text-[22px]" />
+                      </button>
+                      <ActionsDropdown
+                        open={openActionsMenuId === `dj-shared:${pl.id}`}
+                        onToggle={() => setOpenActionsMenuId((prev) => (prev === `dj-shared:${pl.id}` ? null : `dj-shared:${pl.id}`))}
+                      >
+                        <button
+                          onClick={async () => {
+                            setOpenActionsMenuId(null)
+                            if (!pl.canPlay) return showToast('Esta pista no está disponible en este momento')
+                            try { await ensureCollectionCached('Pista', pl.tracks, `dj-shared:${pl.id}`) } catch { showToast('No se pudo descargar offline') }
+                          }}
+                          className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
+                        >
+                          {renderDownloadIcon({ loading: isOfflineLoading(`dj-shared:${pl.id}`), failed: pl.tracks.some((track) => !!offlineFailedTrackIds[track.id]) })}
+                          <span>Descargar</span>
+                        </button>
+                      </ActionsDropdown>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+  ) : null
+
   return (
     <div className="theme-app-bg min-h-screen pb-28">
+      {albumWindow}
+      {sharedAlbumWindow}
       <div className="sticky top-0 liquid-glass z-10 px-4 pt-4 pb-3 flex items-center">
         <h1 className="text-2xl font-bold">Tu Biblioteca</h1>
       </div>
@@ -3490,6 +3979,7 @@ export default function Library() {
       {filter !== 'Todos'
         && !['Me Gusta', 'Mixes', 'Compartidas'].includes(filter)
         && !(filter === 'Pistas de DJ' && authUser?.role === 'INSTRUCTOR') && (
+        !(filter === 'Mis pistas' && !canManageDjSold) && (
           <div className="px-4 pb-2">
             <button
               onClick={openCreateForCurrentFilter}
@@ -3498,7 +3988,7 @@ export default function Library() {
               {getFilterActionLabel()}
             </button>
           </div>
-        )}
+        ))}
 
       <div className="px-4 pb-3">
         <div className="flex items-center gap-2">
@@ -4107,31 +4597,115 @@ export default function Library() {
         </div>
       )}
 
-      {canViewDjSold && (filter === 'Todos' || filter === 'Mis pistas') && (
+      {canViewDjSold && !activeAlbumId && (filter === 'Todos' || filter === 'Mis pistas') && (
         <div className="px-4 mb-6">
           <div className="flex items-center justify-between mb-2 gap-2">
             <h3 className="text-sm font-bold uppercase tracking-wider text-gray-400">Mis pistas</h3>
+            {djSoldLoading && (
+              <Icon name="autorenew" className="animate-spin text-gray-400 text-[18px]" />
+            )}
           </div>
-          {djSoldPlaylists.length === 0 ? (
-            <div className="space-y-2 list-end-safe">
-              <p className="text-sm text-gray-500">No tienes pistas creadas.</p>
-              {isDj && (
-                <button
-                  onClick={() => {
-                    setUploadTarget('dj_sold')
-                    setDjCreateSource('upload')
-                    setDjPlaylistVisibility('PRIVATE')
-                    setShowUpload(true)
-                  }}
-                  className="theme-soft theme-pressable px-3 py-2 rounded-lg text-xs font-bold"
-                >
-                  Crear mi primera pista
-                </button>
-              )}
-            </div>
+          {!activeAlbumId ? (
+            djSoldLoading && djAlbums.length === 0 ? (
+              <div className="flex items-center gap-2 py-6 text-sm text-gray-400">
+                <Icon name="autorenew" className="animate-spin text-[18px]" />
+                Cargando álbumes...
+              </div>
+            ) : (
+              <div className="space-y-1 list-end-safe">
+                {djAlbums.map((album) => (
+                  <div key={album.id} className="rounded-xl theme-pressable mb-1">
+                    <div className="flex items-center gap-3 p-3">
+                      <button onClick={() => setActiveAlbumId(album.id)} className="w-11 h-11 rounded-lg theme-soft overflow-hidden flex items-center justify-center shrink-0">
+                        {album.cover ? (
+                          <img src={album.cover} alt={album.name} className="w-full h-full object-cover" />
+                        ) : (
+                          <Icon name="album" className="text-xtreme-green text-xl" />
+                        )}
+                      </button>
+                      <button onClick={() => setActiveAlbumId(album.id)} className="flex-1 min-w-0 text-left">
+                        <p className="font-bold truncate">{album.name}</p>
+                        <p className="text-xs text-gray-400">{album.playlistIds.length} carpetas</p>
+                      </button>
+                      <ActionsDropdown
+                        open={openActionsMenuId === `album:${album.id}`}
+                        onToggle={() => setOpenActionsMenuId((prev) => (prev === `album:${album.id}` ? null : `album:${album.id}`))}
+                      >
+                        <button onClick={() => { setOpenActionsMenuId(null); setActiveAlbumId(album.id) }} className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2">
+                          <Icon name="folder_open" className="text-xtreme-blue" /><span>Abrir</span>
+                        </button>
+                        <button onClick={() => { setOpenActionsMenuId(null); void handleDeleteDjAlbum(album.id); showToast('Álbum eliminado') }} className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2">
+                          <Icon name="delete" className="text-red-400" /><span>Eliminar álbum</span>
+                        </button>
+                      </ActionsDropdown>
+                      <button onClick={() => setActiveAlbumId(album.id)} className="w-9 h-9 rounded-full theme-soft theme-pressable flex items-center justify-center shrink-0">
+                        <Icon name="chevron_right" className="text-gray-300" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+                {ungroupedDjSold.length > 0 && (
+                  <div className="rounded-xl theme-pressable mb-1">
+                    <button onClick={() => setActiveAlbumId('__none__')} className="w-full flex items-center gap-3 p-3 text-left">
+                      <div className="w-11 h-11 rounded-lg theme-soft flex items-center justify-center shrink-0">
+                        <Icon name="folder_open" className="text-gray-300 text-xl" />
+                      </div>
+                      <div className="flex-1 min-w-0">
+                        <p className="font-bold truncate">Sin álbum</p>
+                        <p className="text-xs text-gray-400">{ungroupedDjSold.length} carpetas</p>
+                      </div>
+                      <Icon name="chevron_right" className="text-gray-300" />
+                    </button>
+                  </div>
+                )}
+                {djAlbums.length === 0 && ungroupedDjSold.length === 0 && (
+                  <p className="text-sm text-gray-500">No tienes álbumes creados.</p>
+                )}
+                {canManageDjSold && (
+                  <button
+                    onClick={() => {
+                      setUploadTarget('dj_sold')
+                      setDjCreateKind('album')
+                      setDjCreateSource('upload')
+                      setDjPlaylistVisibility('PRIVATE')
+                      setShowUpload(true)
+                    }}
+                    className="w-full mt-2 theme-soft theme-pressable px-3 py-2.5 rounded-xl text-sm font-bold flex items-center justify-center gap-2"
+                  >
+                    <Icon name="add" className="text-xtreme-green" />
+                    Crear Álbum
+                  </button>
+                )}
+              </div>
+            )
           ) : (
-            <div className={viewMode === 'grid' ? 'grid grid-cols-2 gap-2' : 'space-y-1'}>
-              {djSoldPlaylists.filter((pl) => collectionMatchesQuery(pl.name, pl.tracks)).map((pl) => {
+            <>
+              <div className="flex items-center justify-between mb-3 gap-2">
+                <button onClick={() => setActiveAlbumId(null)} className="flex items-center gap-1 text-sm theme-text-secondary">
+                  <Icon name="arrow_back" className="text-[18px]" />
+                  <span className="truncate max-w-[60vw]">{currentAlbumLabel}</span>
+                </button>
+                {isDj && activeAlbumId !== '__none__' && (
+                  <button
+                    onClick={() => {
+                      setUploadTarget('dj_sold')
+                      setDjCreateKind('carpeta')
+                      setDjCreateSource('upload')
+                      setDjPlaylistVisibility('PUBLIC')
+                      setShowUpload(true)
+                    }}
+                    className="theme-soft theme-pressable px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1 shrink-0"
+                  >
+                    <Icon name="create_new_folder" className="text-[16px]" />
+                    Crear Carpeta
+                  </button>
+                )}
+              </div>
+              {visibleDjSoldPlaylists.length === 0 ? (
+                <p className="text-sm text-gray-500 py-4">Este álbum no tiene carpetas todavía. Crea una.</p>
+              ) : (
+                <div className={viewMode === 'grid' ? 'grid grid-cols-2 gap-2' : 'space-y-1'}>
+                  {visibleDjSoldPlaylists.filter((pl) => collectionMatchesQuery(pl.name, pl.tracks)).map((pl) => {
                 const visibleTracks = filterTracksByQuery(pl.tracks)
                 const isUploading = uploadingDjSoldPlaylistId === pl.id
                 const isSyncing = syncingDjSoldPlaylistId === pl.id
@@ -4154,8 +4728,12 @@ export default function Library() {
                           }
                           className="w-full text-left"
                         >
-                          <div className="w-12 h-12 rounded-lg theme-soft flex items-center justify-center mb-3">
-                            <Icon name="sell" className="text-xtreme-green text-xl" />
+                          <div className="w-12 h-12 rounded-lg theme-soft overflow-hidden flex items-center justify-center mb-3">
+                            {pl.coverUrl ? (
+                              <img src={pl.coverUrl} alt={pl.name} className="w-full h-full object-cover" />
+                            ) : (
+                              <Icon name="album" className="text-xtreme-green text-xl" />
+                            )}
                           </div>
                           <p className="font-bold truncate">{pl.name}</p>
                           <p className="text-xs text-gray-400 truncate">{visibleTracks.length} canciones</p>
@@ -4386,103 +4964,34 @@ export default function Library() {
                   </div>
                 )
               })}
-            </div>
+                </div>
+              )}
+            </>
           )}
         </div>
       )}
 
-      {canViewDjShared && (filter === 'Todos' || filter === 'Pistas de DJ') && (
+      {canViewDjShared && !activeSharedAlbum && (filter === 'Todos' || filter === 'Pistas de DJ') && (
         <div className="px-4 mb-6">
           <h3 className="text-sm font-bold uppercase tracking-wider text-gray-400 mb-2">Pistas de DJ</h3>
           {djSharedPlaylists.length === 0 ? (
             <p className="text-sm text-gray-500">No tienes pistas de DJ compartidas.</p>
           ) : (
-            <div className={viewMode === 'grid' ? 'grid grid-cols-2 gap-2' : 'space-y-1'}>
-              {djSharedPlaylists.filter((pl) => collectionMatchesQuery(pl.name, pl.tracks)).map((pl) => {
-                const visibleTracks = filterTracksByQuery(pl.tracks)
-                return (
-                  <div key={pl.id} className="rounded-xl theme-pressable mb-1">
-                    <div className="flex items-center gap-3 p-3">
-                      <button
-                        onClick={() =>
-                          openCollection({
-                            id: `dj_shared_${pl.id}`,
-                            kind: 'shared',
-                            sourceId: pl.id,
-                            title: pl.name,
-                            subtitle: `${pl.tracks.length} canciones · DJ ${pl.djUser.username || pl.djUser.name}`,
-                            groups: [{ id: pl.id, name: pl.name, tracks: pl.tracks }],
-                          })
-                        }
-                        className="w-11 h-11 rounded-lg theme-soft flex items-center justify-center"
-                      >
-                        <Icon name="queue_music" className="text-xtreme-green" />
-                      </button>
-                      <button
-                        onClick={() =>
-                          openCollection({
-                            id: `dj_shared_${pl.id}`,
-                            kind: 'shared',
-                            sourceId: pl.id,
-                            title: pl.name,
-                            subtitle: `${pl.tracks.length} canciones · DJ ${pl.djUser.username || pl.djUser.name}`,
-                            groups: [{ id: pl.id, name: pl.name, tracks: pl.tracks }],
-                          })
-                        }
-                        className="flex-1 min-w-0 text-left"
-                      >
-                        <p className="font-bold truncate">{pl.name}</p>
-                        <p className="text-xs text-gray-400 truncate">{visibleTracks.length} canciones · DJ {pl.djUser.username || pl.djUser.name}</p>
-                      </button>
-                      <button
-                        onClick={() => {
-                          if (!pl.canPlay) return showToast('Esta pista no está disponible en este momento')
-                          if (!pl.tracks.length) return
-                          currentTrack?.id === pl.tracks[0].id ? togglePlay() : playWithCrossfadeScope(`dj-sold:${pl.id}`, pl.tracks[0], pl.tracks)
-                        }}
-                        className="w-11 h-11 rounded-full bg-[#202226] hover:bg-[#2a2f38] text-white flex items-center justify-center transition-transform active:scale-95"
-                      >
-                        <Icon name={currentTrack?.id === pl.tracks[0]?.id && isPlaying ? 'pause' : 'play_arrow'} className="text-[30px]" />
-                      </button>
-                      <ActionsDropdown
-                        open={openActionsMenuId === `dj-shared:${pl.id}`}
-                        onToggle={() =>
-                          setOpenActionsMenuId((prev) => (prev === `dj-shared:${pl.id}` ? null : `dj-shared:${pl.id}`))
-                        }
-                      >
-                        <button
-                          onClick={async () => {
-                            setOpenActionsMenuId(null)
-                            if (!pl.canPlay) return showToast('Esta pista no está disponible en este momento')
-                            try {
-                              await ensureCollectionCached('Pista', pl.tracks, `dj-shared:${pl.id}`)
-                            } catch {
-                              showToast('No se pudo descargar offline')
-                            }
-                          }}
-                          className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
-                        >
-                          {renderDownloadIcon({
-                            loading: isOfflineLoading(`dj-shared:${pl.id}`),
-                            failed: pl.tracks.some((track) => !!offlineFailedTrackIds[track.id]),
-                          })}
-                          <span>Descargar</span>
-                        </button>
-                        <button
-                          onClick={() => {
-                            setOpenActionsMenuId(null)
-                            void handleRemoveDjSharedPlaylist(pl.id)
-                          }}
-                          className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable text-red-300 flex items-center gap-2"
-                        >
-                          <Icon name="delete_outline" className="text-red-300" />
-                          <span>Eliminar</span>
-                        </button>
-                      </ActionsDropdown>
+            <div className="space-y-1 list-end-safe">
+              {sharedAlbumGroups.map((group) => (
+                <div key={group.label} className="rounded-xl theme-pressable mb-1">
+                  <button onClick={() => setActiveSharedAlbum(group.label)} className="w-full flex items-center gap-3 p-3 text-left">
+                    <div className="w-11 h-11 rounded-lg theme-soft flex items-center justify-center shrink-0">
+                      <Icon name="album" className="text-xtreme-green text-xl" />
                     </div>
-                  </div>
-                )
-              })}
+                    <div className="flex-1 min-w-0">
+                      <p className="font-bold truncate">{group.label}</p>
+                      <p className="text-xs text-gray-400">{group.items.length} {group.items.length === 1 ? 'carpeta' : 'carpetas'}</p>
+                    </div>
+                    <Icon name="chevron_right" className="text-gray-300" />
+                  </button>
+                </div>
+              ))}
             </div>
           )}
         </div>
@@ -4994,32 +5503,42 @@ export default function Library() {
       )}
 
       {showUpload && (
-        <div className="fixed inset-0 z-[160] flex flex-col justify-end">
-          <div className="absolute inset-0 bg-black/60" onClick={() => {
-            setShowUpload(false)
-            setUploadTarget('uploaded')
-            setDjCreateSource('upload')
-            setDjPlaylistVisibility('PRIVATE')
-            setDjLibrarySource('LIKED')
-            setSelectedSourcePlaylistId('')
-            setSelectedLibraryTrackIds([])
-          }} />
-          <div className="relative liquid-glass-strong rounded-t-2xl p-5 pb-[calc(max(env(safe-area-inset-bottom),12px)+180px)] max-h-[88vh] overflow-y-auto no-scrollbar">
-            <h3 className="font-bold text-lg mb-4">{uploadTarget === 'dj_sold' ? 'Crear Pista' : 'Subir playlist'}</h3>
+        <div className="fixed inset-x-0 bottom-0 top-[56px] z-[45] flex flex-col justify-end">
+          <div className="absolute inset-0 bg-black/50" onClick={closeUploadModal} />
+          <div
+            className="relative liquid-glass-strong rounded-t-2xl px-5 pt-2 pb-[calc(max(env(safe-area-inset-bottom),12px)+140px)] max-h-[80vh] overflow-y-auto no-scrollbar overscroll-contain"
+            style={{
+              transform: `translateY(${uploadSheetSwipeY}px)`,
+              transition: uploadSheetDragging ? 'none' : 'transform 200ms ease-out',
+            }}
+            onTouchStart={onUploadSheetTouchStart}
+            onTouchMove={onUploadSheetTouchMove}
+            onTouchEnd={onUploadSheetTouchEnd}
+            onTouchCancel={onUploadSheetTouchEnd}
+          >
+            <div className="mx-auto mb-2 h-1.5 w-10 rounded-full bg-white/25" />
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="font-bold text-lg">
+                {uploadTarget === 'dj_sold' ? (djCreateKind === 'album' ? 'Crear Álbum' : 'Crear Carpeta') : 'Subir playlist'}
+              </h3>
+              <button onClick={closeUploadModal} className="w-8 h-8 rounded-full theme-soft flex items-center justify-center shrink-0" aria-label="Cerrar">
+                <Icon name="close" className="text-[18px]" />
+              </button>
+            </div>
             {canViewDjSold && uploadTarget === 'dj_sold' && (
               <div className="flex items-center gap-2 mb-3">
                 <span className="px-3 py-1.5 rounded-full text-xs font-bold bg-xtreme-green text-black">
-                  Pista DJ
+                  {djCreateKind === 'album' ? 'Álbum DJ' : 'Carpeta DJ'}
                 </span>
               </div>
             )}
             <input
               value={uploadName}
               onChange={(e) => setUploadName(e.target.value)}
-              placeholder={uploadTarget === 'dj_sold' ? 'Nombre de la pista' : 'Nombre de la playlist'}
+              placeholder={uploadTarget === 'dj_sold' ? (djCreateKind === 'album' ? 'Nombre del álbum' : 'Nombre de la carpeta') : 'Nombre de la playlist'}
               className="w-full bg-[#222] rounded-lg px-4 py-3 border border-gray-700 focus:border-xtreme-green outline-none mb-3"
             />
-            {uploadTarget === 'dj_sold' && (
+            {uploadTarget === 'dj_sold' && djCreateKind === 'carpeta' && (
               <div className="flex items-center justify-between gap-3 mb-3 theme-soft rounded-xl px-3 py-2 border border-gray-800">
                 <span className="text-sm font-semibold text-gray-200">{djPlaylistVisibility === 'PUBLIC' ? 'Pública' : 'Privada'}</span>
                 <label className="relative inline-flex items-center cursor-pointer">
@@ -5034,18 +5553,52 @@ export default function Library() {
                 </label>
               </div>
             )}
-            {(uploadTarget !== 'dj_sold' || djCreateSource === 'upload') && (
+            {uploadTarget === 'dj_sold' && djCreateKind === 'carpeta' && (
+              <div className="mb-4">
+                <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Imagen de la carpeta (opcional)</label>
+                <div className="mt-2 flex items-center gap-3">
+                  <div className="w-16 h-16 rounded-lg overflow-hidden theme-soft border border-gray-800 flex items-center justify-center shrink-0">
+                    {albumCoverPreview ? (
+                      <img src={albumCoverPreview} alt="Portada de la carpeta" className="w-full h-full object-cover" />
+                    ) : (
+                      <Icon name="album" className="text-xtreme-green text-2xl" />
+                    )}
+                  </div>
+                  <label className="px-3 py-2 rounded-lg theme-soft border border-gray-800 text-sm cursor-pointer">
+                    {albumCoverPreview ? 'Cambiar imagen' : 'Elegir imagen'}
+                    <input
+                      type="file"
+                      accept="image/*"
+                      className="hidden"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0] || null
+                        setAlbumCoverFile(file)
+                        setAlbumCoverPreview(file ? URL.createObjectURL(file) : '')
+                      }}
+                    />
+                  </label>
+                  {albumCoverPreview && (
+                    <button
+                      type="button"
+                      onClick={() => { setAlbumCoverFile(null); setAlbumCoverPreview('') }}
+                      className="text-gray-500 text-sm"
+                    >
+                      Quitar
+                    </button>
+                  )}
+                </div>
+                <p className="text-[11px] text-gray-500 mt-2">Si no eliges una, se usará una por defecto. Las pistas se agregan dentro de la carpeta.</p>
+              </div>
+            )}
+            {uploadTarget !== 'dj_sold' && (
               <>
                 <input
                   type="file"
-                  accept={uploadTarget === 'dj_sold' ? '.mp3,audio/mpeg' : '.mp3,.mp4,audio/mpeg,audio/mp4,video/mp4'}
+                  accept=".mp3,.mp4,audio/mpeg,audio/mp4,video/mp4"
                   multiple
                   onChange={(e) =>
                     setUploadFiles((prev) => {
-                      const incoming = Array.from(e.target.files || []).filter((file) => {
-                        if (uploadTarget !== 'dj_sold') return true
-                        return file.name.toLowerCase().endsWith('.mp3') || file.type === 'audio/mpeg'
-                      })
+                      const incoming = Array.from(e.target.files || [])
                       const byName = new Map<string, File>()
                         ;[...prev, ...incoming].forEach((file) => byName.set(`${file.name}:${file.size}:${file.lastModified}`, file))
                       return Array.from(byName.values())
@@ -5054,21 +5607,8 @@ export default function Library() {
                   className="w-full text-sm text-gray-300 mb-4"
                 />
                 <p className="text-xs text-gray-500 mb-4">
-                  {uploadFiles.length} archivos seleccionados.
-                  {uploadTarget === 'dj_sold'
-                    ? ' Se subiran directamente a Mis pistas.'
-                    : ' Se guardaran local y luego podras sincronizar.'}
+                  {uploadFiles.length} archivos seleccionados. Se guardarán local y luego podrás sincronizar.
                 </p>
-                {uploadTarget === 'dj_sold' && uploadFiles.length > 0 && (
-                  <div className="mb-4 max-h-36 overflow-y-auto no-scrollbar space-y-2 rounded-lg border border-gray-800 p-2">
-                    {uploadFiles.map((file) => (
-                      <div key={`${file.name}:${file.size}:${file.lastModified}`} className="theme-soft rounded-lg px-3 py-2">
-                        <p className="text-sm text-white truncate">{file.name}</p>
-                        <p className="text-xs text-gray-400">{(file.size / (1024 * 1024)).toFixed(2)} MB</p>
-                      </div>
-                    ))}
-                  </div>
-                )}
               </>
             )}
             <div className="sticky bottom-0 pt-3 pb-1 bg-[color:var(--bg-elevated)]/88 backdrop-blur-sm rounded-xl">
@@ -5080,9 +5620,9 @@ export default function Library() {
                 {uploadSubmitting ? (
                   <span className="inline-flex items-center justify-center gap-2">
                     <Icon name="autorenew" className="animate-spin text-[18px]" />
-                    <span>Subiendo...</span>
+                    <span>{uploadTarget === 'dj_sold' ? (djCreateKind === 'album' ? 'Creando álbum...' : 'Creando carpeta...') : 'Subiendo...'}</span>
                   </span>
-                ) : uploadTarget === 'dj_sold' ? 'Crear Pista' : 'Guardar localmente'}
+                ) : uploadTarget === 'dj_sold' ? (djCreateKind === 'album' ? 'Crear Álbum' : 'Crear Carpeta') : 'Guardar localmente'}
               </button>
             </div>
           </div>
@@ -5181,25 +5721,6 @@ export default function Library() {
                   checked={promotionEditor.propagate}
                   onChange={(e) => setPromotionEditor((prev) => (prev ? { ...prev, propagate: e.target.checked } : prev))}
                   className="accent-xtreme-green w-4 h-4"
-                />
-              </label>
-              <label className="block rounded-xl border border-white/10 px-3 py-2.5 theme-soft">
-                <span className="text-sm font-semibold">Precio en $</span>
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  value={promotionEditor.priceNow}
-                  onChange={(e) =>
-                    setPromotionEditor((prev) =>
-                      prev ? { ...prev, priceNow: normalizePromotionPriceInput(e.target.value) } : prev
-                    )
-                  }
-                  onBlur={() =>
-                    setPromotionEditor((prev) =>
-                      prev ? { ...prev, priceNow: formatPromotionPrice(prev.priceNow) } : prev
-                    )
-                  }
-                  className="w-full mt-2 bg-[#222] rounded-lg px-3 py-2.5 border border-gray-700 focus:border-xtreme-green outline-none"
                 />
               </label>
               {promotionEditor.mode === 'edit' && (
@@ -5337,7 +5858,7 @@ export default function Library() {
 
       {shareTarget && (
         <div
-          className="fixed inset-0 z-[220] flex flex-col justify-end"
+          className="fixed inset-0 z-[41] flex flex-col justify-end"
           onTouchStart={(event) => {
             const touch = event.touches[0]
             if (!touch) return
@@ -5355,7 +5876,7 @@ export default function Library() {
           }}
         >
           <div
-            className="absolute inset-0 bg-black/70"
+            className="absolute inset-0 bg-black/40"
             onClick={() => {
               setShareTarget(null)
               setShareUserQuery('')
@@ -5508,19 +6029,55 @@ export default function Library() {
         </div>
       )}
 
+      {playlistPickerSheet}
+
       {toast && (
-        <div className="fixed bottom-28 left-1/2 -translate-x-1/2 theme-soft text-white text-sm font-semibold px-5 py-2.5 rounded-full shadow-xl z-[70] fade-in-up">
+        <div className="fixed bottom-36 left-1/2 -translate-x-1/2 theme-soft text-white text-sm font-semibold px-5 py-2.5 rounded-full shadow-xl z-[70] fade-in-up">
           {appendTarget && appendProgress > 0 && appendProgress < 100
             ? `${toast} (${appendProgress}%)`
             : toast}
         </div>
       )}
 
-      {appendTarget && appendProgress > 0 && appendProgress < 100 && (
-        <div className="fixed bottom-40 left-1/2 -translate-x-1/2 bg-[#141414] border border-gray-700 text-white text-xs font-semibold px-4 py-2 rounded-full shadow-xl z-[70]">
-          Subiendo canciones... {appendProgress}%
+      {appendingOverlay}
+
+      {propagatePrompt && (
+        <div className="fixed inset-0 z-[180] flex items-center justify-center p-6">
+          <div className="absolute inset-0 bg-black/60" onClick={() => !propagating && setPropagatePrompt(null)} />
+          <div className="relative theme-modal-panel rounded-2xl p-5 w-full max-w-sm">
+            <h3 className="font-bold text-lg mb-1">Propagar carpeta</h3>
+            <p className="text-sm theme-text-secondary mb-4">
+              "{propagatePrompt.name}" ahora es pública. ¿Deseas enviarla a todos los usuarios?
+            </p>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={() => setPropagatePrompt(null)}
+                disabled={propagating}
+                className="flex-1 py-2.5 rounded-xl text-sm font-bold theme-soft theme-pressable disabled:opacity-60"
+              >
+                No, solo pública
+              </button>
+              <button
+                onClick={() => void confirmPropagate()}
+                disabled={propagating}
+                className="flex-1 py-2.5 rounded-xl text-sm font-bold bg-xtreme-green text-black disabled:opacity-60"
+              >
+                {propagating ? 'Enviando...' : 'Sí, enviar a todos'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
+      {/* Hidden file input also in the main return so "Subir canciones" works from
+          the album window overlay (not only from the collection view). */}
+      <input
+        ref={appendInputRef}
+        type="file"
+        accept=".mp3,.mp4,audio/mpeg,audio/mp4,video/mp4"
+        multiple
+        className="hidden"
+        onChange={(e) => void onAppendFilesSelected(e.target.files)}
+      />
 
       <BpmEditorSheet
         open={!!bpmEditor}

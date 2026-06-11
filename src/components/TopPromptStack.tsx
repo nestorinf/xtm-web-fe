@@ -8,6 +8,7 @@ export type TopPromptItem = {
   tone?: 'info' | 'success' | 'warning'
   actionLabel?: string
   onClick?: () => void
+  onDismiss?: () => void
   right?: ReactNode
 }
 
@@ -45,30 +46,41 @@ export default function TopPromptStack({ prompts }: { prompts: TopPromptItem[] }
                 <p className="text-[11px] theme-text-muted truncate">{prompt.description}</p>
               )}
             </div>
-            {prompt.right || <Icon name="chevron_right" className="text-[20px] theme-text-muted" />}
+            {prompt.right || (!prompt.onDismiss && <Icon name="chevron_right" className="text-[20px] theme-text-muted" />)}
           </div>
         )
 
+        const dismissBtn = prompt.onDismiss ? (
+          <button
+            type="button"
+            onClick={(e) => { e.stopPropagation(); prompt.onDismiss?.() }}
+            className="absolute top-1.5 right-1.5 w-7 h-7 rounded-full theme-soft flex items-center justify-center"
+            aria-label="Cerrar"
+          >
+            <Icon name="close" className="text-[16px]" />
+          </button>
+        ) : null
+
         if (!prompt.onClick) {
           return (
-            <div
-              key={prompt.id}
-              className="rounded-2xl liquid-glass-strong border border-white/10 px-3 py-2.5 text-left"
-            >
-              {content}
+            <div key={prompt.id} className="relative rounded-2xl liquid-glass-strong border border-white/10 px-3 py-2.5 text-left">
+              {dismissBtn}
+              <div className={prompt.onDismiss ? 'pr-8' : ''}>{content}</div>
             </div>
           )
         }
 
         return (
-          <button
-            key={prompt.id}
-            type="button"
-            onClick={prompt.onClick}
-            className="w-full rounded-2xl liquid-glass-strong border border-white/10 px-3 py-2.5 text-left transition-all duration-200 ease-out active:scale-[0.985]"
-          >
-            {content}
-          </button>
+          <div key={prompt.id} className="relative">
+            <button
+              type="button"
+              onClick={prompt.onClick}
+              className="w-full rounded-2xl liquid-glass-strong border border-white/10 px-3 py-2.5 text-left transition-all duration-200 ease-out active:scale-[0.985]"
+            >
+              <div className={prompt.onDismiss ? 'pr-8' : ''}>{content}</div>
+            </button>
+            {dismissBtn}
+          </div>
         )
       })}
     </div>

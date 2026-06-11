@@ -286,7 +286,7 @@ export default function DjPromotions() {
       </div>
 
       {toast && (
-        <div className="fixed bottom-28 left-1/2 -translate-x-1/2 bg-[#282828] text-white text-sm font-semibold px-5 py-2.5 rounded-full shadow-xl z-[120] fade-in-up">
+        <div className="fixed bottom-36 left-1/2 -translate-x-1/2 bg-[#282828] text-white text-sm font-semibold px-5 py-2.5 rounded-full shadow-xl z-[120] fade-in-up">
           {toast}
         </div>
       )}

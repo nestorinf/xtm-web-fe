@@ -629,7 +629,7 @@ const setNowPlayingMetadata = (track: Track | null) => {
     safeSetHandler('seekbackward', null)
     safeSetHandler('seekforward', null)
     safeSetHandler('seekto', null)
-    safeSetHandler('play', async () => {
+    const resumeViaMediaSession = async () => {
       const active = getActive()
       const now = Date.now()
       if (isIOSDevice() && now < iosMediaSessionActionLockUntilMs) {
@@ -663,11 +663,20 @@ const setNowPlayingMetadata = (track: Track | null) => {
         getStore().setBuffering(false)
         setMediaSessionPlaybackState(false)
       }
-    })
+    }
+    safeSetHandler('play', resumeViaMediaSession)
     safeSetHandler('pause', () => {
       const active = getActive()
       const now = Date.now()
       if (isIOSDevice() && now < iosMediaSessionActionLockUntilMs) return
+      // iOS lockscreen can show a stale "pause" button while the music is actually
+      // paused (the keep-alive element makes iOS believe the app is playing). A
+      // "pause" action on already-paused music can only come from that stale button,
+      // and the user's intent is to RESUME — honor it so one tap always works.
+      if (isIOSDevice() && active.paused && !getStore().isPlaying) {
+        void resumeViaMediaSession()
+        return
+      }
       if (isIOSDevice()) iosMediaSessionActionLockUntilMs = now + 450
       stopMix()
       if (isIOSDevice()) {
@@ -731,6 +740,7 @@ interface PlayerState {
   play: (track: Track, newQueue?: Track[]) => void
   playContinuous: (track: Track, newQueue: Track[], crossfadeSec?: number, startOffsetSec?: number, autoPlay?: boolean) => void
   syncQueueOrder: (orderedTracks: Track[]) => void
+  syncQueueTracks: (tracks: Track[]) => void
   togglePlay: () => void
   seek: (time: number) => void
   next: () => void
@@ -760,6 +770,98 @@ const resolvePlayerAudioElement = (id: string) => {
 
 export const audioA = resolvePlayerAudioElement('xtm-player-audio-a')
 export const audioB = resolvePlayerAudioElement('xtm-player-audio-b')
+
+// ─── iOS PWA pause keep-alive ────────────────────────────
+// When a standalone PWA pauses audio while the screen is locked, iOS suspends the
+// app and RELEASES its audio session within seconds. A later lockscreen play (or
+// next/prev) then runs, currentTime advances, but the output is routed to silence —
+// nothing done to the element (fresh src, load(), seeks) can bring it back because
+// the dead thing is the app's audio session, not the element.
+//
+// Only a real, audibly-playing <audio> ELEMENT keeps a locked iOS PWA alive — a
+// WebAudio-only keeper gets suspended with the app and iOS then jettisons the page
+// (the lockscreen entry disappears and the player dies). The cost of the element
+// keeper is that iOS derives the lockscreen button from element activity; we
+// counter that with (a) re-binding metadata + paused state the moment the keeper
+// starts playing (event-driven — timers don't run reliably while locked), and
+// (b) treating a "pause" action that arrives while already paused as "play".
+let silentKeeperAudio: HTMLAudioElement | null = null
+let silentKeeperUrl: string | null = null
+let silentKeeperStopTimer: ReturnType<typeof setTimeout> | null = null
+const SILENT_KEEPER_MAX_MS = 15 * 60 * 1000 // battery safety: give up after 15 min paused
+
+const buildSilenceWavUrl = () => {
+  if (silentKeeperUrl) return silentKeeperUrl
+  // 1s of 16-bit mono silence @ 8kHz (~16KB) — enough for a seamless loop.
+  const sampleRate = 8000
+  const samples = sampleRate
+  const buffer = new ArrayBuffer(44 + samples * 2)
+  const view = new DataView(buffer)
+  const writeStr = (offset: number, text: string) => {
+    for (let i = 0; i < text.length; i += 1) view.setUint8(offset + i, text.charCodeAt(i))
+  }
+  writeStr(0, 'RIFF')
+  view.setUint32(4, 36 + samples * 2, true)
+  writeStr(8, 'WAVE')
+  writeStr(12, 'fmt ')
+  view.setUint32(16, 16, true)
+  view.setUint16(20, 1, true) // PCM
+  view.setUint16(22, 1, true) // mono
+  view.setUint32(24, sampleRate, true)
+  view.setUint32(28, sampleRate * 2, true)
+  view.setUint16(32, 2, true)
+  view.setUint16(34, 16, true)
+  writeStr(36, 'data')
+  view.setUint32(40, samples * 2, true)
+  silentKeeperUrl = URL.createObjectURL(new Blob([buffer], { type: 'audio/wav' }))
+  return silentKeeperUrl
+}
+
+const stopSilentKeeper = () => {
+  if (silentKeeperStopTimer) {
+    clearTimeout(silentKeeperStopTimer)
+    silentKeeperStopTimer = null
+  }
+  if (silentKeeperAudio && !silentKeeperAudio.paused) {
+    try {
+      silentKeeperAudio.pause()
+    } catch {}
+  }
+}
+
+const startSilentKeeper = () => {
+  if (!isIOSDevice() || typeof document === 'undefined') return
+  try {
+    if (!silentKeeperAudio) {
+      silentKeeperAudio = resolvePlayerAudioElement('xtm-player-audio-keepalive')
+      silentKeeperAudio.loop = true
+      silentKeeperAudio.preload = 'auto'
+      ;(silentKeeperAudio as HTMLAudioElement & { playsInline?: boolean }).playsInline = true
+      silentKeeperAudio.src = buildSilenceWavUrl()
+      // The keeper hijacks iOS's Now Playing the moment it starts (element activity
+      // wins over mediaSession.playbackState). Rebind the real track + paused state
+      // right then. Event-driven on purpose: timers are frozen while locked, but
+      // this event fires because audio IS playing.
+      silentKeeperAudio.addEventListener('playing', () => {
+        const store = getStore?.()
+        if (store?.currentTrack) setNowPlayingMetadata(store.currentTrack)
+        setMediaSessionPlaybackState(!!store?.isPlaying)
+      })
+    }
+    silentKeeperAudio.volume = 0.001
+    // Must start INSIDE the pause gesture, while the audio session is still alive.
+    void silentKeeperAudio.play().catch(() => {})
+    if (silentKeeperStopTimer) clearTimeout(silentKeeperStopTimer)
+    silentKeeperStopTimer = setTimeout(stopSilentKeeper, SILENT_KEEPER_MAX_MS)
+  } catch {}
+}
+
+// Whenever a real engine is audibly playing again the keeper has done its job —
+// stop it so only the music holds the audio session.
+if (typeof document !== 'undefined') {
+  audioA.addEventListener('playing', stopSilentKeeper)
+  audioB.addEventListener('playing', stopSilentKeeper)
+}
 
 let activeEngine: 'A' | 'B' = 'A'
 let isMixing = false
@@ -1035,6 +1137,10 @@ const markIOSPauseRequested = (audio: HTMLAudioElement) => {
   iosResumeGuardUntilMs = 0
   iosBackgroundResumeKickPending = false
   iosPausedAtSec = Number.isFinite(audio.currentTime) ? audio.currentTime : null
+  // Keep the app's audio session alive across the pause (see startSilentKeeper):
+  // without this, iOS releases the session while locked and every later resume
+  // (play/next/prev) runs silently.
+  startSilentKeeper()
 }
 
 const initAudioGraph = async () => {
@@ -2093,6 +2199,44 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
       }
     },
 
+    // Like syncQueueOrder, but tolerates a DIFFERENT-sized list: a track added to
+    // (or removed from) the collection that's currently playing. Re-bakes the
+    // continuous timeline from the current track at its current position so a newly
+    // added song flows into the crossfade and plays next — no page refresh needed.
+    syncQueueTracks: (tracks) => {
+      const state = get()
+      const current = state.currentTrack
+      if (!current || !Array.isArray(tracks) || !tracks.length) return
+
+      const newKeys = new Set(tracks.map(getTrackIdentity))
+      // The current track must still be present, otherwise it's not this collection.
+      if (!newKeys.has(getTrackIdentity(current))) return
+
+      // Only act when `tracks` is the SAME collection that's playing — a superset
+      // (append), subset (removal) or reordering of the current queue. This prevents
+      // a change to a different collection from disturbing playback.
+      const queueKeys = new Set(state.queue.map(getTrackIdentity))
+      const currentSubsetOfNew = state.queue.every((t) => newKeys.has(getTrackIdentity(t)))
+      const newSubsetOfCurrent = tracks.every((t) => queueKeys.has(getTrackIdentity(t)))
+      if (!currentSubsetOfNew && !newSubsetOfCurrent) return
+
+      // No-op if nothing actually changed (same length + same order).
+      if (
+        tracks.length === state.queue.length &&
+        tracks.every((t, i) => getTrackIdentity(t) === getTrackIdentity(state.queue[i]))
+      ) return
+
+      const q = tracks.map((item) => withStoredTrackBpm(item))
+      const newIndex = q.findIndex((item) => getTrackIdentity(item) === getTrackIdentity(current))
+      if (newIndex < 0) return
+
+      set({ queue: q, queueIndex: newIndex })
+
+      if (continuousPlayback && state.crossfadeSec > 0) {
+        get().playContinuous(current, q, state.crossfadeSec, state.progress || 0, state.isPlaying)
+      }
+    },
+
     play: (track, newQueue) => {
       if (track?.canPlay === false) return
       clearContinuousSeekTimer()
@@ -2458,6 +2602,7 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
       clearContinuousSeekTimer()
       continuousSeekTargetSec = null
       stopMix()
+      stopSilentKeeper()
       continuousPlayback = null
       continuousBlob = null
       resetContinuousNextRender()

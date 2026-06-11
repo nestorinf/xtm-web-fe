@@ -129,19 +129,23 @@ export default function ChangePassword() {
               </div>
             </div>
           ))}
-          <div>
-            <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Código MFA (si está activo)</label>
-            <input
-              type="text"
-              value={mfaCode}
-              onChange={(e) => setMfaCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-              placeholder="123456"
-              disabled={isPendingDjApproval}
-              inputMode="numeric"
-              maxLength={6}
-              className="w-full mt-1 bg-[#1a1a1a] border border-gray-800 rounded-xl px-4 py-3 text-white text-sm outline-none focus:border-xtreme-green transition-colors tracking-[0.4em]"
-            />
-          </div>
+          {/* MFA is only set up AFTER the first login (in settings). A first-time user
+              hasn't enabled it yet, so don't ask for a code here. */}
+          {user?.mfaEnabled && (
+            <div>
+              <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Código MFA</label>
+              <input
+                type="text"
+                value={mfaCode}
+                onChange={(e) => setMfaCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                placeholder="123456"
+                disabled={isPendingDjApproval}
+                inputMode="numeric"
+                maxLength={6}
+                className="w-full mt-1 bg-[#1a1a1a] border border-gray-800 rounded-xl px-4 py-3 text-white text-sm outline-none focus:border-xtreme-green transition-colors tracking-[0.4em]"
+              />
+            </div>
+          )}
           {error && <p className="text-red-400 text-sm">{error}</p>}
           <button type="submit" disabled={loading || isPendingDjApproval}
             className="w-full bg-xtreme-green text-black font-bold py-3.5 rounded-xl flex items-center justify-center disabled:opacity-50 mt-2">

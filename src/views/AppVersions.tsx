@@ -162,7 +162,7 @@ export default function AppVersions() {
       </div>
 
       {msg && (
-        <div className="fixed bottom-24 left-1/2 -translate-x-1/2 theme-soft text-white text-sm font-semibold px-4 py-2 rounded-full shadow-xl z-[80]">
+        <div className="fixed bottom-32 left-1/2 -translate-x-1/2 theme-soft text-white text-sm font-semibold px-4 py-2 rounded-full shadow-xl z-[80]">
           {msg}
         </div>
       )}

@@ -51,6 +51,7 @@ export default function Search() {
   const [results, setResults] = useState<Track[]>([])
   const [loading, setLoading] = useState(false)
   const [hasSearched, setHasSearched] = useState(false)
+  const [browseAll, setBrowseAll] = useState(false) // XTM "explore everything" mode
   const lastSearched = useRef('')
   const [recentSearches, setRecentSearches] = useState<string[]>(() => {
     try { return JSON.parse(localStorage.getItem('xtreme-recent') || '[]') } catch { return [] }
@@ -155,6 +156,7 @@ export default function Search() {
 
     if (!isLoadMore) {
       setHasSearched(true)
+      setBrowseAll(false) // a real search exits "explore everything" mode
       setResults([])
       setSearchPage(0)
     }
@@ -214,6 +216,45 @@ export default function Search() {
     }
   }
 
+  // Browse the whole XTM catalog (no search term). Reuses the results list/rows.
+  const loadXtmAll = async (reset: boolean) => {
+    if (loading || loadingMore) return
+    const nextPage = reset ? 0 : searchPage + 1
+    if (reset) {
+      setSearchSource('xtm')
+      setQuery('')
+      lastSearched.current = ''
+      setBrowseAll(true)
+      setHasSearched(true)
+      setResults([])
+      setSearchPage(0)
+      setLoading(true)
+    } else {
+      setLoadingMore(true)
+    }
+    try {
+      const items = await fetchSearchResults('all', 'xtm', nextPage)
+      if (reset) {
+        setResults(items)
+      } else {
+        const existingKeys = new Set(results.map(getTrackKey))
+        const newItems = items.filter((track) => !existingKeys.has(getTrackKey(track)))
+        if (newItems.length === 0) {
+          showToast('No hay más canciones en XTM')
+          return
+        }
+        setResults((prev) => mergeUniqueTracks(prev, newItems))
+        setSearchPage(nextPage)
+      }
+    } catch (err) {
+      console.error(err)
+      showToast('No se pudo cargar el catálogo de XTM')
+    } finally {
+      setLoading(false)
+      setLoadingMore(false)
+    }
+  }
+
   // Live search debounce
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -228,6 +269,7 @@ export default function Search() {
     setQuery('')
     setResults([])
     setHasSearched(false)
+    setBrowseAll(false)
     setSearchPage(0)
     lastSearched.current = ''
   }
@@ -235,6 +277,7 @@ export default function Search() {
   const selectSource = (source: SearchSource) => {
     if (source === searchSource) return
     setSearchSource(source)
+    setBrowseAll(false)
     const term = query.trim()
     if (!term) return
     // Re-run the current query against the chosen source immediately.
@@ -497,11 +540,13 @@ export default function Search() {
 
             <div className="px-2 py-4">
               <button
-                onClick={() => handleSearch(query, true)}
-                disabled={loading || loadingMore || !query.trim()}
+                onClick={() => (browseAll ? loadXtmAll(false) : handleSearch(query, true))}
+                disabled={loading || loadingMore || (!browseAll && !query.trim())}
                 className="w-full py-2.5 rounded-lg bg-[#1c2535] text-xtreme-blue font-semibold text-sm hover:bg-[#243149] disabled:opacity-40"
               >
-                {loadingMore ? 'Buscando más canciones...' : 'Ver más resultados'}
+                {loadingMore
+                  ? (browseAll ? 'Cargando más de XTM...' : 'Buscando más canciones...')
+                  : (browseAll ? 'Ver más de XTM' : 'Ver más resultados')}
               </button>
             </div>
 
@@ -522,6 +567,21 @@ export default function Search() {
           className="px-4 mt-2 overflow-y-auto no-scrollbar"
           style={{ maxHeight: hasMiniPlayer ? 'calc(100dvh - 300px)' : 'calc(100dvh - 230px)' }}
         >
+          {searchSource === 'xtm' && (
+            <button
+              onClick={() => void loadXtmAll(true)}
+              className="w-full mb-4 flex items-center gap-3 p-3.5 rounded-2xl theme-surface border shadow-[var(--press-shadow-soft)] text-left theme-pressable"
+            >
+              <div className="w-11 h-11 rounded-xl bg-xtreme-green/15 text-xtreme-green flex items-center justify-center shrink-0">
+                <Icon name="library_music" className="text-2xl" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <p className="font-bold text-[15px]">Explorar todo XTM</p>
+                <p className="text-xs theme-text-muted truncate">Ver todo el catálogo disponible en XTM</p>
+              </div>
+              <Icon name="chevron_right" className="theme-text-muted text-xl" />
+            </button>
+          )}
           {recentSearches.length > 0 ? (
             <>
               <div className="flex items-center justify-between mb-3">
@@ -805,7 +865,7 @@ export default function Search() {
       </div>
 
       {toast && (
-        <div className="fixed bottom-28 left-1/2 -translate-x-1/2 bg-[#282828] text-white text-sm font-semibold px-5 py-2.5 rounded-full shadow-xl z-50 fade-in-up">
+        <div className="fixed bottom-36 left-1/2 -translate-x-1/2 bg-[#282828] text-white text-sm font-semibold px-5 py-2.5 rounded-full shadow-xl z-50 fade-in-up">
           {toast}
         </div>
       )}

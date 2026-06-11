@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
 import { useAuthStore } from './authStore'
+import { usePlayerStore } from './playerStore'
 import { getApiUrl, getNotificationApiUrl } from '../config'
 import { getEffectiveTrackBpm } from '../utils/bpmStore'
 
@@ -75,6 +76,7 @@ export interface DjSoldPlaylist {
   isPublic?: boolean
   isPinned?: boolean
   pinnedAt?: string
+  coverUrl?: string
   djUser?: UserSummary
   tracks: Track[]
 }
@@ -86,6 +88,7 @@ export interface DjSharedPlaylist {
   status: 'PENDING' | 'APPROVED' | 'REJECTED'
   canPlay: boolean
   warning?: string | null
+  albumName?: string
   djUser: UserSummary
   toUser: UserSummary
   tracks: Track[]
@@ -156,6 +159,88 @@ export interface PromotionSaleItem {
   }
 }
 
+const resolveBackendAssetUrl = (value: unknown) => {
+  const raw = String(value || '').trim()
+  if (!raw) return ''
+  if (/^https?:\/\//i.test(raw) || raw.startsWith('data:') || raw.startsWith('blob:')) return raw
+  return getApiUrl(raw)
+}
+
+const normalizeDjSoldTrackUrl = (value: unknown) => {
+  const raw = String(value || '').trim()
+  if (!raw || raw.includes('/dj-sold-tracks/')) return ''
+  return raw
+}
+
+const mapDjSoldTrackFromApi = (track: any): Track => ({
+  ...track,
+  id: String(track?.id || ''),
+  trackId: track?.trackId ? String(track.trackId) : undefined,
+  title: String(track?.title || ''),
+  channel: String(track?.channel || 'Pista en venta'),
+  thumbnail: String(track?.thumbnail || ''),
+  url: normalizeDjSoldTrackUrl(track?.url),
+  durationRaw: String(track?.durationRaw || ''),
+  fileName: track?.fileName ? String(track.fileName) : undefined,
+  order: Number(track?.order || 0),
+})
+
+const mapDjSoldPlaylistFromApi = (item: any): DjSoldPlaylist => ({
+  ...item,
+  id: String(item?.id || ''),
+  name: String(item?.name || ''),
+  coverUrl: resolveBackendAssetUrl(item?.coverUrl),
+  tracks: Array.isArray(item?.tracks) ? item.tracks.map(mapDjSoldTrackFromApi) : [],
+})
+
+export interface DjAlbum {
+  id: string
+  name: string
+  cover?: string
+  playlistIds: string[]
+}
+
+// The instructor groups shared carpetas by album name. The backend may expose it
+// under several shapes; read all known ones so grouping works regardless.
+const extractAlbumName = (item: any): string => {
+  const candidates = [
+    item?.albumName,
+    item?.album_name,
+    item?.album?.name,
+    item?.playlist?.albumName,
+    item?.playlist?.album_name,
+    item?.playlist?.album?.name,
+    item?.djSoldPlaylist?.album?.name,
+  ]
+  for (const c of candidates) {
+    const v = String(c || '').trim()
+    if (v) return v
+  }
+  return ''
+}
+
+const mapDjSharedFromApi = (item: any): DjSharedPlaylist => ({
+  ...item,
+  id: String(item?.id || ''),
+  albumName: extractAlbumName(item) || undefined,
+})
+
+const mapDjAlbumFromApi = (item: any): DjAlbum => {
+  const fromPlaylists = Array.isArray(item?.playlists)
+    ? item.playlists.map((p: any) => String(p?.id ?? p ?? ''))
+    : []
+  const fromIds = Array.isArray(item?.playlistIds)
+    ? item.playlistIds.map((x: any) => String(x ?? ''))
+    : []
+  const playlistIds = Array.from(new Set([...fromPlaylists, ...fromIds].filter(Boolean)))
+  return {
+    id: String(item?.id || ''),
+    name: String(item?.name || ''),
+    cover: resolveBackendAssetUrl(item?.coverUrl) || undefined,
+    playlistIds,
+  }
+}
+
 export interface Playlist {
   id: string
   name: string
@@ -178,6 +263,7 @@ interface LibraryState {
   uploadedPlaylists: UploadedPlaylist[]
   uploadDrafts: UploadDraft[]
   djSoldPlaylists: DjSoldPlaylist[]
+  djAlbums: DjAlbum[]
   djSharedPlaylists: DjSharedPlaylist[]
   activePromotions: TrackPromotionItem[]
   myPromotions: TrackPromotionItem[]
@@ -200,6 +286,12 @@ interface LibraryState {
   removeSharedPlaylist: (shareId: string) => Promise<void>
   fetchUploadedPlaylists: () => Promise<void>
   fetchDjSoldPlaylists: () => Promise<void>
+  fetchDjAlbums: () => Promise<void>
+  createDjAlbum: (name: string) => Promise<string>
+  renameDjAlbum: (albumId: string, name: string) => Promise<void>
+  deleteDjAlbum: (albumId: string) => Promise<void>
+  assignPlaylistToAlbum: (albumId: string, playlistId: string) => Promise<void>
+  removePlaylistFromAlbum: (albumId: string, playlistId: string) => Promise<void>
   fetchDjSharedPlaylists: () => Promise<void>
   removeDjSharedPlaylist: (shareId: string) => Promise<void>
   fetchActivePromotions: () => Promise<void>
@@ -230,7 +322,7 @@ interface LibraryState {
   releasePromotionPurchase: (purchaseId: string) => Promise<void>
   rejectPromotionPurchase: (purchaseId: string) => Promise<void>
   createDjSoldPlaylist: (name: string, files: File[], onProgress?: (percent: number) => void) => Promise<void>
-  createEmptyDjSoldPlaylist: (name: string, isPublic?: boolean) => Promise<string>
+  createEmptyDjSoldPlaylist: (name: string, isPublic?: boolean, coverFile?: File | null) => Promise<string>
   renameDjSoldPlaylist: (playlistId: string, name: string) => Promise<void>
   createDjSoldPlaylistFromLibrary: (
     name: string,
@@ -247,8 +339,9 @@ interface LibraryState {
   deleteDjSoldPlaylist: (playlistId: string) => Promise<void>
   deleteDjSoldTrack: (playlistId: string, trackId: string) => Promise<void>
   reorderDjSoldTracks: (playlistId: string, trackIds: string[]) => Promise<void>
-  shareDjSoldPlaylist: (playlistId: string, toUserIds: string[]) => Promise<void>
+  shareDjSoldPlaylist: (playlistId: string, toUserIds: string[], albumName?: string) => Promise<void>
   broadcastDjSoldPlaylistPublic: (playlistId: string) => Promise<number>
+  setDjSoldVisibility: (playlistId: string, isPublic: boolean) => Promise<void>
   approveDjSoldShare: (shareId: string, action: 'approve' | 'reject') => Promise<void>
   setUploadedPlaylistPinned: (uploadedPlaylistId: string, isPinned: boolean) => Promise<void>
   toggleLike: (track: Track) => Promise<void>
@@ -526,6 +619,7 @@ export const useLibraryStore = create<LibraryState>()(
   uploadedPlaylists: [],
   uploadDrafts: [],
   djSoldPlaylists: [],
+  djAlbums: [],
   djSharedPlaylists: [],
   activePromotions: [],
   myPromotions: [],
@@ -558,7 +652,10 @@ export const useLibraryStore = create<LibraryState>()(
         playlists: sortPinnedFirst(withPersistBucketPlaylists(plData.data || [])),
         uploadedPlaylists: sortPinnedFirst(uploadedData.data || []),
       })
-      if (canFetchOwnedDjSoldPlaylists()) await get().fetchDjSoldPlaylists()
+      if (canFetchOwnedDjSoldPlaylists()) {
+        await get().fetchDjSoldPlaylists()
+        await get().fetchDjAlbums()
+      }
       if (useAuthStore.getState().hasScope('dj_sale:read')) await get().fetchDjSharedPlaylists()
     } catch (e) {
       console.error('fetchLibrary error', e)
@@ -702,15 +799,117 @@ export const useLibraryStore = create<LibraryState>()(
     const headers = useAuthStore.getState().getHeaders()
     const res = await fetchWithTimeout(getApiUrl('/library/dj-sold/playlists'), { headers })
     const data = await res.json().catch(() => ({}))
-    if (res.ok) set({ djSoldPlaylists: sortPinnedFirst(data.data || []) })
+    if (res.ok) set({ djSoldPlaylists: sortPinnedFirst((data.data || []).map(mapDjSoldPlaylistFromApi)) })
+  },
+
+  fetchDjAlbums: async () => {
+    if (isOfflineMode()) return
+    if (!hasActiveSession()) return
+    if (!canFetchOwnedDjSoldPlaylists()) {
+      set({ djAlbums: [] })
+      return
+    }
+    const headers = useAuthStore.getState().getHeaders()
+    const res = await fetchWithTimeout(getApiUrl('/library/dj-sold/albums'), { headers })
+    const data = await res.json().catch(() => ({}))
+    if (res.ok) set({ djAlbums: (data.data || []).map(mapDjAlbumFromApi) })
+  },
+
+  createDjAlbum: async (name) => {
+    const headers = useAuthStore.getState().getHeaders()
+    const res = await fetch(getApiUrl('/library/dj-sold/albums'), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ name }),
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(data?.error || 'No se pudo crear el álbum')
+    const id = String(data?.id ?? data?.data?.id ?? '')
+    await get().fetchDjAlbums()
+    return id
+  },
+
+  renameDjAlbum: async (albumId, name) => {
+    const next = name.trim()
+    if (!next) return
+    const headers = useAuthStore.getState().getHeaders()
+    const res = await fetch(getApiUrl(`/library/dj-sold/albums/${albumId}`), {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ name: next }),
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(data?.error || 'No se pudo renombrar el álbum')
+    set((s) => ({
+      djAlbums: s.djAlbums.map((a) => (String(a.id) === String(albumId) ? { ...a, name: next } : a)),
+    }))
+  },
+
+  deleteDjAlbum: async (albumId) => {
+    const headers = useAuthStore.getState().getHeaders()
+    const res = await fetch(getApiUrl(`/library/dj-sold/albums/${albumId}`), {
+      method: 'DELETE',
+      headers,
+    })
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}))
+      throw new Error(data?.error || 'No se pudo eliminar el álbum')
+    }
+    set((s) => ({ djAlbums: s.djAlbums.filter((a) => String(a.id) !== String(albumId)) }))
+  },
+
+  assignPlaylistToAlbum: async (albumId, playlistId) => {
+    const headers = useAuthStore.getState().getHeaders()
+    const pid = /^\d+$/.test(String(playlistId)) ? Number(playlistId) : playlistId
+    const res = await fetch(getApiUrl(`/library/dj-sold/albums/${albumId}/playlists`), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ playlistId: pid }),
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(data?.error || 'No se pudo asignar la carpeta al álbum')
+    set((s) => ({
+      djAlbums: s.djAlbums.map((a) =>
+        String(a.id) === String(albumId)
+          ? {
+              ...a,
+              playlistIds: a.playlistIds.map(String).includes(String(playlistId))
+                ? a.playlistIds
+                : [...a.playlistIds, String(playlistId)],
+            }
+          : a
+      ),
+    }))
+  },
+
+  removePlaylistFromAlbum: async (albumId, playlistId) => {
+    const headers = useAuthStore.getState().getHeaders()
+    const res = await fetch(getApiUrl(`/library/dj-sold/albums/${albumId}/playlists/${playlistId}`), {
+      method: 'DELETE',
+      headers,
+    })
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}))
+      throw new Error(data?.error || 'No se pudo quitar la carpeta del álbum')
+    }
+    set((s) => ({
+      djAlbums: s.djAlbums.map((a) =>
+        String(a.id) === String(albumId)
+          ? { ...a, playlistIds: a.playlistIds.filter((id) => String(id) !== String(playlistId)) }
+          : a
+      ),
+    }))
   },
 
   fetchDjSharedPlaylists: async () => {
     if (isOfflineMode()) return
     const headers = useAuthStore.getState().getHeaders()
+    // Single source: the flat list returns full carpetas (tracks for playback) and the
+    // album name per carpeta. mapDjSharedFromApi reads albumName in any shape the
+    // backend uses, so the instructor groups correctly without a second request.
     const res = await fetchWithTimeout(getApiUrl('/library/dj-sold/shared'), { headers })
     const data = await res.json().catch(() => ({}))
-    if (res.ok) set({ djSharedPlaylists: data.data || [] })
+    if (res.ok) set({ djSharedPlaylists: (data.data || []).map(mapDjSharedFromApi) })
   },
 
   removeDjSharedPlaylist: async (shareId) => {
@@ -931,7 +1130,7 @@ export const useLibraryStore = create<LibraryState>()(
     return data.id as string
   },
 
-  createEmptyDjSoldPlaylist: async (name, isPublic = false) => {
+  createEmptyDjSoldPlaylist: async (name, isPublic = false, coverFile = null) => {
     const headers = useAuthStore.getState().getHeaders()
     let res = await fetch(getApiUrl('/library/dj-sold/playlists'), {
       method: 'POST',
@@ -948,10 +1147,34 @@ export const useLibraryStore = create<LibraryState>()(
     }
     const data = await res.json().catch(() => ({}))
     if (!res.ok) throw new Error(data.error || 'No se pudo crear pista vendida')
+    const playlistId = data.id as string
+
+    // Best-effort album cover upload. The backend endpoint is pending; if it isn't
+    // available yet we silently keep the default cover (frontend-only stage).
+    let coverUrl: string | undefined = resolveBackendAssetUrl(data.coverUrl) || undefined
+    if (coverFile && playlistId) {
+      try {
+        const token = useAuthStore.getState().token
+        const form = new FormData()
+        form.append('cover', coverFile)
+        const coverRes = await fetch(getApiUrl(`/library/dj-sold/playlists/${playlistId}/cover`), {
+          method: 'POST',
+          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+          body: form,
+        })
+        if (coverRes.ok) {
+          const coverData = await coverRes.json().catch(() => ({}))
+          if (coverData?.coverUrl) coverUrl = resolveBackendAssetUrl(coverData.coverUrl) || undefined
+        }
+      } catch {
+        // ignore — cover persistence not available yet
+      }
+    }
+
     set((s) => ({
-      djSoldPlaylists: sortPinnedFirst([{ id: data.id, name: data.name, tracks: data.tracks || [] }, ...s.djSoldPlaylists]),
+      djSoldPlaylists: sortPinnedFirst([{ id: playlistId, name: data.name, tracks: data.tracks || [], coverUrl }, ...s.djSoldPlaylists]),
     }))
-    return data.id as string
+    return playlistId
   },
 
   renameDjSoldPlaylist: async (playlistId, name) => {
@@ -982,6 +1205,28 @@ export const useLibraryStore = create<LibraryState>()(
         String(playlist.id) === String(playlistId) ? { ...playlist, name: nextName.slice(0, 120) } : playlist
       ),
     }))
+  },
+
+  setDjSoldVisibility: async (playlistId, isPublic) => {
+    const headers = useAuthStore.getState().getHeaders()
+    // The PATCH endpoint expects the name too, so send the current one alongside.
+    const current = get().djSoldPlaylists.find((p) => String(p.id) === String(playlistId))
+    const name = String(current?.name || '').trim()
+    // Optimistic update
+    set((s) => ({
+      djSoldPlaylists: s.djSoldPlaylists.map((playlist) =>
+        String(playlist.id) === String(playlistId) ? { ...playlist, isPublic } : playlist
+      ),
+    }))
+    const res = await fetch(getApiUrl(`/library/dj-sold/playlists/${playlistId}`), {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ name, isPublic }),
+    })
+    if (!res.ok && res.status !== 404) {
+      const data = await res.json().catch(() => ({}))
+      throw new Error(data?.error || 'No se pudo actualizar la visibilidad de la carpeta')
+    }
   },
 
   createDjSoldPlaylistFromLibrary: async (name, tracks, isPublic = false) => {
@@ -1066,7 +1311,7 @@ export const useLibraryStore = create<LibraryState>()(
     const data = await uploadWithProgress(getApiUrl(`/library/dj-sold/playlists/${playlistId}/tracks`), formData, token, onProgress)
     const tracks = data.tracks || []
     set((s) => ({
-      djSoldPlaylists: s.djSoldPlaylists.map((p) => (p.id === playlistId ? { ...p, tracks: [...p.tracks, ...tracks] } : p)),
+      djSoldPlaylists: s.djSoldPlaylists.map((p) => (String(p.id) === String(playlistId) ? { ...p, tracks: [...p.tracks, ...tracks] } : p)),
     }))
   },
 
@@ -1123,7 +1368,7 @@ export const useLibraryStore = create<LibraryState>()(
     if (!res.ok) throw new Error(data.error || 'No se pudo guardar el orden de la pista')
   },
 
-  shareDjSoldPlaylist: async (playlistId, toUserIds) => {
+  shareDjSoldPlaylist: async (playlistId, toUserIds, albumName) => {
     if (!Array.isArray(toUserIds) || toUserIds.length === 0) {
       throw new Error('Selecciona al menos un usuario')
     }
@@ -1131,7 +1376,9 @@ export const useLibraryStore = create<LibraryState>()(
     const res = await fetch(getApiUrl(`/library/dj-sold/playlists/${playlistId}/share`), {
       method: 'POST',
       headers,
-      body: JSON.stringify({ toUserIds }),
+      // albumName lets the receiving instructor group carpetas under the DJ's real
+      // album name (the DJ knows it from their local album).
+      body: JSON.stringify({ toUserIds, ...(albumName ? { albumName } : {}) }),
     })
     const data = await res.json().catch(() => ({}))
     if (!res.ok) throw new Error(data.error || 'No se pudo compartir pista de DJ')
@@ -1207,6 +1454,9 @@ export const useLibraryStore = create<LibraryState>()(
         set((s) => ({ likedSongs: s.likedSongs.filter((t) => String(t.id) !== targetId && String(t.trackId || '') !== targetId) }))
       }
     }
+    // If "Me gusta" is the collection currently playing, keep the queue in sync so a
+    // newly liked song folds into the crossfade (and unliked ones drop out).
+    usePlayerStore.getState().syncQueueTracks(get().likedSongs)
   },
 
   createPlaylist: async (name, firstTrack, isPublic = false) => {
@@ -1303,6 +1553,10 @@ export const useLibraryStore = create<LibraryState>()(
           : p
       ),
     }))
+    // If this playlist is the one currently playing, fold the new track into the queue
+    // (and re-bake the crossfade) so it plays next without a refresh.
+    const updatedPlaylist = get().playlists.find((p) => String(p.id) === String(playlistId))
+    if (updatedPlaylist) usePlayerStore.getState().syncQueueTracks(updatedPlaylist.tracks)
     await fetch(getApiUrl(`/library/playlists/${playlistId}/tracks`), {
       method: 'POST',
       headers,
@@ -1462,7 +1716,7 @@ export const useLibraryStore = create<LibraryState>()(
     const newTracks = data.tracks || []
     set((s) => ({
       uploadedPlaylists: s.uploadedPlaylists.map((p) =>
-        p.id === uploadedPlaylistId ? { ...p, tracks: [...p.tracks, ...newTracks] } : p
+        String(p.id) === String(uploadedPlaylistId) ? { ...p, tracks: [...p.tracks, ...newTracks] } : p
       ),
     }))
   },
@@ -1542,6 +1796,7 @@ export const useLibraryStore = create<LibraryState>()(
       uploadedPlaylists: [],
       uploadDrafts: [],
       djSoldPlaylists: [],
+      djAlbums: [],
       djSharedPlaylists: [],
       activePromotions: [],
       myPromotions: [],
@@ -1559,6 +1814,7 @@ export const useLibraryStore = create<LibraryState>()(
         playlists: state.playlists,
         uploadedPlaylists: state.uploadedPlaylists,
         djSoldPlaylists: state.djSoldPlaylists,
+        djAlbums: state.djAlbums,
         djSharedPlaylists: state.djSharedPlaylists,
         activePromotions: state.activePromotions,
         myPromotions: state.myPromotions,

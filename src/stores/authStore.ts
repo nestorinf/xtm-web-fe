@@ -62,6 +62,11 @@ const notifyAuthExpired = () => {
   window.dispatchEvent(new CustomEvent('xtm:auth-expired', { detail: { source: 'auth' } }))
 }
 
+// Single-flight: many triggers can ask for a refresh at once (interval, pre-expiry
+// timer, foreground focus/pageshow/visibilitychange, authFetch). They all await the
+// SAME in-flight request instead of firing parallel POSTs.
+let refreshInFlight: Promise<boolean> | null = null
+
 export const decodeJwtPayload = (token: string): Record<string, any> | null => {
   try {
     const payload = token.split('.')[1]
@@ -81,6 +86,19 @@ export const getSessionIdFromToken = (token: string | null) => {
   return typeof payload?.sessionId === 'string' ? payload.sessionId : ''
 }
 
+export const getTokenExpiresAtMs = (token: string | null) => {
+  if (!token) return 0
+  const payload = decodeJwtPayload(token)
+  const exp = Number(payload?.exp || 0)
+  return Number.isFinite(exp) && exp > 0 ? exp * 1000 : 0
+}
+
+export const shouldRefreshTokenSoon = (token: string | null, windowMs = 5 * 60 * 1000) => {
+  const expiresAt = getTokenExpiresAtMs(token)
+  if (!expiresAt) return false
+  return expiresAt - Date.now() <= windowMs
+}
+
 const patchUserFromToken = (token: string | null, user: AuthUser | null): AuthUser | null => {
   if (!token || !user) return user
   const payload = decodeJwtPayload(token)
@@ -96,6 +114,7 @@ const patchUserFromToken = (token: string | null, user: AuthUser | null): AuthUs
 }
 
 type AuthFetchOptions = RequestInit & { skipRefresh?: boolean }
+type RefreshSessionOptions = { notifyOnUnauthorized?: boolean }
 
 interface AuthState {
   token: string | null
@@ -115,7 +134,7 @@ interface AuthState {
   startMfaSetup: () => Promise<{ otpauth: string; qrDataUrl: string }>
   verifyMfaSetup: (code: string) => Promise<void>
   disableMfa: (password: string, code: string) => Promise<void>
-  refreshSession: () => Promise<boolean>
+  refreshSession: (options?: RefreshSessionOptions) => Promise<boolean>
   authFetch: (url: string, options?: AuthFetchOptions) => Promise<Response>
   listSessions: () => Promise<AuthSessionDevice[]>
   revokeSession: (sessionId: string) => Promise<{ revokedCurrent: boolean }>
@@ -151,34 +170,44 @@ export const useAuthStore = create<AuthState>()(
       isAdmin: () => ['ADMINISTRADOR', 'ROOT'].includes(String(get().user?.role || '')),
       canUseDjMix: () => String(get().user?.role || '') === 'ROOT',
 
-      refreshSession: async () => {
-        const res = await fetch(getAuthApiUrl('/auth/refresh'), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({}),
-          credentials: 'include',
-        }).catch(() => null)
-        if (!res) return true
-        if (res.status === 401) {
-          notifyAuthExpired()
-          return false
+      refreshSession: async (options = {}) => {
+        if (refreshInFlight) return refreshInFlight
+        const run = async (): Promise<boolean> => {
+          const res = await fetch(getAuthApiUrl('/auth/refresh'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({}),
+            credentials: 'include',
+          }).catch(() => null)
+          if (!res) return true
+          if (res.status === 401) {
+            if (options.notifyOnUnauthorized) notifyAuthExpired()
+            return false
+          }
+          if (!res.ok) return true
+          const data = await res.json().catch(() => null)
+          if (!data?.token || !data?.user) return true
+          const nextUser = patchUserFromToken(data.token, data.user)
+          const nextMenus: MenuItem[] = Array.isArray(data?.menus)
+            ? data.menus
+            : Array.isArray(nextUser?.menus)
+              ? nextUser!.menus!
+              : get().menus
+          persistMenus(nextMenus)
+          set({ token: data.token, user: nextUser, menus: nextMenus, isAuthenticated: true })
+          return true
         }
-        if (!res.ok) return true
-        const data = await res.json().catch(() => null)
-        if (!data?.token || !data?.user) return true
-        const nextUser = patchUserFromToken(data.token, data.user)
-        const nextMenus: MenuItem[] = Array.isArray(data?.menus)
-          ? data.menus
-          : Array.isArray(nextUser?.menus)
-            ? nextUser!.menus!
-            : get().menus
-        persistMenus(nextMenus)
-        set({ token: data.token, user: nextUser, menus: nextMenus, isAuthenticated: true })
-        return true
+        refreshInFlight = run().finally(() => {
+          refreshInFlight = null
+        })
+        return refreshInFlight
       },
 
       authFetch: async (url, options = {}) => {
         const { skipRefresh, ...fetchOptions } = options
+        if (!skipRefresh && shouldRefreshTokenSoon(get().token, 2 * 60 * 1000)) {
+          await get().refreshSession().catch(() => true)
+        }
         const res = await fetch(url, {
           ...fetchOptions,
           credentials: 'include',
@@ -188,7 +217,7 @@ export const useAuthStore = create<AuthState>()(
           notifyAuthExpired()
           return res
         }
-        const refreshed = await get().refreshSession()
+        const refreshed = await get().refreshSession({ notifyOnUnauthorized: true })
         if (!refreshed) return res
         return fetch(url, {
           ...fetchOptions,
@@ -443,6 +472,8 @@ export const useAuthStore = create<AuthState>()(
         try {
           localStorage.removeItem('xtreme-auth')
           localStorage.removeItem(MENU_STORAGE_KEY)
+          // Clear the previous user's UI theme so the next user doesn't inherit it.
+          localStorage.removeItem('xtm-theme')
         } catch {
           // ignore storage cleanup errors
         }

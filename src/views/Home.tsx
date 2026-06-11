@@ -27,13 +27,11 @@ export default function Home() {
   const myPromotions = useLibraryStore(s => s.myPromotions)
   const fetchActivePromotions = useLibraryStore(s => s.fetchActivePromotions)
   const fetchMyPromotions = useLibraryStore(s => s.fetchMyPromotions)
-  const buyPromotionTrack = useLibraryStore(s => s.buyPromotionTrack)
   const fetchDjSharedPlaylists = useLibraryStore(s => s.fetchDjSharedPlaylists)
   const authUser = useAuthStore(s => s.user)
   const [activePromotionIndex, setActivePromotionIndex] = useState(0)
   const [promotionsSheetOpen, setPromotionsSheetOpen] = useState(false)
   const [detailPromotion, setDetailPromotion] = useState<TrackPromotionItem | null>(null)
-  const [buyingPromotionId, setBuyingPromotionId] = useState<string | null>(null)
   const [homeToast, setHomeToast] = useState('')
   const [topTracks, setTopTracks] = useState<Array<{
     trackId: string
@@ -53,7 +51,6 @@ export default function Home() {
   const activePromotion = promotionsView.length
     ? promotionsView[activePromotionIndex % promotionsView.length]
     : null
-  const canBuyPromotions = authUser?.role === 'INSTRUCTOR'
 
   const showHomeToast = (message: string) => {
     setHomeToast(message)
@@ -158,24 +155,6 @@ export default function Home() {
       document.removeEventListener('touchstart', onOutside)
     }
   }, [detailPromotion])
-
-  const buyPromotion = async (promotion: TrackPromotionItem) => {
-    if (promotion.purchase?.status === 'PENDING') return
-    if (promotion.purchase?.status === 'RELEASED') {
-      showHomeToast('Ya tienes esta pista disponible')
-      return
-    }
-    try {
-      setBuyingPromotionId(promotion.id)
-      await buyPromotionTrack(promotion.id)
-      await Promise.all([fetchActivePromotions(), fetchDjSharedPlaylists()])
-      showHomeToast('Solicitud enviada al DJ')
-    } catch (error: any) {
-      showHomeToast(error?.message || 'No se pudo comprar la promoción')
-    } finally {
-      setBuyingPromotionId(null)
-    }
-  }
 
   const toPlayableTopTrack = (track: {
     trackId: string
@@ -534,7 +513,7 @@ export default function Home() {
                           {promotion.djUser.name} {promotion.djUser.lastName}
                         </p>
                         <p className="text-[11px] text-gray-500 truncate">
-                          Desde {new Date(promotion.releaseDate).toLocaleDateString()} · ${Number(promotion.priceNow || 0).toFixed(2)}
+                          Desde {new Date(promotion.releaseDate).toLocaleDateString()}
                         </p>
                       </div>
                     </div>
@@ -545,21 +524,6 @@ export default function Home() {
                       >
                         Ver
                       </button>
-                      {canBuyPromotions && (
-                        <button
-                          onClick={() => void buyPromotion(promotion)}
-                          disabled={buyingPromotionId === promotion.id || promotion.purchase?.status === 'PENDING'}
-                          className="px-3 py-1.5 rounded-lg bg-white/10 text-white text-xs font-bold disabled:opacity-60"
-                        >
-                          {buyingPromotionId === promotion.id
-                            ? 'Enviando...'
-                            : promotion.purchase?.status === 'PENDING'
-                              ? 'Pendiente'
-                              : promotion.purchase?.status === 'RELEASED'
-                                ? 'Disponible'
-                                : 'Comprar'}
-                        </button>
-                      )}
                     </div>
                   </div>
                 ))}
@@ -610,7 +574,7 @@ export default function Home() {
                 {detailPromotion.djUser.username ? ` · @${detailPromotion.djUser.username}` : ''}
               </p>
               <p className="text-xs text-gray-400">
-                Desde {new Date(detailPromotion.releaseDate).toLocaleDateString()} · ${Number(detailPromotion.priceNow || 0).toFixed(2)}
+                Desde {new Date(detailPromotion.releaseDate).toLocaleDateString()}
               </p>
             </div>
 
@@ -634,27 +598,12 @@ export default function Home() {
               </div>
             )}
 
-            {canBuyPromotions && (
-              <button
-                onClick={() => void buyPromotion(detailPromotion)}
-                disabled={buyingPromotionId === detailPromotion.id || detailPromotion.purchase?.status === 'PENDING'}
-                className="mt-4 w-full btn-base btn-primary py-3 rounded-xl font-bold disabled:opacity-60"
-              >
-                {buyingPromotionId === detailPromotion.id
-                  ? 'Enviando...'
-                  : detailPromotion.purchase?.status === 'PENDING'
-                    ? 'Solicitud pendiente'
-                    : detailPromotion.purchase?.status === 'RELEASED'
-                      ? 'Disponible en tu biblioteca'
-                      : 'Comprar promoción'}
-              </button>
-            )}
           </div>
         </div>
       )}
 
       {homeToast && (
-        <div className="fixed bottom-28 left-1/2 -translate-x-1/2 bg-[#282828] text-white text-sm font-semibold px-5 py-2.5 rounded-full shadow-xl z-[230] fade-in-up">
+        <div className="fixed bottom-36 left-1/2 -translate-x-1/2 bg-[#282828] text-white text-sm font-semibold px-5 py-2.5 rounded-full shadow-xl z-[230] fade-in-up">
           {homeToast}
         </div>
       )}

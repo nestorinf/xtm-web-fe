@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type TouchEvent } from 'react'
 import { Routes, Route, NavLink, useLocation, Navigate, useNavigate } from 'react-router-dom'
 import { usePlayerStore } from './stores/playerStore'
 import { useLibraryStore } from './stores/libraryStore'
-import { getSessionIdFromToken, useAuthStore } from './stores/authStore'
+import { getSessionIdFromToken, getTokenExpiresAtMs, useAuthStore } from './stores/authStore'
 import type { AuthSessionDevice, MenuItem } from './stores/authStore'
 import type { TrackPromotionItem } from './stores/libraryStore'
 import { cacheTracksInBackground } from './audioCache'
@@ -68,6 +68,7 @@ const readAuthRefreshIntervalMs = () => {
   return Math.max(30_000, seconds * 1000)
 }
 const AUTH_REFRESH_INTERVAL_MS = readAuthRefreshIntervalMs()
+const AUTH_REFRESH_BEFORE_EXPIRY_MS = 5 * 60 * 1000
 const formatTime = (s: number) => {
   if (!s || isNaN(s)) return '0:00'
   const m = Math.floor(s / 60)
@@ -170,7 +171,6 @@ export default function App() {
   const respondShare = useLibraryStore(s => s.respondShare)
   const fetchSharedPlaylists = useLibraryStore(s => s.fetchSharedPlaylists)
   const getPromotionById = useLibraryStore(s => s.getPromotionById)
-  const buyPromotionTrack = useLibraryStore(s => s.buyPromotionTrack)
   const fetchDjSharedPlaylists = useLibraryStore(s => s.fetchDjSharedPlaylists)
   const releasePromotionPurchase = useLibraryStore(s => s.releasePromotionPurchase)
   const rejectPromotionPurchase = useLibraryStore(s => s.rejectPromotionPurchase)
@@ -214,6 +214,14 @@ export default function App() {
   const [mfaLoading, setMfaLoading] = useState(false)
   const [mfaError, setMfaError] = useState('')
   const [mfaSecretCopied, setMfaSecretCopied] = useState(false)
+  // Dismiss is temporary: the MFA reminder reappears when the user changes section
+  // (and keeps reappearing until they actually configure MFA).
+  const [mfaPromptDismissed, setMfaPromptDismissed] = useState(false)
+  const dismissMfaPrompt = () => setMfaPromptDismissed(true)
+  useEffect(() => {
+    // Re-show the MFA reminder on every section change until MFA is configured.
+    setMfaPromptDismissed(false)
+  }, [location.pathname])
 
   // Extract the raw base32 secret from the otpauth:// URI for manual entry in GA.
   const mfaManualSecret = useMemo(() => {
@@ -256,7 +264,6 @@ export default function App() {
   const [deletingCommentId, setDeletingCommentId] = useState<number | null>(null)
   const [promotionPreview, setPromotionPreview] = useState<TrackPromotionItem | null>(null)
   const [promotionPreviewLoadingId, setPromotionPreviewLoadingId] = useState<string | null>(null)
-  const [promotionBuying, setPromotionBuying] = useState(false)
   const [promotionDecisionLoadingId, setPromotionDecisionLoadingId] = useState<string | null>(null)
   const [notificationActionIds, setNotificationActionIds] = useState<Record<string, boolean>>({})
   const [promotionSwipeOffsetY, setPromotionSwipeOffsetY] = useState(0)
@@ -288,6 +295,7 @@ export default function App() {
   const playerSwipeCloseTimerRef = useRef<number | null>(null)
   const sessionValidationRef = useRef(false)
   const sessionExpiredLogoutRef = useRef(false)
+  const pendingSessionExpiredRef = useRef(false)
   const [playerSwipeOffsetY, setPlayerSwipeOffsetY] = useState(0)
   const [playerSwipeClosing, setPlayerSwipeClosing] = useState(false)
   const [playerSwipeDragging, setPlayerSwipeDragging] = useState(false)
@@ -663,6 +671,19 @@ export default function App() {
     if (isAuthenticated) sessionExpiredLogoutRef.current = false
   }, [isAuthenticated])
 
+  // When playback stops, surface a deferred "session expired" modal (it was held
+  // back so it wouldn't interrupt the music).
+  useEffect(() => {
+    if (!isPlaying && pendingSessionExpiredRef.current) {
+      pendingSessionExpiredRef.current = false
+      if (!useAuthStore.getState().isAuthenticated) return
+      stopAndClose()
+      setNotifOpen(false)
+      setSettingsOpen(false)
+      setSessionExpiredOpen(true)
+    }
+  }, [isPlaying, stopAndClose])
+
   useEffect(() => {
     if (!hasHydrated) return
     const onAuthExpired = (event: Event) => {
@@ -697,15 +718,48 @@ export default function App() {
           return
         }
       }
-      console.info('[auth-expired] opening expired session modal', {
-        source: detail?.source || 'auth',
-        currentSessionId,
-      })
-      notificationSocket.disconnect()
-      stopAndClose()
-      setNotifOpen(false)
-      setSettingsOpen(false)
-      setSessionExpiredOpen(true)
+      // Spotify-style session resilience: a transient 401 (radio waking up from
+      // background, flaky network, mid-flight token rotation) must NEVER log the
+      // user out. For non-socket events, CONFIRM the session is really dead by
+      // refreshing against the 30-day sliding cookie (with one delayed retry).
+      // Only a confirmed 401 from /auth/refresh opens the expired-session modal.
+      // Socket events skip this: they are explicit server-side revocations
+      // (logout elsewhere, password change) already filtered by session id.
+      const surfaceExpiredSession = () => {
+        console.info('[auth-expired] opening expired session modal', {
+          source: detail?.source || 'auth',
+          currentSessionId,
+        })
+        notificationSocket.disconnect()
+        // Do NOT interrupt active playback. If a track is playing, defer the expired
+        // session modal (and the logout) until playback stops; the watcher effect on
+        // isPlaying will surface it then.
+        const isPlayingNow = usePlayerStore.getState().isPlaying && !!usePlayerStore.getState().currentTrack
+        if (isPlayingNow) {
+          pendingSessionExpiredRef.current = true
+          return
+        }
+        stopAndClose()
+        setNotifOpen(false)
+        setSettingsOpen(false)
+        setSessionExpiredOpen(true)
+      }
+
+      if (isSocketEvent) {
+        surfaceExpiredSession()
+        return
+      }
+
+      void (async () => {
+        const refresh = () => useAuthStore.getState().refreshSession().catch(() => true)
+        // refreshSession returns false ONLY on a confirmed 401 (network errors and
+        // 5xx return true), which is exactly the "really revoked" signal we need.
+        if (await refresh()) return
+        await new Promise((resolve) => setTimeout(resolve, 2000))
+        if (await refresh()) return
+        if (!useAuthStore.getState().isAuthenticated) return
+        surfaceExpiredSession()
+      })()
     }
     window.addEventListener('xtm:auth-expired', onAuthExpired)
     return () => window.removeEventListener('xtm:auth-expired', onAuthExpired)
@@ -728,6 +782,11 @@ export default function App() {
     if (!hasHydrated || !isAuthenticated) return
     const refreshQuietly = () => {
       if (typeof navigator !== 'undefined' && !navigator.onLine) return
+      // Only refresh when the access token is actually close to expiring (the JWT
+      // lives 30m): rotating it on every tick multiplied background requests and
+      // windows for transient failures without any benefit.
+      const expiresAt = getTokenExpiresAtMs(useAuthStore.getState().token)
+      if (expiresAt && expiresAt - Date.now() > AUTH_REFRESH_BEFORE_EXPIRY_MS) return
       void refreshSession().catch(() => null)
     }
     const timer = window.setInterval(refreshQuietly, AUTH_REFRESH_INTERVAL_MS)
@@ -735,29 +794,97 @@ export default function App() {
   }, [hasHydrated, isAuthenticated, refreshSession])
 
   useEffect(() => {
+    if (!hasHydrated || !isAuthenticated || !authToken) return
+    const expiresAt = getTokenExpiresAtMs(authToken)
+    if (!expiresAt) return
+
+    const delay = Math.max(15_000, expiresAt - Date.now() - AUTH_REFRESH_BEFORE_EXPIRY_MS)
+    const timer = window.setTimeout(() => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return
+      void refreshSession().catch(() => null)
+    }, delay)
+
+    const refreshIfNeeded = () => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return
+      const nextExpiresAt = getTokenExpiresAtMs(useAuthStore.getState().token)
+      if (!nextExpiresAt || nextExpiresAt - Date.now() > AUTH_REFRESH_BEFORE_EXPIRY_MS) return
+      void refreshSession().catch(() => null)
+    }
+
+    window.addEventListener('focus', refreshIfNeeded)
+    window.addEventListener('pageshow', refreshIfNeeded)
+    document.addEventListener('visibilitychange', refreshIfNeeded)
+    window.addEventListener('online', refreshIfNeeded)
+
+    return () => {
+      window.clearTimeout(timer)
+      window.removeEventListener('focus', refreshIfNeeded)
+      window.removeEventListener('pageshow', refreshIfNeeded)
+      document.removeEventListener('visibilitychange', refreshIfNeeded)
+      window.removeEventListener('online', refreshIfNeeded)
+    }
+  }, [hasHydrated, isAuthenticated, authToken, refreshSession])
+
+  // Initial data load: runs ONCE per authenticated session (login / hydration).
+  // Intentionally NOT keyed on authToken — the silent session refresh rotates the
+  // token, and re-running this here would re-fire fetchLibrary/notifications/shared
+  // on every refresh, adding unnecessary background requests. Only the session
+  // refresh and the socket should run in the background.
+  useEffect(() => {
     if (!hasHydrated) return
     if (typeof navigator !== 'undefined' && !navigator.onLine) return
-    if (isAuthenticated && authToken) {
+    if (isAuthenticated && useAuthStore.getState().token) {
       fetchLibrary()
       fetchNotifications()
       fetchSharedPlaylists()
     }
-  }, [hasHydrated, isAuthenticated, authToken])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hasHydrated, isAuthenticated])
 
+  // Connect the socket ONCE per session. Not keyed on authToken: the silent refresh
+  // rotates the token, and reconnecting on every rotation caused repeated connects.
   useEffect(() => {
-    if (!isAuthenticated || !authToken) {
+    if (!isAuthenticated || !useAuthStore.getState().token) {
       notificationSocket.disconnect()
       return
     }
-
-    notificationSocket.connect(authToken)
+    notificationSocket.connect(useAuthStore.getState().token!)
     return () => {
       notificationSocket.disconnect()
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAuthenticated])
+
+  // Keep the socket's auth token fresh after a refresh, without reconnecting.
+  useEffect(() => {
+    if (isAuthenticated && authToken) notificationSocket.updateToken(authToken)
   }, [isAuthenticated, authToken])
 
+  // When the app returns to the foreground, make sure the socket is connected so
+  // notifications resume immediately (the 'connect' handler then syncs missed ones).
   useEffect(() => {
-    if (!hasHydrated || !isAuthenticated || !authToken) return
+    if (!isAuthenticated) return
+    const onForeground = () => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return
+      if (typeof document !== 'undefined' && document.hidden) return
+      notificationSocket.ensureConnected()
+    }
+    window.addEventListener('focus', onForeground)
+    window.addEventListener('pageshow', onForeground)
+    window.addEventListener('online', onForeground)
+    document.addEventListener('visibilitychange', onForeground)
+    return () => {
+      window.removeEventListener('focus', onForeground)
+      window.removeEventListener('pageshow', onForeground)
+      window.removeEventListener('online', onForeground)
+      document.removeEventListener('visibilitychange', onForeground)
+    }
+  }, [isAuthenticated])
+
+  // App-version check: once per session (+ after an update refresh). NOT keyed on
+  // authToken so the silent session refresh doesn't re-fire this background request.
+  useEffect(() => {
+    if (!hasHydrated || !isAuthenticated || !useAuthStore.getState().token) return
     if (checkingVersion) return
     if (refreshingUpdate) return
     setCheckingVersion(true)
@@ -772,7 +899,8 @@ export default function App() {
       })
       .catch(() => null)
       .finally(() => setCheckingVersion(false))
-  }, [hasHydrated, isAuthenticated, authToken, refreshingUpdate])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hasHydrated, isAuthenticated, refreshingUpdate])
 
   useEffect(() => {
     if (!notifications.length) return
@@ -802,12 +930,29 @@ export default function App() {
   }, [theme, isAuthenticated])
 
   useEffect(() => {
+    // Only persist the theme while logged in, so it never lingers after logout.
+    if (!isAuthenticated) return
     try {
       localStorage.setItem(THEME_KEY, theme)
     } catch {
       // ignore
     }
-  }, [theme])
+  }, [theme, isAuthenticated])
+
+  // On logout (transition authenticated → not), reset the in-memory theme and clear
+  // the stored one so the previous user's theme doesn't carry over to the next user.
+  const prevAuthForThemeRef = useRef(isAuthenticated)
+  useEffect(() => {
+    if (prevAuthForThemeRef.current && !isAuthenticated) {
+      setTheme('dark')
+      try {
+        localStorage.removeItem(THEME_KEY)
+      } catch {
+        // ignore
+      }
+    }
+    prevAuthForThemeRef.current = isAuthenticated
+  }, [isAuthenticated])
 
   useEffect(() => {
     if (typeof window === 'undefined') return
@@ -1174,6 +1319,9 @@ export default function App() {
       const promotion = await getPromotionById(promotionId)
       if (!promotion) throw new Error('No se pudo cargar la promoción')
       setPromotionPreview(promotion)
+      // Una promoción pública entrega su carpeta al instructor: refrescamos
+      // "Pistas de DJ" para que aparezca de una vez.
+      void useLibraryStore.getState().fetchDjSharedPlaylists().catch(() => null)
       dismissNotificationLocal(notificationId)
       void markNotificationRead(notificationId).catch(() => null)
       setNotifOpen(false)
@@ -1272,32 +1420,6 @@ export default function App() {
     resetPromotionSwipe()
   }
 
-  const handleBuyPromotion = async () => {
-    if (!promotionPreview || !canBuyPromotions || promotionBuying) return
-    try {
-      setPromotionBuying(true)
-      await buyPromotionTrack(promotionPreview.id)
-      showPlayerToast('Solicitud enviada al DJ')
-      setPromotionPreview((prev) =>
-        prev
-          ? {
-              ...prev,
-              purchase: {
-                id: prev.purchase?.id || 'pending',
-                status: 'PENDING',
-                releasedAt: null,
-              },
-            }
-          : prev
-      )
-      await fetchDjSharedPlaylists()
-    } catch (error: any) {
-      showPlayerToast(error?.message || 'No se pudo comprar la pista')
-    } finally {
-      setPromotionBuying(false)
-    }
-  }
-
   const handlePromotionDecision = async (notification: any, action: 'release' | 'reject') => {
     const purchaseId = String(notification?.payload?.purchaseId || '').trim()
     const notificationId = String(notification?.id || '').trim()
@@ -1380,7 +1502,8 @@ export default function App() {
     isAuthenticated &&
     !mustChangePassword &&
     authUser &&
-    authUser.mfaEnabled !== true
+    authUser.mfaEnabled !== true &&
+    !mfaPromptDismissed
   )
 
   const handleOpenMfaPrompt = () => {
@@ -1397,6 +1520,7 @@ export default function App() {
           icon: 'shield',
           tone: 'info' as const,
           onClick: handleOpenMfaPrompt,
+          onDismiss: dismissMfaPrompt,
         }]
       : []),
   ]
@@ -1865,7 +1989,7 @@ export default function App() {
       )}
 
       {playerToast && (
-        <div className="fixed bottom-28 left-1/2 -translate-x-1/2 bg-[#282828] text-white text-sm font-semibold px-5 py-2.5 rounded-full shadow-xl z-[70] fade-in-up">
+        <div className="fixed bottom-36 left-1/2 -translate-x-1/2 bg-[#282828] text-white text-sm font-semibold px-5 py-2.5 rounded-full shadow-xl z-[70] fade-in-up">
           {playerToast}
         </div>
       )}
@@ -2068,27 +2192,12 @@ export default function App() {
                           </div>
                         </div>
                       ))}
-                      <div className="pt-1">
-                        <p className="text-[11px] text-gray-400">Precio: ${Number(promotionPreview.priceNow || 0).toFixed(2)}</p>
-                      </div>
                     </div>
                   </div>
 
-                  {canBuyPromotions && (
+                  {canBuyPromotions && promotionPreview.purchase?.status === 'RELEASED' && (
                     <div className="mt-4">
-                      {promotionPreview.purchase?.status === 'RELEASED' ? (
-                        <p className="text-sm font-semibold text-xtreme-green">Compra aprobada. Ya disponible en Pistas de DJ.</p>
-                      ) : promotionPreview.purchase?.status === 'PENDING' ? (
-                        <p className="text-sm font-semibold text-amber-300">Solicitud enviada. Esperando liberación del DJ.</p>
-                      ) : (
-                        <button
-                          onClick={() => void handleBuyPromotion()}
-                          disabled={promotionBuying}
-                          className="w-full btn-base btn-primary py-3 rounded-xl font-bold disabled:opacity-60"
-                        >
-                          {promotionBuying ? 'Enviando...' : 'Comprar pista'}
-                        </button>
-                      )}
+                      <p className="text-sm font-semibold text-xtreme-green">Disponible en Pistas de DJ.</p>
                     </div>
                   )}
                 </div>
