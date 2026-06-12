@@ -309,7 +309,11 @@ const fetchStreamWithFallback = async (track: Track, primarySrc: string): Promis
   let lastError: unknown = null
   for (const src of attempts) {
     try {
-      const response = await fetch(new Request(src, { method: 'GET', headers }))
+      // credentials:'include' so the auth COOKIE travels too. The <audio> element
+      // plays protected DJ streams (/stream/dj-sold) via the cookie automatically;
+      // without this, the render/download fetch only sent the Bearer header and a
+      // cookie-gated DJ track failed to fetch → its window lost crossfade.
+      const response = await fetch(new Request(src, { method: 'GET', headers, credentials: 'include' }))
       if (response.ok) return { response, usedSrc: src }
       lastError = new Error(`STREAM_FETCH_FAILED_${response.status}`)
     } catch (error) {
@@ -347,7 +351,15 @@ export const canUseContinuousStreamTrack = (track?: Track | null) => {
   const source =
     track.source ||
     (isYouTubeUrl(track.url) ? 'youtube' : isSoundCloudUrl(track.url) ? 'soundcloud' : null)
-  return source === 'youtube' || source === 'soundcloud'
+  if (source === 'youtube' || source === 'soundcloud') return true
+  // DJ / uploaded / any backend audio track: the continuous blob can be rendered from
+  // its real stream URL (same fetch path offline download uses), so it must NOT be
+  // excluded from crossfade — otherwise one such track disables crossfade for the
+  // whole window (notably in lockscreen/background, where the baked blob is the only
+  // thing that survives). If a specific track can't be rendered, playContinuous
+  // catches and falls back to plain playback, so accepting it here is safe.
+  const resolved = getTrackStreamUrl(track)
+  return !!resolved && !resolved.startsWith('blob:') && !resolved.startsWith('data:')
 }
 
 export const warmServerTrack = async (track: Track) => {

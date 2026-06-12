@@ -3,6 +3,13 @@ import { persist } from 'zustand/middleware'
 import { useAuthStore } from './authStore'
 import { usePlayerStore } from './playerStore'
 import { getApiUrl, getNotificationApiUrl } from '../config'
+
+// One-time cleanup: DJ albums used to be simulated in localStorage before the
+// backend albums API existed. The key is no longer read anywhere — remove any
+// stale copy left on devices.
+try {
+  localStorage.removeItem('xtm_dj_albums_v1')
+} catch {}
 import { getEffectiveTrackBpm } from '../utils/bpmStore'
 
 export interface Track {
@@ -89,6 +96,7 @@ export interface DjSharedPlaylist {
   canPlay: boolean
   warning?: string | null
   albumName?: string
+  albumCreatedAt?: string | null
   djUser: UserSummary
   toUser: UserSummary
   tracks: Track[]
@@ -223,6 +231,7 @@ const mapDjSharedFromApi = (item: any): DjSharedPlaylist => ({
   ...item,
   id: String(item?.id || ''),
   albumName: extractAlbumName(item) || undefined,
+  albumCreatedAt: item?.albumCreatedAt || item?.album_created_at || item?.album?.createdAt || item?.playlist?.albumCreatedAt || item?.playlist?.createdAt || null,
 })
 
 const mapDjAlbumFromApi = (item: any): DjAlbum => {
@@ -909,7 +918,12 @@ export const useLibraryStore = create<LibraryState>()(
     // backend uses, so the instructor groups correctly without a second request.
     const res = await fetchWithTimeout(getApiUrl('/library/dj-sold/shared'), { headers })
     const data = await res.json().catch(() => ({}))
-    if (res.ok) set({ djSharedPlaylists: (data.data || []).map(mapDjSharedFromApi) })
+    if (res.ok) {
+      // The backend is the single source of truth for subscription visibility
+      // (date-only gate). No extra client-side filtering — that double-gated and
+      // dropped valid carpetas.
+      set({ djSharedPlaylists: (data.data || []).map(mapDjSharedFromApi) })
+    }
   },
 
   removeDjSharedPlaylist: async (shareId) => {

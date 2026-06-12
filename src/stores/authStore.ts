@@ -13,6 +13,7 @@ interface AuthUser {
   mustChangePassword: boolean
   djApproved?: boolean
   subscriptionActive?: boolean
+  subscriptionStartedAt?: string | null
   mfaEnabled?: boolean
   menus?: MenuItem[]
 }

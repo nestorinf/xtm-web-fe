@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type TouchEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type TouchEvent } from 'react'
 import { Routes, Route, NavLink, useLocation, Navigate, useNavigate } from 'react-router-dom'
 import { usePlayerStore } from './stores/playerStore'
 import { useLibraryStore } from './stores/libraryStore'
@@ -778,52 +778,74 @@ export default function App() {
     void refreshSession().catch(() => null)
   }, [hasHydrated, isAuthenticated])
 
+  // Keep the session alive across long background suspensions (the iPhone PWA bug
+  // where the access token expires while suspended and the app got "stuck" needing a
+  // manual kill+reopen). Strategy:
+  //  1. Refresh proactively when the token is at/near expiry.
+  //  2. If the in-app refresh CANNOT renew the token (e.g. on iOS the refresh cookie
+  //     isn't carried by a background fetch, but IS sent on a top-level navigation),
+  //     recover by reloading once — that's exactly what the manual kill+reopen does,
+  //     automated and seamless. Guarded so it never loops and never cuts live audio.
+  const ensureFreshSessionOrRecover = useCallback(async () => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return
+    if (!useAuthStore.getState().isAuthenticated) return
+    const token = useAuthStore.getState().token
+    const expiresAt = getTokenExpiresAtMs(token)
+    // Nothing to do while the token is comfortably valid.
+    if (expiresAt && expiresAt - Date.now() > AUTH_REFRESH_BEFORE_EXPIRY_MS) return
+
+    const ok = await refreshSession().catch(() => true)
+    const newExpiresAt = getTokenExpiresAtMs(useAuthStore.getState().token)
+    const stillStale = !ok || !newExpiresAt || newExpiresAt - Date.now() <= 0
+    if (!stillStale) return // refresh renewed the token — all good
+
+    // In-app refresh couldn't renew. Reload to re-send the refresh cookie via a
+    // top-level navigation. Guards:
+    //  - never while a track is actively playing (don't cut the music)
+    //  - at most once per minute (survives the reload via sessionStorage) so a
+    //    genuinely-dead session falls through to the normal expired-session flow
+    //    instead of reloading forever.
+    if (usePlayerStore.getState().isPlaying && usePlayerStore.getState().currentTrack) return
+    try {
+      const last = Number(sessionStorage.getItem('xtm_auth_reload_at') || 0)
+      if (Date.now() - last < 60_000) return
+      sessionStorage.setItem('xtm_auth_reload_at', String(Date.now()))
+    } catch {}
+    window.location.reload()
+  }, [refreshSession])
+
   useEffect(() => {
     if (!hasHydrated || !isAuthenticated) return
-    const refreshQuietly = () => {
-      if (typeof navigator !== 'undefined' && !navigator.onLine) return
-      // Only refresh when the access token is actually close to expiring (the JWT
-      // lives 30m): rotating it on every tick multiplied background requests and
-      // windows for transient failures without any benefit.
-      const expiresAt = getTokenExpiresAtMs(useAuthStore.getState().token)
-      if (expiresAt && expiresAt - Date.now() > AUTH_REFRESH_BEFORE_EXPIRY_MS) return
-      void refreshSession().catch(() => null)
-    }
-    const timer = window.setInterval(refreshQuietly, AUTH_REFRESH_INTERVAL_MS)
+    const timer = window.setInterval(() => { void ensureFreshSessionOrRecover() }, AUTH_REFRESH_INTERVAL_MS)
     return () => window.clearInterval(timer)
-  }, [hasHydrated, isAuthenticated, refreshSession])
+  }, [hasHydrated, isAuthenticated, ensureFreshSessionOrRecover])
 
   useEffect(() => {
     if (!hasHydrated || !isAuthenticated || !authToken) return
     const expiresAt = getTokenExpiresAtMs(authToken)
-    if (!expiresAt) return
 
-    const delay = Math.max(15_000, expiresAt - Date.now() - AUTH_REFRESH_BEFORE_EXPIRY_MS)
-    const timer = window.setTimeout(() => {
-      if (typeof navigator !== 'undefined' && !navigator.onLine) return
-      void refreshSession().catch(() => null)
-    }, delay)
+    // Proactive refresh shortly before the token expires.
+    const timer = expiresAt
+      ? window.setTimeout(() => { void ensureFreshSessionOrRecover() },
+          Math.max(15_000, expiresAt - Date.now() - AUTH_REFRESH_BEFORE_EXPIRY_MS))
+      : undefined
 
-    const refreshIfNeeded = () => {
-      if (typeof navigator !== 'undefined' && !navigator.onLine) return
-      const nextExpiresAt = getTokenExpiresAtMs(useAuthStore.getState().token)
-      if (!nextExpiresAt || nextExpiresAt - Date.now() > AUTH_REFRESH_BEFORE_EXPIRY_MS) return
-      void refreshSession().catch(() => null)
-    }
-
-    window.addEventListener('focus', refreshIfNeeded)
-    window.addEventListener('pageshow', refreshIfNeeded)
-    document.addEventListener('visibilitychange', refreshIfNeeded)
-    window.addEventListener('online', refreshIfNeeded)
+    // Resume-from-background signals. iOS standalone fires these unreliably, so the
+    // interval above is the safety net; here we react as soon as one does fire.
+    const onResume = () => { void ensureFreshSessionOrRecover() }
+    window.addEventListener('focus', onResume)
+    window.addEventListener('pageshow', onResume)
+    document.addEventListener('visibilitychange', onResume)
+    window.addEventListener('online', onResume)
 
     return () => {
-      window.clearTimeout(timer)
-      window.removeEventListener('focus', refreshIfNeeded)
-      window.removeEventListener('pageshow', refreshIfNeeded)
-      document.removeEventListener('visibilitychange', refreshIfNeeded)
-      window.removeEventListener('online', refreshIfNeeded)
+      if (timer) window.clearTimeout(timer)
+      window.removeEventListener('focus', onResume)
+      window.removeEventListener('pageshow', onResume)
+      document.removeEventListener('visibilitychange', onResume)
+      window.removeEventListener('online', onResume)
     }
-  }, [hasHydrated, isAuthenticated, authToken, refreshSession])
+  }, [hasHydrated, isAuthenticated, authToken, ensureFreshSessionOrRecover])
 
   // Initial data load: runs ONCE per authenticated session (login / hydration).
   // Intentionally NOT keyed on authToken — the silent session refresh rotates the
@@ -956,13 +978,65 @@ export default function App() {
 
   useEffect(() => {
     if (typeof window === 'undefined') return
-    const syncOnlineStatus = () => setIsOffline(!navigator.onLine)
-    syncOnlineStatus()
-    window.addEventListener('online', syncOnlineStatus)
-    window.addEventListener('offline', syncOnlineStatus)
+    let disposed = false
+    let probeInFlight = false
+
+    const setOfflineSafely = (offline: boolean) => {
+      if (!disposed) setIsOffline(offline)
+    }
+
+    const probeConnectivity = async () => {
+      if (disposed || probeInFlight) return
+      if (!navigator.onLine) {
+        setOfflineSafely(true)
+        return
+      }
+
+      probeInFlight = true
+      const controller = new AbortController()
+      const timeout = window.setTimeout(() => controller.abort(), 4500)
+      try {
+        // navigator.onLine can remain true in iOS standalone mode with airplane
+        // mode enabled. A no-store health request verifies real app connectivity.
+        const separator = getApiUrl('/health').includes('?') ? '&' : '?'
+        const response = await fetch(
+          `${getApiUrl('/health')}${separator}_xtm_connectivity=${Date.now()}`,
+          {
+            method: 'GET',
+            cache: 'no-store',
+            signal: controller.signal,
+            headers: { Accept: 'application/json' },
+          }
+        )
+        setOfflineSafely(!response.ok)
+      } catch {
+        setOfflineSafely(true)
+      } finally {
+        window.clearTimeout(timeout)
+        probeInFlight = false
+      }
+    }
+
+    const handleOffline = () => setOfflineSafely(true)
+    const handleOnline = () => void probeConnectivity()
+    const handleForeground = () => {
+      if (!document.hidden) void probeConnectivity()
+    }
+
+    window.addEventListener('online', handleOnline)
+    window.addEventListener('offline', handleOffline)
+    window.addEventListener('focus', handleForeground)
+    window.addEventListener('pageshow', handleForeground)
+    document.addEventListener('visibilitychange', handleForeground)
+    void probeConnectivity()
+
     return () => {
-      window.removeEventListener('online', syncOnlineStatus)
-      window.removeEventListener('offline', syncOnlineStatus)
+      disposed = true
+      window.removeEventListener('online', handleOnline)
+      window.removeEventListener('offline', handleOffline)
+      window.removeEventListener('focus', handleForeground)
+      window.removeEventListener('pageshow', handleForeground)
+      document.removeEventListener('visibilitychange', handleForeground)
     }
   }, [])
 
@@ -1318,13 +1392,26 @@ export default function App() {
       setPromotionPreviewLoadingId(notificationId)
       const promotion = await getPromotionById(promotionId)
       if (!promotion) throw new Error('No se pudo cargar la promoción')
-      setPromotionPreview(promotion)
-      // Una promoción pública entrega su carpeta al instructor: refrescamos
-      // "Pistas de DJ" para que aparezca de una vez.
-      void useLibraryStore.getState().fetchDjSharedPlaylists().catch(() => null)
       dismissNotificationLocal(notificationId)
       void markNotificationRead(notificationId).catch(() => null)
       setNotifOpen(false)
+      // The promotion always targets a DJ carpeta (dj-sold playlist). Take the user
+      // straight to that carpeta to see the tracks — same UX as "Notificar a todos" —
+      // instead of a preview modal. Works for public and private promotions: the
+      // carpeta is already shared to the instructor, so Library opens it by playlist
+      // id. Refresh "Pistas de DJ" first so a just-delivered carpeta is present.
+      const carpetaId =
+        promotion.track?.djSoldPlaylistId ||
+        promotion.tracks?.find((t) => t.djSoldPlaylistId)?.djSoldPlaylistId ||
+        ''
+      if (carpetaId) {
+        await useLibraryStore.getState().fetchDjSharedPlaylists().catch(() => null)
+        navigate('/library', { state: { openDjPlaylistId: String(carpetaId) } })
+      } else {
+        // No carpeta reference (legacy promotion): fall back to the preview modal.
+        setPromotionPreview(promotion)
+        void useLibraryStore.getState().fetchDjSharedPlaylists().catch(() => null)
+      }
     } catch (error: any) {
       showPlayerToast(error?.message || 'No se pudo abrir la promoción')
     } finally {
@@ -1348,7 +1435,18 @@ export default function App() {
         const promotion = await getPromotionById(promotionId)
         if (!promotion) throw new Error('No se pudo cargar la promoción')
         if (cancelled) return
-        setPromotionPreview(promotion)
+        // Go straight to the promoted carpeta (same as the notification "Ver").
+        const carpetaId =
+          promotion.track?.djSoldPlaylistId ||
+          promotion.tracks?.find((t) => t.djSoldPlaylistId)?.djSoldPlaylistId ||
+          ''
+        if (carpetaId) {
+          await useLibraryStore.getState().fetchDjSharedPlaylists().catch(() => null)
+          if (cancelled) return
+          navigate('/library', { state: { openDjPlaylistId: String(carpetaId) } })
+        } else {
+          setPromotionPreview(promotion)
+        }
       } catch (error: any) {
         if (cancelled) return
         showPlayerToast(error?.message || 'No se pudo abrir la promoción')

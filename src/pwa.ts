@@ -8,24 +8,74 @@ const isIOS = () => {
   return iOSByUA || iPadOSDesktopUA
 }
 
-const IOS_PWA_RESET_KEY = 'xtreme-ios-pwa-reset-v2'
+// Bumped to force a ONE-TIME legacy cleanup on devices that may still carry the old
+// "stuck" service worker, before we register the new auto-updating one. Bump again if
+// we ever need to force another clean slate.
+const IOS_PWA_RESET_KEY = 'xtreme-ios-pwa-reset-v3'
 
-const cleanupLegacyIosSw = async (clearLegacyCaches: boolean) => {
-  const registrations = await navigator.serviceWorker.getRegistrations()
-  await Promise.all(registrations.map((registration) => registration.unregister()))
+// Diagnostic snapshot, inspectable from a tethered Mac (Safari → Develop → iPhone):
+// window.__XTM_SW_STATUS → { registered, controlling, error }
+const swStatus: { registered: boolean; controlling: boolean; error: string } = {
+  registered: false,
+  controlling: false,
+  error: '',
+}
+const publishSwStatus = () => {
+  try {
+    swStatus.controlling = !!navigator.serviceWorker.controller
+    ;(window as unknown as { __XTM_SW_STATUS?: typeof swStatus }).__XTM_SW_STATUS = swStatus
+    console.info('[pwa] sw status', { ...swStatus })
+  } catch {}
+}
 
-  if (!clearLegacyCaches || !('caches' in window)) return
-  const cacheKeys = await caches.keys()
-  const legacyKeys = cacheKeys.filter((key) =>
-    key.includes('workbox') ||
-    key.includes('search-cache') ||
-    key.includes('audio-stream-network-only')
-  )
-  await Promise.all(legacyKeys.map((key) => caches.delete(key)))
+const registerServiceWorker = () => {
+  registerSW({
+    immediate: true,
+    onRegisteredSW(swUrl, registration) {
+      swStatus.registered = true
+      publishSwStatus()
+      console.info('[pwa] sw registered', { swUrl, active: !!registration?.active })
+    },
+    onRegisterError(error) {
+      swStatus.error = String(error?.message || error || 'unknown')
+      publishSwStatus()
+      console.error('PWA registration failed', error)
+    },
+  })
+  try {
+    navigator.serviceWorker.ready.then(publishSwStatus).catch(() => {})
+    navigator.serviceWorker.addEventListener?.('controllerchange', publishSwStatus)
+  } catch {}
+}
+
+// Escape hatch for the historical iOS bug where an old SW cached index.html and the
+// PWA stayed stuck on a stale build: unregister every existing SW and drop the legacy
+// cache buckets ONCE per device, then let the new (content-hashed, auto-updating) SW
+// take over.
+const cleanupLegacyIosSw = async () => {
+  try {
+    const registrations = await navigator.serviceWorker.getRegistrations()
+    await Promise.all(registrations.map((registration) => registration.unregister()))
+  } catch (error) {
+    console.warn('iOS legacy SW unregister failed', error)
+  }
+  if (!('caches' in window)) return
+  try {
+    const cacheKeys = await caches.keys()
+    const legacyKeys = cacheKeys.filter((key) =>
+      key.includes('workbox') ||
+      key.includes('search-cache') ||
+      key.includes('audio-stream-network-only')
+    )
+    await Promise.all(legacyKeys.map((key) => caches.delete(key)))
+  } catch (error) {
+    console.warn('iOS legacy cache cleanup failed', error)
+  }
 }
 
 export const setupPwa = () => {
   if (!('serviceWorker' in navigator)) return
+
   if (isIOS()) {
     let alreadyReset = false
     try {
@@ -33,33 +83,27 @@ export const setupPwa = () => {
     } catch {
       alreadyReset = false
     }
-    cleanupLegacyIosSw(!alreadyReset)
+
+    // Cleanup already done on this device → just (re)register so the PWA can boot
+    // offline. registerSW is idempotent.
+    if (alreadyReset) {
+      registerServiceWorker()
+      return
+    }
+
+    // First launch after this version: wipe any old stuck SW + legacy caches, mark it
+    // done, THEN register the new auto-updating SW so offline works from here on.
+    void cleanupLegacyIosSw()
       .then(() => {
         try {
-          if (typeof localStorage === 'undefined') return
-          localStorage.setItem(IOS_PWA_RESET_KEY, '1')
+          if (typeof localStorage !== 'undefined') localStorage.setItem(IOS_PWA_RESET_KEY, '1')
         } catch {}
       })
-      .then(() => {
-        if (alreadyReset || typeof window === 'undefined' || typeof sessionStorage === 'undefined') return
-        const isStandalone = !!((navigator as Navigator & { standalone?: boolean }).standalone || window.matchMedia?.('(display-mode: standalone)').matches)
-        if (!isStandalone) return
-        try {
-          if (sessionStorage.getItem(IOS_PWA_RESET_KEY) === '1') return
-          sessionStorage.setItem(IOS_PWA_RESET_KEY, '1')
-          window.location.reload()
-        } catch {}
-      })
-      .catch((error) => {
-        console.warn('PWA unregister on iOS failed', error)
+      .finally(() => {
+        registerServiceWorker()
       })
     return
   }
 
-  registerSW({
-    immediate: true,
-    onRegisterError(error) {
-      console.error('PWA registration failed', error)
-    },
-  })
+  registerServiceWorker()
 }

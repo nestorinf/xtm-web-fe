@@ -219,6 +219,16 @@ const resetContinuousNextRender = () => {
   continuousNextBlob = null
   continuousNextRenderKey = null
 }
+
+// Pre-rendered FIRST window for a collection the user is about to play (e.g. a DJ
+// carpeta preloaded on entry). Lets playContinuous skip the expensive
+// OfflineAudioContext bake, so pressing play starts almost instantly — the "loading"
+// users saw on fully-downloaded DJ tracks was this bake, not partial streaming.
+let preparedContinuous: { key: string; blob: Blob; durations: number[] } | null = null
+let preparedContinuousInFlight: string | null = null
+let preparedContinuousPromise: Promise<void> | null = null
+const buildPreparedContinuousKey = (windowTracks: Track[], crossfade: number) =>
+  `${windowTracks.map(getTrackIdentity).join('|')}:${crossfade}`
 let continuousSeekTimer: ReturnType<typeof setTimeout> | null = null
 let continuousSeekTargetSec: number | null = null
 
@@ -739,6 +749,7 @@ interface PlayerState {
   applyCrossfadeScope: (scopeKey?: string | null) => void
   play: (track: Track, newQueue?: Track[]) => void
   playContinuous: (track: Track, newQueue: Track[], crossfadeSec?: number, startOffsetSec?: number, autoPlay?: boolean) => void
+  prepareContinuousWindow: (tracks: Track[], crossfadeSec: number) => void
   syncQueueOrder: (orderedTracks: Track[]) => void
   syncQueueTracks: (tracks: Track[]) => void
   togglePlay: () => void
@@ -1578,6 +1589,12 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
     const clipProgress = Math.max(0, audio.currentTime - clipStart)
     const boundedProgress = Math.min(clipProgress, maxProgress)
     state.setProgress(boundedProgress)
+    // Range-based DJ streams may emit a late `stalled` event after playback has
+    // already resumed. A progressing media element is authoritative: clear the
+    // spinner instead of leaving "Cargando audio" stuck on the first track.
+    if (state.isBuffering && !audio.paused && audio.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+      set({ isBuffering: false })
+    }
     applyBackgroundFadeInIfNeeded(state, audio, boundedProgress)
     const nowMs = Date.now()
     if (nowMs - lastPositionStateSyncAt >= 900) {
@@ -1817,8 +1834,17 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
     advanceFromTrackEnd('ended')
   }
 
-  const handleBufferingStart = (engine: 'A' | 'B') => () => {
+  const handleBufferingStart = (engine: 'A' | 'B') => (event: Event) => {
     if (activeEngine !== engine) return
+    const audio = getActive()
+    if (
+      event.type === 'stalled' &&
+      !audio.paused &&
+      !audio.seeking &&
+      audio.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA
+    ) {
+      return
+    }
     set({ isBuffering: true })
   }
 
@@ -2052,6 +2078,34 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
     setBuffering: (v) => set({ isBuffering: v }),
     setExpanded: (v) => set({ isExpanded: v }),
 
+    // Speculatively bake the first continuous window of a collection (same render
+    // playContinuous would do) so a later play is an instant blob assignment.
+    // Keeps only the latest prepared window; freed on use / replacement / stop.
+    prepareContinuousWindow: (tracks, crossfadeSec) => {
+      const crossfade = Math.max(0, Number(crossfadeSec || 0))
+      if (crossfade <= 0) return
+      const q = (tracks || []).map((item) => withStoredTrackBpm(item))
+      if (q.length < 2 || !q.every(canUseContinuousStreamTrack)) return
+      const windowTracks = computeContinuousWindow(q, 0)
+      if (windowTracks.length < 2) return
+      const key = buildPreparedContinuousKey(windowTracks, crossfade)
+      if (preparedContinuous?.key === key || preparedContinuousInFlight === key) return
+      preparedContinuousInFlight = key
+      preparedContinuousPromise = renderContinuousBlob(windowTracks, crossfade, 0)
+        .then((res) => {
+          URL.revokeObjectURL(res.objectUrl)
+          if (preparedContinuousInFlight !== key) return
+          preparedContinuous = { key, blob: res.blob, durations: res.durations }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          if (preparedContinuousInFlight === key) {
+            preparedContinuousInFlight = null
+            preparedContinuousPromise = null
+          }
+        })
+    },
+
     playContinuous: (track, newQueue, requestedCrossfadeSec, requestedStartOffsetSec = 0, autoPlay = true) => {
       if (track?.canPlay === false) return
       clearContinuousSeekTimer()
@@ -2111,7 +2165,30 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
           // → single WAV blob). One plain media element playing one URL is what
           // survives iOS background/lockscreen, so the crossfade keeps working when
           // the PWA is hidden — with zero backend involvement.
-          const { objectUrl, blob, durations } = await renderContinuousBlob(streamQueue, crossfade, startOffset)
+          // If this exact window was pre-baked (prepareContinuousWindow on entering
+          // the collection), reuse it: play starts almost instantly.
+          let objectUrl: string
+          let blob: Blob
+          let durations: number[]
+          const preparedKey = startOffset === 0 ? buildPreparedContinuousKey(streamQueue, crossfade) : null
+          // If this exact window is being baked right now (user pressed play before
+          // the speculative bake finished), WAIT for it instead of rendering the
+          // same thing twice in parallel.
+          if (preparedKey && preparedContinuousInFlight === preparedKey && preparedContinuousPromise) {
+            await preparedContinuousPromise.catch(() => undefined)
+            if (requestSeq !== playRequestSeq) return
+          }
+          if (preparedKey && preparedContinuous?.key === preparedKey) {
+            blob = preparedContinuous.blob
+            durations = preparedContinuous.durations
+            preparedContinuous = null
+            objectUrl = URL.createObjectURL(blob)
+          } else {
+            const rendered = await renderContinuousBlob(streamQueue, crossfade, startOffset)
+            objectUrl = rendered.objectUrl
+            blob = rendered.blob
+            durations = rendered.durations
+          }
           if (requestSeq !== playRequestSeq) {
             URL.revokeObjectURL(objectUrl)
             return
@@ -2605,6 +2682,7 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
       stopSilentKeeper()
       continuousPlayback = null
       continuousBlob = null
+      preparedContinuous = null
       resetContinuousNextRender()
       nextPrepareKey = null
       nextPreparePromise = null

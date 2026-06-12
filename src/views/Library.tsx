@@ -433,6 +433,13 @@ export default function Library() {
   const [activeCollection, setActiveCollection] = useState<CollectionView | null>(null)
   const [collectionTitleEditor, setCollectionTitleEditor] = useState<{ value: string } | null>(null)
   const [collectionTitleSaving, setCollectionTitleSaving] = useState(false)
+  // DJ: rename a carpeta from its 3-dots menu (bottom sheet with swipe-down).
+  const [renameCarpeta, setRenameCarpeta] = useState<{ id: string; value: string } | null>(null)
+  const [renameCarpetaSaving, setRenameCarpetaSaving] = useState(false)
+  const [renameCarpetaError, setRenameCarpetaError] = useState('')
+  const [renameSwipeY, setRenameSwipeY] = useState(0)
+  const [renameDragging, setRenameDragging] = useState(false)
+  const renameStartYRef = useRef<number | null>(null)
   const [collectionQuery, setCollectionQuery] = useState('')
   const [openActionsMenuId, setOpenActionsMenuId] = useState<string | null>(null)
   const [collectionCrossfadeOpen, setCollectionCrossfadeOpen] = useState(false)
@@ -620,7 +627,9 @@ export default function Library() {
 
   // Remove deleted album from local navigation (the store does the API call).
   const handleDeleteDjAlbum = async (albumId: string) => {
-    setActiveAlbumId((prev) => (prev === albumId ? null : prev))
+    // If the deleted album's window is open it owns a history entry — consume it
+    // (the popstate handler performs the close) so back stays in sync.
+    if (activeAlbumId === albumId) window.history.back()
     try {
       await deleteDjAlbum(albumId)
     } catch (error: any) {
@@ -757,11 +766,12 @@ export default function Library() {
     showToast('Disponible offline')
   }
 
-  const ensureCollectionCached = async (label: string, tracks: Track[], key: string) => {
+  const ensureCollectionCached = async (label: string, tracks: Track[], key: string, opts?: { silent?: boolean }) => {
+    const silent = !!opts?.silent
     if (!tracks.length) return
     const pending = tracks.filter((track) => !cachedTrackIds[track.id])
     if (!pending.length) {
-      showToast(`${label} ya disponible offline`)
+      if (!silent) showToast(`${label} ya disponible offline`)
       return
     }
     const report = await withOfflineDownload(key, async () => downloadManyTracksOffline(pending))
@@ -769,7 +779,7 @@ export default function Library() {
       const failedMap: Record<string, boolean> = {}
       report.failed.forEach((id) => { failedMap[id] = true })
       setOfflineFailedTrackIds((prev) => ({ ...prev, ...failedMap }))
-      showToast(`${report.failed.length} no se pudieron descargar, continuamos con las demás`)
+      if (!silent) showToast(`${report.failed.length} no se pudieron descargar, continuamos con las demás`)
     }
     if (report.downloaded.length) {
       setOfflineFailedTrackIds((prev) => {
@@ -785,7 +795,7 @@ export default function Library() {
     }
     setCachedTrackIds((prev) => ({ ...prev, ...updates }))
     const completed = pending.every((track) => updates[track.id])
-    showToast(completed ? `${label} disponible offline` : `Algunas canciones de ${label} no se descargaron`)
+    if (!silent) showToast(completed ? `${label} disponible offline` : `Algunas canciones de ${label} no se descargaron`)
   }
 
   const sortedUsers = useMemo(
@@ -1354,36 +1364,144 @@ export default function Library() {
     )
   }
 
+  // ── Browser-back integration for inner Library layers ──
+  // Opening a collection / DJ album / shared album pushes a history entry tagged
+  // with the resulting layer depth, so the phone's back gesture closes the topmost
+  // layer while KEEPING the active tab/section (Compartidas, Me Gusta…) instead of
+  // leaving the Library. UI back buttons call history.back() so both paths agree.
+  const activeCollectionRef = useRef(activeCollection)
+  activeCollectionRef.current = activeCollection
+  const activeAlbumIdRef = useRef(activeAlbumId)
+  activeAlbumIdRef.current = activeAlbumId
+  const activeSharedAlbumRef = useRef(activeSharedAlbum)
+  activeSharedAlbumRef.current = activeSharedAlbum
+
+  const countOpenLayers = () =>
+    (activeCollectionRef.current ? 1 : 0) +
+    (activeAlbumIdRef.current ? 1 : 0) +
+    (activeSharedAlbumRef.current ? 1 : 0)
+
+  const pushLayerHistory = (depth: number) => {
+    try {
+      window.history.pushState({ ...(window.history.state || {}), xtmLibDepth: depth }, '')
+    } catch {}
+  }
+
+  useEffect(() => {
+    const onPop = () => {
+      const target = Number((window.history.state as { xtmLibDepth?: number } | null)?.xtmLibDepth || 0)
+      let open = countOpenLayers()
+      while (open > target) {
+        if (activeCollectionRef.current) {
+          activeCollectionRef.current = null
+          setActiveCollection(null)
+          setCollectionTitleEditor(null)
+        } else if (activeSharedAlbumRef.current) {
+          activeSharedAlbumRef.current = null
+          setActiveSharedAlbum(null)
+        } else if (activeAlbumIdRef.current) {
+          activeAlbumIdRef.current = null
+          setActiveAlbumId(null)
+        }
+        open -= 1
+      }
+    }
+    window.addEventListener('popstate', onPop)
+    return () => window.removeEventListener('popstate', onPop)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
   const openCollection = (view: CollectionView) => {
     setCollectionQuery('')
+    const wasOpen = !!activeCollectionRef.current
+    activeCollectionRef.current = view
+    // New layer (not replacing an already-open collection): own history entry.
+    if (!wasOpen) pushLayerHistory(countOpenLayers())
     setActiveCollection(normalizeCollectionView(view))
     setCollectionTitleEditor(null)
   }
 
-  const goBackFromCollection = () => {
-    const state = (location.state || {}) as {
-      openLikedCollection?: boolean
-      openPlaylistId?: string
-      openSharedPlaylistId?: string
-      openDjSharedId?: string
-      openDjPlaylistId?: string
-      openProfileEdit?: boolean
-    }
-    const cameFromRouteState =
-      !!state.openLikedCollection ||
-      !!state.openPlaylistId ||
-      !!state.openSharedPlaylistId ||
-      !!state.openDjSharedId ||
-      !!state.openDjPlaylistId
+  // Consume the collection's history entry; the popstate handler does the close.
+  const closeCollectionLayer = () => {
+    if (!activeCollectionRef.current) return
+    window.history.back()
+  }
 
-    if (cameFromRouteState && window.history.length > 1) {
-      navigate(-1)
+  const openAlbumWindow = (albumId: string) => {
+    const wasOpen = !!activeAlbumIdRef.current
+    activeAlbumIdRef.current = albumId
+    if (!wasOpen) pushLayerHistory(countOpenLayers())
+    setActiveAlbumId(albumId)
+  }
+
+  const openSharedAlbumWindow = (label: string) => {
+    const wasOpen = !!activeSharedAlbumRef.current
+    activeSharedAlbumRef.current = label
+    if (!wasOpen) pushLayerHistory(countOpenLayers())
+    setActiveSharedAlbum(label)
+  }
+
+  const goBackFromCollection = () => {
+    setCollectionTitleEditor(null)
+    // The collection got its own history entry on open; going back pops it and the
+    // popstate handler closes the layer, keeping the active tab/section as-is
+    // (it must NOT force the filter back to 'Todos').
+    closeCollectionLayer()
+  }
+
+  const closeRenameCarpeta = () => {
+    if (renameCarpetaSaving) return
+    setRenameCarpeta(null)
+  }
+  const onRenameTouchStart = (e: React.TouchEvent) => {
+    renameStartYRef.current = e.touches[0]?.clientY ?? null
+    setRenameDragging(true)
+  }
+  const onRenameTouchMove = (e: React.TouchEvent) => {
+    const start = renameStartYRef.current
+    if (start == null) return
+    const dy = (e.touches[0]?.clientY ?? start) - start
+    if (dy <= 0) {
+      if (renameSwipeY !== 0) setRenameSwipeY(0)
       return
     }
+    setRenameSwipeY(Math.min(dy, 260))
+  }
+  const onRenameTouchEnd = () => {
+    const offset = renameSwipeY
+    setRenameDragging(false)
+    setRenameSwipeY(0)
+    renameStartYRef.current = null
+    if (offset > 110) closeRenameCarpeta()
+  }
 
-    setActiveCollection(null)
-    setCollectionTitleEditor(null)
-    if (filter !== 'Todos') setFilter('Todos')
+  const submitRenameCarpeta = async () => {
+    if (!renameCarpeta || renameCarpetaSaving) return
+    const nextName = renameCarpeta.value.trim()
+    if (!nextName) {
+      setRenameCarpetaError('Este campo es obligatorio')
+      return
+    }
+    try {
+      setRenameCarpetaSaving(true)
+      await renameDjSoldPlaylist(renameCarpeta.id, nextName)
+      // Keep an open collection of this carpeta in sync, if any.
+      setActiveCollection((prev) =>
+        prev && prev.sourceId === renameCarpeta.id
+          ? {
+              ...prev,
+              title: nextName,
+              groups: prev.groups.map((g, i) => (i === 0 ? { ...g, name: nextName } : g)),
+            }
+          : prev
+      )
+      setRenameCarpeta(null)
+      showToast('Nombre actualizado')
+    } catch (error: any) {
+      showToast(error?.message || 'No se pudo actualizar el nombre')
+    } finally {
+      setRenameCarpetaSaving(false)
+    }
   }
 
   const openSavedMixCollection = (mix: SavedMix) => {
@@ -1405,7 +1523,7 @@ export default function Library() {
 
   const openProfileEditor = () => {
     // Ensure profile editor behaves as a single global sheet in this view.
-    setActiveCollection(null)
+    closeCollectionLayer()
     setShareTarget(null)
     setDjSharePanel(null)
     setDjShareUsers([])
@@ -1435,7 +1553,12 @@ export default function Library() {
       clearRouteOpenState()
       return
     }
+    // NOTE: clearRouteOpenState (history REPLACE) must run BEFORE openCollection
+    // (history PUSH): otherwise the replace lands on the pushed layer entry and the
+    // previous entry keeps the open* state — pressing back would re-open the
+    // collection forever.
     if (state.openLikedCollection && likedSongs.length) {
+      clearRouteOpenState()
       openCollection({
         id: 'liked',
         kind: 'liked',
@@ -1443,13 +1566,13 @@ export default function Library() {
         subtitle: `${likedSongs.length} canciones`,
         groups: [{ id: 'liked', name: 'Me gusta', tracks: likedSongs }],
       })
-      clearRouteOpenState()
       return
     }
 
     if (state.openPlaylistId) {
       const pl = playlists.find((p) => sameId(p.id, state.openPlaylistId))
       if (pl) {
+        clearRouteOpenState()
         openCollection({
           id: pl.id,
           kind: 'playlist',
@@ -1458,13 +1581,13 @@ export default function Library() {
           subtitle: `${pl.tracks.length} canciones`,
           groups: [{ id: pl.id, name: pl.name, tracks: pl.tracks }],
         })
-        clearRouteOpenState()
       }
     }
 
     if (state.openSharedPlaylistId) {
       const shared = sharedPlaylists.find((p) => sameId(p.id, state.openSharedPlaylistId))
       if (shared) {
+        clearRouteOpenState()
         openCollection({
           id: shared.id,
           kind: 'shared',
@@ -1473,7 +1596,6 @@ export default function Library() {
           subtitle: `${shared.tracks.length} canciones · Compartida`,
           groups: [{ id: shared.id, name: shared.name, tracks: shared.tracks || [] }],
         })
-        clearRouteOpenState()
         return
       }
     }
@@ -1486,6 +1608,7 @@ export default function Library() {
           sameId(p.id, state.openDjPlaylistId)
       )
       if (djShared) {
+        clearRouteOpenState()
         openCollection({
           id: `dj_shared_${djShared.id}`,
           kind: 'shared',
@@ -1494,7 +1617,6 @@ export default function Library() {
           subtitle: `${djShared.tracks.length} canciones · DJ ${djShared.djUser.username || djShared.djUser.name}`,
           groups: [{ id: djShared.id, name: djShared.name, tracks: djShared.tracks }],
         })
-        clearRouteOpenState()
         return
       }
     }
@@ -1503,6 +1625,24 @@ export default function Library() {
   useEffect(() => {
     applyCrossfadeScope(getCollectionCrossfadeScope(activeCollection))
   }, [activeCollection?.id, activeCollection?.kind, activeCollection?.sourceId, applyCrossfadeScope])
+
+  // Pre-bake crossfade only when every track is already available locally. Opening
+  // or playing a DJ carpeta must never wait for the whole collection to download.
+  useEffect(() => {
+    const c = activeCollection
+    if (!c || !canUseCollectionCrossfade(c)) return
+    const tracks = c.groups.flatMap((g) => g.tracks)
+    if (!tracks.length) return
+    const prepareBake = () => {
+      const scopeKey = getCollectionCrossfadeScope(c)
+      const scopedSec = scopeKey ? getCrossfadeSecForScope(scopeKey) : crossfadeSec
+      if (scopedSec > 0) usePlayerStore.getState().prepareContinuousWindow(tracks, scopedSec)
+    }
+    if (tracks.every((t) => cachedTrackIds[t.id])) {
+      prepareBake()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeCollection?.id, cachedTrackIds])
 
   useEffect(() => {
     if (!shareTarget) return
@@ -1620,7 +1760,7 @@ export default function Library() {
     showToast(seconds > 0 ? `Crossfade: ${seconds}s` : 'Crossfade desactivado')
   }
 
-  const playWithCollectionCrossfade = (collection: CollectionView | null | undefined, track: Track, queue: Track[]) => {
+  const startCollectionPlayback = (collection: CollectionView | null | undefined, track: Track, queue: Track[]) => {
     const scopeKey = getCollectionCrossfadeScope(collection)
     applyCrossfadeScope(scopeKey)
     const scopedSec = scopeKey ? getCrossfadeSecForScope(scopeKey) : crossfadeSec
@@ -1629,6 +1769,10 @@ export default function Library() {
       return
     }
     play(track, queue)
+  }
+
+  const playWithCollectionCrossfade = (collection: CollectionView | null | undefined, track: Track, queue: Track[]) => {
+    startCollectionPlayback(collection, track, queue)
   }
 
   const playWithCrossfadeScope = (scopeKey: string | null | undefined, track: Track, queue: Track[]) => {
@@ -1925,6 +2069,50 @@ export default function Library() {
     </div>
   ) : null
 
+  const renameCarpetaModal = renameCarpeta ? (
+    <div className="fixed inset-0 z-[200] flex flex-col justify-end">
+      <div className="absolute inset-0 bg-black/40" onClick={closeRenameCarpeta} />
+      <div
+        className={`relative liquid-glass-strong rounded-t-2xl px-5 pt-2 overscroll-contain ${hasMiniPlayer ? 'pb-[calc(max(env(safe-area-inset-bottom),110px)+34px)]' : 'pb-[calc(max(env(safe-area-inset-bottom),60px)+14px)]'}`}
+        style={{
+          marginBottom: 'max(env(safe-area-inset-bottom), 0px)',
+          transform: `translateY(${renameSwipeY}px)`,
+          transition: renameDragging ? 'none' : 'transform 200ms ease-out',
+        }}
+        onTouchStart={onRenameTouchStart}
+        onTouchMove={onRenameTouchMove}
+        onTouchEnd={onRenameTouchEnd}
+        onTouchCancel={onRenameTouchEnd}
+      >
+        <div className="mx-auto mb-2 h-1.5 w-10 rounded-full bg-white/25" />
+        <div className="flex items-center justify-between mb-3">
+          <h3 className="font-bold text-lg">Editar nombre</h3>
+          <button onClick={closeRenameCarpeta} className="w-8 h-8 rounded-full theme-soft flex items-center justify-center shrink-0" aria-label="Cerrar">
+            <Icon name="close" className="text-[18px]" />
+          </button>
+        </div>
+        <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Nombre</label>
+        <input
+          autoFocus
+          value={renameCarpeta.value}
+          onChange={(e) => { setRenameCarpeta((prev) => (prev ? { ...prev, value: e.target.value } : prev)); if (renameCarpetaError) setRenameCarpetaError('') }}
+          onKeyDown={(e) => { if (e.key === 'Enter') void submitRenameCarpeta() }}
+          placeholder="Nombre de la carpeta"
+          className={`w-full mt-1 bg-[#222] rounded-lg px-4 py-3 border outline-none ${renameCarpetaError ? 'border-red-500 focus:border-red-500' : 'border-gray-700 focus:border-xtreme-green'}`}
+        />
+        {renameCarpetaError && <p className="mt-1.5 text-xs font-semibold text-red-400">{renameCarpetaError}</p>}
+        <button
+          onClick={() => void submitRenameCarpeta()}
+          disabled={renameCarpetaSaving}
+          className="w-full mt-4 bg-xtreme-green text-black font-bold py-3 rounded-xl disabled:opacity-50 flex items-center justify-center gap-2"
+        >
+          {renameCarpetaSaving && <Icon name="autorenew" className="animate-spin text-[16px]" />}
+          <span>Actualizar</span>
+        </button>
+      </div>
+    </div>
+  ) : null
+
   const saveUploadDraft = () => {
     if (uploadSubmitting) return
     if (uploadTarget === 'dj_sold') {
@@ -2008,7 +2196,7 @@ export default function Library() {
       return
     }
     await syncDraft(activeDraftSourceId)
-    setActiveCollection(null)
+    closeCollectionLayer()
     setFilter(canViewUploadsAndMixes ? 'Subidas' : 'Todos')
   }
 
@@ -2019,7 +2207,7 @@ export default function Library() {
     if (!activeDraftSourceId) return
     const draft = uploadDrafts.find((d) => d.id === activeDraftSourceId)
     if (!draft) {
-      setActiveCollection(null)
+      closeCollectionLayer()
       return
     }
     const localTracks: Track[] = draft.files.map((file, idx) => ({
@@ -3697,6 +3885,7 @@ export default function Library() {
         )}
 
         {playlistPickerSheet}
+        {renameCarpetaModal}
         {appendingOverlay}
 
         <BpmEditorSheet
@@ -3744,7 +3933,7 @@ export default function Library() {
       <div className="fixed inset-x-0 bottom-0 top-[56px] z-30 theme-app-bg overflow-y-auto pb-28">
         <div className="sticky top-0 liquid-glass z-10 px-4 pt-3 pb-3 flex items-center gap-2">
           <button
-            onClick={() => setActiveAlbumId(null)}
+            onClick={() => window.history.back()}
             className="w-9 h-9 rounded-full theme-soft theme-pressable flex items-center justify-center shrink-0"
             aria-label="Volver"
           >
@@ -3847,6 +4036,9 @@ export default function Library() {
                         <button onClick={() => { setOpenActionsMenuId(null); if (isBusy) return; openAppendFiles(pl.id, 'dj_sold') }} className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2">
                           <Icon name="add" className="text-white" /><span>Subir canciones</span>
                         </button>
+                        <button onClick={() => { setOpenActionsMenuId(null); if (isBusy) return; setRenameCarpetaError(''); setRenameCarpeta({ id: pl.id, value: pl.name }) }} className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2">
+                          <Icon name="edit" className="text-white" /><span>Editar nombre</span>
+                        </button>
                         <button onClick={() => { setOpenActionsMenuId(null); if (isBusy) return; void syncDjSoldLibrary(pl.id) }} className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2">
                           <Icon name="sync" className="text-xtreme-blue" /><span>Sincronizar</span>
                         </button>
@@ -3880,7 +4072,7 @@ export default function Library() {
   const sharedAlbumWindow = activeSharedAlbum ? (
       <div className="fixed inset-x-0 bottom-0 top-[56px] z-30 theme-app-bg overflow-y-auto pb-28">
         <div className="sticky top-0 liquid-glass z-10 px-4 pt-3 pb-3 flex items-center gap-2">
-          <button onClick={() => setActiveSharedAlbum(null)} className="w-9 h-9 rounded-full theme-soft theme-pressable flex items-center justify-center shrink-0" aria-label="Volver">
+          <button onClick={() => window.history.back()} className="w-9 h-9 rounded-full theme-soft theme-pressable flex items-center justify-center shrink-0" aria-label="Volver">
             <Icon name="arrow_back" />
           </button>
           <h1 className="text-xl font-bold truncate flex-1">{activeSharedAlbum}</h1>
@@ -3914,7 +4106,22 @@ export default function Library() {
                         onClick={() => {
                           if (!pl.canPlay) return showToast('Esta pista no está disponible en este momento')
                           if (!pl.tracks.length) return
-                          currentTrack?.id === pl.tracks[0].id ? togglePlay() : playWithCrossfadeScope(`dj-sold:${pl.id}`, pl.tracks[0], pl.tracks)
+                          // Start immediately. Offline download remains an explicit
+                          // action and must not block the first track.
+                          currentTrack?.id === pl.tracks[0].id
+                            ? togglePlay()
+                            : playWithCollectionCrossfade(
+                                {
+                                  id: `dj_shared_${pl.id}`,
+                                  kind: 'shared',
+                                  sourceId: pl.id,
+                                  title: pl.name,
+                                  subtitle: `${pl.tracks.length} canciones · DJ ${pl.djUser.username || pl.djUser.name}`,
+                                  groups: [{ id: pl.id, name: pl.name, tracks: pl.tracks }],
+                                },
+                                pl.tracks[0],
+                                pl.tracks
+                              )
                         }}
                         className="w-11 h-11 rounded-full bg-[#202226] hover:bg-[#2a2f38] text-white flex items-center justify-center transition-transform active:scale-95 shrink-0"
                       >
@@ -4616,14 +4823,14 @@ export default function Library() {
                 {djAlbums.map((album) => (
                   <div key={album.id} className="rounded-xl theme-pressable mb-1">
                     <div className="flex items-center gap-3 p-3">
-                      <button onClick={() => setActiveAlbumId(album.id)} className="w-11 h-11 rounded-lg theme-soft overflow-hidden flex items-center justify-center shrink-0">
+                      <button onClick={() => openAlbumWindow(album.id)} className="w-11 h-11 rounded-lg theme-soft overflow-hidden flex items-center justify-center shrink-0">
                         {album.cover ? (
                           <img src={album.cover} alt={album.name} className="w-full h-full object-cover" />
                         ) : (
                           <Icon name="album" className="text-xtreme-green text-xl" />
                         )}
                       </button>
-                      <button onClick={() => setActiveAlbumId(album.id)} className="flex-1 min-w-0 text-left">
+                      <button onClick={() => openAlbumWindow(album.id)} className="flex-1 min-w-0 text-left">
                         <p className="font-bold truncate">{album.name}</p>
                         <p className="text-xs text-gray-400">{album.playlistIds.length} carpetas</p>
                       </button>
@@ -4631,14 +4838,14 @@ export default function Library() {
                         open={openActionsMenuId === `album:${album.id}`}
                         onToggle={() => setOpenActionsMenuId((prev) => (prev === `album:${album.id}` ? null : `album:${album.id}`))}
                       >
-                        <button onClick={() => { setOpenActionsMenuId(null); setActiveAlbumId(album.id) }} className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2">
+                        <button onClick={() => { setOpenActionsMenuId(null); openAlbumWindow(album.id) }} className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2">
                           <Icon name="folder_open" className="text-xtreme-blue" /><span>Abrir</span>
                         </button>
                         <button onClick={() => { setOpenActionsMenuId(null); void handleDeleteDjAlbum(album.id); showToast('Álbum eliminado') }} className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2">
                           <Icon name="delete" className="text-red-400" /><span>Eliminar álbum</span>
                         </button>
                       </ActionsDropdown>
-                      <button onClick={() => setActiveAlbumId(album.id)} className="w-9 h-9 rounded-full theme-soft theme-pressable flex items-center justify-center shrink-0">
+                      <button onClick={() => openAlbumWindow(album.id)} className="w-9 h-9 rounded-full theme-soft theme-pressable flex items-center justify-center shrink-0">
                         <Icon name="chevron_right" className="text-gray-300" />
                       </button>
                     </div>
@@ -4646,7 +4853,7 @@ export default function Library() {
                 ))}
                 {ungroupedDjSold.length > 0 && (
                   <div className="rounded-xl theme-pressable mb-1">
-                    <button onClick={() => setActiveAlbumId('__none__')} className="w-full flex items-center gap-3 p-3 text-left">
+                    <button onClick={() => openAlbumWindow('__none__')} className="w-full flex items-center gap-3 p-3 text-left">
                       <div className="w-11 h-11 rounded-lg theme-soft flex items-center justify-center shrink-0">
                         <Icon name="folder_open" className="text-gray-300 text-xl" />
                       </div>
@@ -4681,7 +4888,7 @@ export default function Library() {
           ) : (
             <>
               <div className="flex items-center justify-between mb-3 gap-2">
-                <button onClick={() => setActiveAlbumId(null)} className="flex items-center gap-1 text-sm theme-text-secondary">
+                <button onClick={() => window.history.back()} className="flex items-center gap-1 text-sm theme-text-secondary">
                   <Icon name="arrow_back" className="text-[18px]" />
                   <span className="truncate max-w-[60vw]">{currentAlbumLabel}</span>
                 </button>
@@ -4977,21 +5184,35 @@ export default function Library() {
           {djSharedPlaylists.length === 0 ? (
             <p className="text-sm text-gray-500">No tienes pistas de DJ compartidas.</p>
           ) : (
-            <div className="space-y-1 list-end-safe">
-              {sharedAlbumGroups.map((group) => (
-                <div key={group.label} className="rounded-xl theme-pressable mb-1">
-                  <button onClick={() => setActiveSharedAlbum(group.label)} className="w-full flex items-center gap-3 p-3 text-left">
-                    <div className="w-11 h-11 rounded-lg theme-soft flex items-center justify-center shrink-0">
+            <div className={viewMode === 'grid' ? 'grid grid-cols-2 gap-2 list-end-safe' : 'space-y-1 list-end-safe'}>
+              {sharedAlbumGroups.map((group) =>
+                viewMode === 'grid' ? (
+                  <button
+                    key={group.label}
+                    onClick={() => openSharedAlbumWindow(group.label)}
+                    className="w-full rounded-xl p-4 text-left theme-surface theme-pressable min-h-[124px]"
+                  >
+                    <div className="w-12 h-12 rounded-lg theme-soft flex items-center justify-center mb-3">
                       <Icon name="album" className="text-xtreme-green text-xl" />
                     </div>
-                    <div className="flex-1 min-w-0">
-                      <p className="font-bold truncate">{group.label}</p>
-                      <p className="text-xs text-gray-400">{group.items.length} {group.items.length === 1 ? 'carpeta' : 'carpetas'}</p>
-                    </div>
-                    <Icon name="chevron_right" className="text-gray-300" />
+                    <p className="font-bold truncate">{group.label}</p>
+                    <p className="text-xs text-gray-400">{group.items.length} {group.items.length === 1 ? 'carpeta' : 'carpetas'}</p>
                   </button>
-                </div>
-              ))}
+                ) : (
+                  <div key={group.label} className="rounded-xl theme-pressable mb-1">
+                    <button onClick={() => openSharedAlbumWindow(group.label)} className="w-full flex items-center gap-3 p-3 text-left">
+                      <div className="w-11 h-11 rounded-lg theme-soft flex items-center justify-center shrink-0">
+                        <Icon name="album" className="text-xtreme-green text-xl" />
+                      </div>
+                      <div className="flex-1 min-w-0">
+                        <p className="font-bold truncate">{group.label}</p>
+                        <p className="text-xs text-gray-400">{group.items.length} {group.items.length === 1 ? 'carpeta' : 'carpetas'}</p>
+                      </div>
+                      <Icon name="chevron_right" className="text-gray-300" />
+                    </button>
+                  </div>
+                )
+              )}
             </div>
           )}
         </div>
@@ -6029,6 +6250,7 @@ export default function Library() {
         </div>
       )}
 
+      {renameCarpetaModal}
       {playlistPickerSheet}
 
       {toast && (

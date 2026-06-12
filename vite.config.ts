@@ -25,6 +25,12 @@ export default defineConfig({
       },
       workbox: {
         globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2}'],
+        // Serve the precached app shell (index.html) for ANY navigation request when
+        // the network is unavailable, so the PWA boots offline (close & reopen while
+        // offline still loads). API and stream requests are excluded so they never
+        // receive the HTML shell instead of their real (failing) response.
+        navigateFallback: 'index.html',
+        navigateFallbackDenylist: [/^\/api\//],
         runtimeCaching: [
           {
             urlPattern: ({ url }) => url.pathname.startsWith('/api/search'),
