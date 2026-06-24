@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { useAuthStore } from '../stores/authStore'
+import OtpInput from '../components/OtpInput'
 
 const Icon = ({ name, className = '' }: { name: string; className?: string }) => (
   <span className={`material-icons ${className}`}>{name}</span>
@@ -153,15 +154,9 @@ export default function ResetPassword() {
               {mfaRequired && (
                 <div>
                   <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Código MFA</label>
-                  <input
-                    type="text"
-                    value={mfaCode}
-                    onChange={(e) => setMfaCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                    placeholder="123456"
-                    inputMode="numeric"
-                    maxLength={6}
-                    className="mt-1 w-full bg-[#1a1a1a] border border-gray-800 rounded-xl px-4 py-3 text-white text-sm outline-none focus:border-xtreme-green transition-colors tracking-[0.4em]"
-                  />
+                  <div className="mt-2">
+                    <OtpInput value={mfaCode} onChange={setMfaCode} boxClassName="bg-[#1a1a1a] border border-gray-800 text-white" />
+                  </div>
                 </div>
               )}
 

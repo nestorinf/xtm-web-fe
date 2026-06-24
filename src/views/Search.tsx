@@ -7,6 +7,7 @@ import type { Track } from '../stores/libraryStore'
 import { getEffectiveTrackBpm, setStoredTrackBpm } from '../utils/bpmStore'
 import { formatTrackMeta } from '../utils/trackMeta'
 import BpmEditorSheet from '../components/BpmEditorSheet'
+import { SkeletonTrackList } from '../components/Skeleton'
 
 const Icon = ({ name, className = '' }: { name: string; className?: string }) => (
   <span className={`material-icons ${className}`}>{name}</span>
@@ -417,7 +418,7 @@ export default function Search() {
       <div className="sticky top-0 theme-app-bg z-20 px-4 pt-4 pb-3">
         <div className="flex p-1 rounded-full theme-soft border">
           {([
-            { id: 'youtube' as const, label: 'YouTube' },
+            { id: 'youtube' as const, label: 'Explorar' },
             { id: 'xtm' as const, label: 'XTM' },
           ]).map((opt) => {
             const isActive = searchSource === opt.id
@@ -425,11 +426,10 @@ export default function Search() {
               <button
                 key={opt.id}
                 onClick={() => selectSource(opt.id)}
-                className={`flex-1 py-2.5 rounded-full text-sm font-bold transition-all ${
-                  isActive
+                className={`flex-1 py-2.5 rounded-full text-sm font-bold transition-all ${isActive
                     ? 'theme-surface shadow-[var(--press-shadow-soft)]'
                     : 'theme-text-secondary'
-                }`}
+                  }`}
                 aria-pressed={isActive}
               >
                 {opt.label}
@@ -441,9 +441,8 @@ export default function Search() {
 
       {/* Loading state */}
       {loading && (
-        <div className="flex flex-col items-center justify-center py-16 space-y-4">
-          <div className="w-10 h-10 border-3 border-xtreme-green border-t-transparent rounded-full animate-spin" style={{ borderWidth: 3 }} />
-          <p className="text-gray-400 text-sm">Estamos buscando lo mejor para ti...</p>
+        <div className="px-3">
+          <SkeletonTrackList count={8} />
         </div>
       )}
 
@@ -652,41 +651,43 @@ export default function Search() {
         >
           <div className="absolute inset-0 bg-black/60" onClick={() => setSheetSong(null)} />
           <div className={`transform transition-transform duration-300 ease-out ${sheetSongEntered ? 'translate-y-0' : 'translate-y-full'}`}>
-          <div
-            className="relative liquid-glass-strong rounded-t-2xl text-white overflow-y-auto no-scrollbar overscroll-contain max-h-[calc(100dvh-96px)]"
-            style={{
-              paddingBottom: 'calc(max(env(safe-area-inset-bottom),12px) + 104px)',
-              transform: `translateY(${sheetSongSwipeOffsetY}px)`,
-              transition: sheetSongSwipeDragging
-                ? 'none'
-                : (sheetSongSwipeClosing
-                  ? 'transform 240ms cubic-bezier(0.16, 1, 0.3, 1)'
-                  : 'transform 320ms cubic-bezier(0.22, 1, 0.36, 1)'),
-              willChange: 'transform',
-            }}
-          >
-            <div className="w-12 h-1 rounded-full bg-white/20 mx-auto mt-3 mb-1" />
-            <div className="flex items-center px-5 py-4 border-b border-gray-800">
-              <img src={sheetSong.thumbnail} alt={sheetSong.title} className="w-12 h-12 rounded object-cover mr-4" />
-              <div className="min-w-0">
-                <p className="font-bold truncate">{sheetSong.title}</p>
-                <p className="text-sm text-gray-400 truncate">{sheetSong.channel || 'Sin canal'} · {formatTrackMeta(sheetSong)}</p>
+            <div
+              className="relative liquid-glass-strong rounded-t-2xl text-white overflow-y-auto no-scrollbar overscroll-contain max-h-[calc(100dvh-96px)]"
+              style={{
+                paddingBottom: hasMiniPlayer
+                  ? 'calc(max(env(safe-area-inset-bottom),12px) + 168px)'
+                  : 'calc(max(env(safe-area-inset-bottom),12px) + 104px)',
+                transform: `translateY(${sheetSongSwipeOffsetY}px)`,
+                transition: sheetSongSwipeDragging
+                  ? 'none'
+                  : (sheetSongSwipeClosing
+                    ? 'transform 240ms cubic-bezier(0.16, 1, 0.3, 1)'
+                    : 'transform 320ms cubic-bezier(0.22, 1, 0.36, 1)'),
+                willChange: 'transform',
+              }}
+            >
+              <div className="w-12 h-1 rounded-full bg-white/20 mx-auto mt-3 mb-1" />
+              <div className="flex items-center px-5 py-4 border-b border-gray-800">
+                <img src={sheetSong.thumbnail} alt={sheetSong.title} className="w-12 h-12 rounded object-cover mr-4" />
+                <div className="min-w-0">
+                  <p className="font-bold truncate">{sheetSong.title}</p>
+                  <p className="text-sm text-gray-400 truncate">{sheetSong.channel || 'Sin canal'} · {formatTrackMeta(sheetSong)}</p>
+                </div>
+              </div>
+              <div className="py-2">
+                {[
+                  { icon: isLiked(sheetSong.id) ? 'favorite' : 'favorite_border', label: isLiked(sheetSong.id) ? 'Quitar de Me Gusta' : 'Guardar en Me Gusta', color: isLiked(sheetSong.id) ? 'text-xtreme-green' : 'text-gray-300', action: () => { toggleLike(sheetSong); setSheetSong(null) } },
+                  { icon: 'playlist_add', label: 'Agregar a Playlist', color: 'text-gray-300', action: () => openPlaylistDialog(sheetSong) },
+                  { icon: 'queue_music', label: 'Agregar a cola', color: 'text-gray-300', action: () => addToQueue(sheetSong) },
+                ].map(item => (
+                  <button key={item.label} onClick={item.action}
+                    className="w-full flex items-center space-x-4 px-5 py-3.5 hover:bg-white/5 transition-colors">
+                    <Icon name={item.icon} className={`${item.color} text-xl`} />
+                    <span className="font-semibold text-white">{item.label}</span>
+                  </button>
+                ))}
               </div>
             </div>
-            <div className="py-2">
-              {[
-                { icon: isLiked(sheetSong.id) ? 'favorite' : 'favorite_border', label: isLiked(sheetSong.id) ? 'Quitar de Me Gusta' : 'Guardar en Me Gusta', color: isLiked(sheetSong.id) ? 'text-xtreme-green' : 'text-gray-300', action: () => { toggleLike(sheetSong); setSheetSong(null) } },
-                { icon: 'playlist_add', label: 'Agregar a Playlist', color: 'text-gray-300', action: () => openPlaylistDialog(sheetSong) },
-                { icon: 'queue_music', label: 'Agregar a cola', color: 'text-gray-300', action: () => addToQueue(sheetSong) },
-              ].map(item => (
-                <button key={item.label} onClick={item.action}
-                  className="w-full flex items-center space-x-4 px-5 py-3.5 hover:bg-white/5 transition-colors">
-                  <Icon name={item.icon} className={`${item.color} text-xl`} />
-                  <span className="font-semibold text-white">{item.label}</span>
-                </button>
-              ))}
-            </div>
-          </div>
           </div>
         </div>
       )}

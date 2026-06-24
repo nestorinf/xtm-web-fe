@@ -394,6 +394,78 @@ const getCachedResponse = async (src: string) => {
   }
 }
 
+// Download ONE track to the offline store while reporting byte-level progress
+// (0–100). Reads the response body as a stream and compares received bytes against
+// Content-Length, so the UI can show a real per-song percentage. Returns true if the
+// track ended up stored. onProgress(percent) — percent is -1 when the server sends no
+// Content-Length (indeterminate); otherwise 0..100.
+export const downloadTrackWithProgress = async (
+  track: Track,
+  onProgress?: (percent: number) => void,
+): Promise<boolean> => {
+  const src = getTrackStreamUrl(track)
+  if (!src || src.startsWith('blob:') || src.startsWith('data:')) {
+    onProgress?.(100)
+    return true
+  }
+  if (await isOfflineTrackStored(track, src)) {
+    onProgress?.(100)
+    return true
+  }
+  if (canUseBrowserCache()) {
+    const existing = await getCachedResponse(src)
+    if (existing) {
+      onProgress?.(100)
+      return true
+    }
+  }
+
+  onProgress?.(0)
+  const { response } = await fetchStreamWithFallback(track, src)
+  if (!response.ok) return false
+
+  const total = Number(response.headers.get('Content-Length') || 0)
+  const contentType = response.headers.get('Content-Type') || 'audio/mpeg'
+  let blob: Blob
+
+  if (response.body && typeof response.body.getReader === 'function') {
+    const reader = response.body.getReader()
+    const chunks: BlobPart[] = []
+    let received = 0
+    if (!total) onProgress?.(-1)
+    for (;;) {
+      // eslint-disable-next-line no-await-in-loop
+      const { done, value } = await reader.read()
+      if (done) break
+      if (value) {
+        chunks.push(value)
+        received += value.length
+        if (total > 0) onProgress?.(Math.min(99, Math.round((received / total) * 100)))
+      }
+    }
+    blob = new Blob(chunks, { type: contentType })
+  } else {
+    // Streaming not available — fall back to a plain (no-progress) download.
+    if (!total) onProgress?.(-1)
+    blob = await response.blob()
+  }
+
+  if (!blob.size) return false
+  await saveOfflineTrackBlob(track, src, blob)
+  if (canUseBrowserCache()) {
+    try {
+      const cache = await caches.open(OFFLINE_AUDIO_CACHE)
+      await cache.put(
+        src,
+        new Response(blob, { headers: { 'Content-Type': blob.type, 'Content-Length': String(blob.size) } }),
+      )
+    } catch {}
+  }
+  if (isYouTubeUrl(track.url)) void warmServerTrack(track)
+  onProgress?.(100)
+  return true
+}
+
 export const cacheTrackInBackground = async (track: Track, options?: { force?: boolean }) => {
   const force = !!options?.force
   if (!force && isYouTubeUrl(track.url) && !ENABLE_YOUTUBE_BACKGROUND_CACHE) return

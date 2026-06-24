@@ -31,6 +31,7 @@ export default function BpmEditorSheet({
   const [swipeOffsetY, setSwipeOffsetY] = useState(0)
   const [swipeDragging, setSwipeDragging] = useState(false)
   const [swipeClosing, setSwipeClosing] = useState(false)
+
   const SWIPE_CLOSE_THRESHOLD = 140
   const SWIPE_DRAG_RESISTANCE = 0.62
 
@@ -77,7 +78,6 @@ export default function BpmEditorSheet({
           setSwipeDragging(false)
           return
         }
-        // Softer drag for mobile feel (less abrupt movement)
         const softened = Math.pow(delta, 0.96) * SWIPE_DRAG_RESISTANCE
         setSwipeDragging(true)
         setSwipeOffsetY(softened)
@@ -109,76 +109,76 @@ export default function BpmEditorSheet({
       <div
         className={`transform transition-transform duration-300 ease-out ${entered ? 'translate-y-0' : 'translate-y-full'}`}
       >
-      <div
-        className="relative liquid-glass-strong rounded-t-2xl p-5"
-        style={{
-          paddingBottom: `calc(20px + ${Math.max(0, offsetBottomPx)}px)`,
-          transform: `translateY(${swipeOffsetY}px)`,
-          transition: swipeDragging
-            ? 'none'
-            : (swipeClosing
-              ? 'transform 240ms cubic-bezier(0.16, 1, 0.3, 1)'
-              : 'transform 320ms cubic-bezier(0.22, 1, 0.36, 1)'),
-          willChange: 'transform',
-        }}
-      >
-        <div className="w-12 h-1 rounded-full bg-white/20 mx-auto mb-4" />
-        <div className="flex items-start gap-3">
-          <div className="w-10 h-10 rounded-full bg-[#1f2530] flex items-center justify-center shrink-0">
-            <Icon name="speed" className="text-xtreme-green" />
+        <div
+          className="relative liquid-glass-strong rounded-t-2xl p-5"
+          style={{
+            paddingBottom: `calc(20px + ${Math.max(0, offsetBottomPx)}px)`,
+            transform: `translateY(${swipeOffsetY}px)`,
+            transition: swipeDragging
+              ? 'none'
+              : (swipeClosing
+                ? 'transform 240ms cubic-bezier(0.16, 1, 0.3, 1)'
+                : 'transform 320ms cubic-bezier(0.22, 1, 0.36, 1)'),
+            willChange: 'transform',
+          }}
+        >
+          <div className="w-12 h-1 rounded-full bg-white/20 mx-auto mb-4" />
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-full bg-[#1f2530] flex items-center justify-center shrink-0">
+              <Icon name="speed" className="text-xtreme-green" />
+            </div>
+            <div className="min-w-0">
+              <h3 className="font-bold text-lg text-white">{title}</h3>
+              {subtitle && <p className="text-sm text-gray-400 truncate">{subtitle}</p>}
+            </div>
           </div>
-          <div className="min-w-0">
-            <h3 className="font-bold text-lg text-white">{title}</h3>
-            {subtitle && <p className="text-sm text-gray-400 truncate">{subtitle}</p>}
-          </div>
-        </div>
 
-        <div className="mt-4">
-          <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">BPM</label>
-          <input
-            value={value}
-            onChange={(e) => {
-              setValue(e.target.value)
-              if (error) setError('')
-            }}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') handleSave()
-            }}
-            inputMode="numeric"
-            type="number"
-            min={40}
-            max={260}
-            step={1}
-            className="w-full mt-1 bg-[#222] rounded-lg px-4 py-3 border border-gray-700 focus:border-xtreme-green outline-none text-white"
-            placeholder="Ejemplo: 128"
-          />
-          <div className="mt-2 flex items-center justify-between">
-            <p className={`text-xs ${error ? 'text-red-300' : 'text-gray-500'}`}>
-              {error || 'Rango recomendado: 40 - 260 BPM'}
-            </p>
-            <p className="text-xs text-xtreme-green font-bold">
-              {normalizedPreview ? `${normalizedPreview} BPM` : '--'}
-            </p>
+          <div className="mt-4">
+            <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">BPM</label>
+            <input
+              value={value}
+              onChange={(e) => {
+                setValue(e.target.value)
+                if (error) setError('')
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') handleSave()
+              }}
+              inputMode="numeric"
+              type="number"
+              min={40}
+              max={260}
+              step={1}
+              className="w-full mt-1 bg-[#222] rounded-lg px-4 py-3 border border-gray-700 focus:border-xtreme-green outline-none text-white"
+              placeholder="Ejemplo: 128"
+            />
+            <div className="mt-2 flex items-center justify-between">
+              <p className={`text-xs ${error ? 'text-red-300' : 'text-gray-500'}`}>
+                {error || 'Rango recomendado: 40 - 260 BPM'}
+              </p>
+              <p className="text-xs text-xtreme-green font-bold">
+                {normalizedPreview ? `${normalizedPreview} BPM` : '--'}
+              </p>
+            </div>
+          </div>
+
+          <div className="mt-5 flex gap-3">
+            <button
+              type="button"
+              onClick={onClose}
+              className="flex-1 py-3 rounded-xl bg-[#2a2a2a] text-gray-200 font-bold"
+            >
+              Cancelar
+            </button>
+            <button
+              type="button"
+              onClick={handleSave}
+              className="flex-1 py-3 rounded-xl bg-xtreme-green text-black font-bold"
+            >
+              Guardar BPM
+            </button>
           </div>
         </div>
-
-        <div className="mt-5 flex gap-3">
-          <button
-            type="button"
-            onClick={onClose}
-            className="flex-1 py-3 rounded-xl bg-[#2a2a2a] text-gray-200 font-bold"
-          >
-            Cancelar
-          </button>
-          <button
-            type="button"
-            onClick={handleSave}
-            className="flex-1 py-3 rounded-xl bg-xtreme-green text-black font-bold"
-          >
-            Guardar BPM
-          </button>
-        </div>
-      </div>
       </div>
     </div>
   )

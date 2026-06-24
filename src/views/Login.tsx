@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { useNavigate, Link, useLocation } from 'react-router-dom'
 import { useAuthStore } from '../stores/authStore'
 import { useLibraryStore } from '../stores/libraryStore'
+import OtpInput from '../components/OtpInput'
 
 const Icon = ({ name, className = '' }: { name: string; className?: string }) => (
   <span className={`material-icons ${className}`}>{name}</span>
@@ -109,15 +110,9 @@ export default function Login() {
             </p>
             <div>
               <label className="text-xs theme-text-muted font-semibold uppercase tracking-wider">Código MFA</label>
-              <input
-                type="text"
-                value={mfaCode}
-                onChange={e => setMfaCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                placeholder="123456"
-                inputMode="numeric"
-                maxLength={6}
-                className="mt-1 w-full theme-surface border rounded-xl px-4 py-3 text-sm outline-none focus:border-xtreme-green transition-colors tracking-[0.4em]"
-              />
+              <div className="mt-2">
+                <OtpInput value={mfaCode} onChange={setMfaCode} autoFocus />
+              </div>
             </div>
             {error && <p className="text-red-400 text-sm">{error}</p>}
             <button type="submit" disabled={loading}

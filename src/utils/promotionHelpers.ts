@@ -1,0 +1,117 @@
+export type PromotionEditorState = {
+  mode: 'create' | 'edit'
+  promotionId?: string
+  djSoldTrackId?: string
+  djSoldPlaylistId: string
+  // Carpetas públicas no tienen precio (se entregan gratis) y se propagan a todos
+  // por defecto; el editor usa este flag para bloquear el campo precio y ocultar
+  // los tabs de Vendidas/Pendientes en el detalle de la promoción.
+  isPublicFolder: boolean
+  title: string
+  releaseDate: string
+  endDate: string
+  propagate: boolean
+  active: boolean
+  priceNow: string
+  currencyId: string
+  coverFile: File | null
+  coverPreview: string
+  originalTitle: string
+  originalReleaseDate: string
+  originalEndDate: string
+  originalPriceNow: number
+}
+
+export const toDateInputValue = (iso?: string | null): string => {
+  if (!iso) return ''
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return ''
+  return date.toISOString().slice(0, 10)
+}
+
+export const toStartOfDay = (date: Date): Date => {
+  const d = new Date(date)
+  d.setHours(0, 0, 0, 0)
+  return d
+}
+
+export const parseDateInputValue = (value?: string | null): Date | null => {
+  const raw = String(value || '').trim()
+  if (!raw) return null
+  const [yearRaw, monthRaw, dayRaw] = raw.split('-')
+  const year = Number(yearRaw)
+  const month = Number(monthRaw)
+  const day = Number(dayRaw)
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return null
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null
+  const date = new Date(year, month - 1, day)
+  if (Number.isNaN(date.getTime())) return null
+  return date
+}
+
+export const formatDateInputValue = (date: Date | null): string => {
+  if (!date || Number.isNaN(date.getTime())) return ''
+  const year = date.getFullYear()
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
+  return `${year}-${month}-${day}`
+}
+
+export const normalizePromotionPriceInput = (raw: string): string => {
+  const cleaned = String(raw || '').replace(',', '.').replace(/[^0-9.]/g, '')
+  if (!cleaned) return ''
+  const parts = cleaned.split('.')
+  const integerPart = String(parts[0] || '0').replace(/^0+(?=\d)/, '')
+  const decimalPart = parts.slice(1).join('').slice(0, 2)
+  if (!cleaned.includes('.')) return integerPart || '0'
+  return `${integerPart || '0'}.${decimalPart}`
+}
+
+export const parsePromotionPrice = (value: string): number => {
+  const normalized = normalizePromotionPriceInput(value)
+  if (!normalized) return 0
+  const parsed = Number(normalized)
+  if (!Number.isFinite(parsed)) return 0
+  return Math.max(0, parsed)
+}
+
+export const formatPromotionPrice = (value: string): string => parsePromotionPrice(value).toFixed(2)
+
+export const hasPromotionKeyChanges = (
+  original: { title: string; releaseDate: string; endDate: string; priceNow: number },
+  next: { title: string; releaseDate: string; endDate: string; priceNow: number; coverFile: File | null }
+): boolean =>
+  !!next.coverFile ||
+  original.title.trim() !== next.title.trim() ||
+  original.releaseDate.trim() !== next.releaseDate.trim() ||
+  original.endDate.trim() !== next.endDate.trim() ||
+  Math.abs(original.priceNow - next.priceNow) > 0.0001
+
+export const compressPromotionCover = async (file: File): Promise<File> => {
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result || ''))
+    reader.onerror = () => reject(new Error('No se pudo leer imagen'))
+    reader.readAsDataURL(file)
+  })
+  const image = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const img = new Image()
+    img.onload = () => resolve(img)
+    img.onerror = () => reject(new Error('No se pudo procesar imagen'))
+    img.src = dataUrl
+  })
+  const maxSize = 1200
+  const ratio = Math.min(1, maxSize / Math.max(image.width, image.height))
+  const width = Math.max(1, Math.round(image.width * ratio))
+  const height = Math.max(1, Math.round(image.height * ratio))
+  const canvas = document.createElement('canvas')
+  canvas.width = width
+  canvas.height = height
+  const ctx = canvas.getContext('2d')
+  if (!ctx) throw new Error('No se pudo comprimir imagen')
+  ctx.drawImage(image, 0, 0, width, height)
+  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/webp', 0.82))
+  if (!blob) throw new Error('No se pudo comprimir imagen')
+  const baseName = (file.name || 'cover').replace(/\.[^/.]+$/, '')
+  return new File([blob], `${baseName}.webp`, { type: 'image/webp' })
+}

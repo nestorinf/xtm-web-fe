@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useLocation, useNavigate, useParams } from 'react-router-dom'
 import { useAuthStore } from '../stores/authStore'
-import { useLibraryStore, type PromotionSaleItem, type TrackPromotionItem } from '../stores/libraryStore'
+import { useLibraryStore, type TrackPromotionItem } from '../stores/libraryStore'
 
 const Icon = ({ name, className = '' }: { name: string; className?: string }) => (
   <span className={`material-icons ${className}`}>{name}</span>
@@ -19,21 +19,40 @@ const isPromotionCurrentlyActive = (promotion: TrackPromotionItem) => {
   return true
 }
 
+type DetailTab = 'tracks' | 'sold' | 'pending'
+
 export default function DjPromotions() {
   const navigate = useNavigate()
+  const location = useLocation()
+  const { promotionId } = useParams<{ promotionId?: string }>()
+  const fromDjProfileId = (location.state as { fromDjProfileId?: string } | null)?.fromDjProfileId
   const authUser = useAuthStore((s) => s.user)
   const fetchMyPromotions = useLibraryStore((s) => s.fetchMyPromotions)
   const fetchPromotionSales = useLibraryStore((s) => s.fetchPromotionSales)
+  const fetchActivePromotions = useLibraryStore((s) => s.fetchActivePromotions)
   const myPromotions = useLibraryStore((s) => s.myPromotions)
+  const activePromotions = useLibraryStore((s) => s.activePromotions)
   const promotionSales = useLibraryStore((s) => s.promotionSales)
   const releasePromotionPurchase = useLibraryStore((s) => s.releasePromotionPurchase)
   const rejectPromotionPurchase = useLibraryStore((s) => s.rejectPromotionPurchase)
   const [loading, setLoading] = useState(false)
   const [workingPurchaseId, setWorkingPurchaseId] = useState<string | null>(null)
-  const [openPendingId, setOpenPendingId] = useState<string | null>(null)
   const [toast, setToast] = useState('')
 
-  const canAccess = authUser?.role === 'DJ' || authUser?.role === 'ADMINISTRADOR' || authUser?.role === 'ROOT'
+  // Detalle por promoción — la fuente de verdad es el param de la URL, igual que
+  // las carpetas DJ (/dj/:userId/folder/...). Así el detalle es un deep-link real
+  // (funciona con refresh y con el botón atrás del navegador) y no depende de
+  // location.state, que se perdía/desincronizaba al navegar desde DjProfile.
+  const [detailTab, setDetailTab] = useState<DetailTab>('tracks')
+  const selectedPromotionId = promotionId ? String(promotionId) : null
+
+  const isAdminOrRoot = authUser?.role === 'ADMINISTRADOR' || authUser?.role === 'ROOT'
+  const canAccess = authUser?.role === 'DJ' || isAdminOrRoot
+  // Admin/Root actúan como DJ master sin importar permisos asignados.
+  const isMasterDj =
+    isAdminOrRoot ||
+    (authUser?.permissions ?? []).includes('dj_master_access') ||
+    (authUser?.permissions ?? []).includes('sold_track_promotion_master')
 
   const showToast = (message: string) => {
     setToast(message)
@@ -44,7 +63,9 @@ export default function DjPromotions() {
     if (!canAccess) return
     setLoading(true)
     try {
-      await Promise.all([fetchMyPromotions(), fetchPromotionSales()])
+      // fetchActivePromotions trae también promociones de otros DJs, necesarias para
+      // poder cargar el detalle de una promoción ajena (por id) aunque no sea propia.
+      await Promise.all([fetchMyPromotions(), fetchPromotionSales(), fetchActivePromotions()])
     } finally {
       setLoading(false)
     }
@@ -54,28 +75,39 @@ export default function DjPromotions() {
     void refresh()
   }, [canAccess])
 
-  const promotionRows = useMemo(() => {
-    return myPromotions.map((promotion) => {
-      const sales = promotionSales.filter((sale) => sale.promotion.id === promotion.id)
-      const released = sales.filter((sale) => sale.status === 'RELEASED').length
-      const pending = sales.filter((sale) => sale.status === 'PENDING').length
-      const rejected = sales.filter((sale) => sale.status === 'REJECTED').length
-      return {
-        promotion,
-        sales,
-        released,
-        pending,
-        rejected,
-      }
-    })
-  }, [myPromotions, promotionSales])
+  // Resetea la pestaña del detalle cada vez que cambia la promoción abierta por URL.
+  useEffect(() => {
+    setDetailTab('tracks')
+  }, [selectedPromotionId])
+
+  const selectedPromotion = useMemo(
+    () =>
+      myPromotions.find((p) => p.id === selectedPromotionId) ||
+      activePromotions.find((p) => p.id === selectedPromotionId) ||
+      null,
+    [myPromotions, activePromotions, selectedPromotionId]
+  )
+
+  // Una promoción presente en myPromotions es propia (el backend puede omitir djUser
+  // en /mine, por eso no basta comparar por id).
+  const isOwnerOfSelected =
+    !!selectedPromotion &&
+    (myPromotions.some((p) => p.id === selectedPromotion.id) ||
+      String(selectedPromotion.djUser?.id || '') === String(authUser?.id || ''))
+
+  const canSeeFullDetails = isOwnerOfSelected || isMasterDj
+
+  const selectedSales = useMemo(
+    () => promotionSales.filter((s) => s.promotion.id === selectedPromotionId),
+    [promotionSales, selectedPromotionId]
+  )
 
   const kpi = useMemo(() => {
     const active = myPromotions.filter(isPromotionCurrentlyActive).length
     const inactive = Math.max(0, myPromotions.length - active)
-    const priceByPromotionId = new Map(myPromotions.map((promotion) => [promotion.id, Number(promotion.priceNow || 0)]))
     const soldSales = promotionSales.filter((sale) => sale.status !== 'REJECTED')
     const soldCount = soldSales.length
+    const priceByPromotionId = new Map(myPromotions.map((p) => [p.id, Number(p.priceNow || 0)]))
     const totalRevenue = soldSales.reduce((acc, sale) => {
       const rowPrice = Number(sale.promotion.priceNow || 0)
       const fallbackPrice = Number(priceByPromotionId.get(sale.promotion.id) || 0)
@@ -84,35 +116,14 @@ export default function DjPromotions() {
     return { active, inactive, soldCount, totalRevenue }
   }, [myPromotions, promotionSales])
 
-  const pendingSales = useMemo(
-    () => promotionSales.filter((sale) => sale.status === 'PENDING'),
-    [promotionSales]
-  )
-
-  const buyerRows = useMemo(
-    () =>
-      promotionSales
-        .filter((sale) => sale.status !== 'REJECTED')
-        .map((sale) => ({
-          id: sale.id,
-          buyerLabel: `${sale.instructorUser.name || ''} ${sale.instructorUser.lastName || ''}`.trim() || sale.instructorUser.username || 'Usuario',
-          username: sale.instructorUser.username ? `@${sale.instructorUser.username}` : '',
-          promotionTitle: sale.promotion.title || 'Promoción',
-          status: sale.status,
-          price: Number(sale.promotion.priceNow || 0),
-          createdAt: sale.createdAt,
-        })),
-    [promotionSales]
-  )
-
-  const handleDecision = async (sale: PromotionSaleItem, action: 'release' | 'reject') => {
+  const handleDecision = async (saleId: string, action: 'release' | 'reject') => {
     try {
-      setWorkingPurchaseId(sale.id)
+      setWorkingPurchaseId(saleId)
       if (action === 'release') {
-        await releasePromotionPurchase(sale.id)
-        showToast(`Pista liberada a ${sale.instructorUser.username || sale.instructorUser.name}`)
+        await releasePromotionPurchase(saleId)
+        showToast('Pista liberada')
       } else {
-        await rejectPromotionPurchase(sale.id)
+        await rejectPromotionPurchase(saleId)
         showToast('Compra rechazada')
       }
       await refresh()
@@ -123,6 +134,10 @@ export default function DjPromotions() {
     }
   }
 
+  const openPromotion = (promotion: TrackPromotionItem) => {
+    navigate(`/dj/promotions/${promotion.id}`)
+  }
+
   if (!canAccess) {
     return (
       <div className="px-4 py-6">
@@ -131,13 +146,192 @@ export default function DjPromotions() {
     )
   }
 
+  // ─── Detalle de una promoción ────────────────────────────────────────────────
+  if (selectedPromotion) {
+    const soldSales = selectedSales.filter((s) => s.status === 'RELEASED')
+    const pendingSales = selectedSales.filter((s) => s.status === 'PENDING')
+    const tracks = selectedPromotion.tracks?.length
+      ? selectedPromotion.tracks
+      : [selectedPromotion.track]
+
+    // Las carpetas públicas se entregan gratis a todos: no hay venta que gestionar,
+    // así que Vendidas/Pendientes solo aplica a promociones de carpeta privada.
+    const canSeeSalesTabs = canSeeFullDetails && !selectedPromotion.isPublic
+    const DETAIL_TABS: Array<{ key: DetailTab; label: string; count?: number }> = [
+      { key: 'tracks', label: 'Pistas', count: tracks.length },
+      ...(canSeeSalesTabs
+        ? ([
+            { key: 'sold', label: 'Vendidas', count: soldSales.length },
+            { key: 'pending', label: 'Pendientes', count: pendingSales.length },
+          ] as Array<{ key: DetailTab; label: string; count?: number }>)
+        : []),
+    ]
+    const activeDetailTab = canSeeSalesTabs ? detailTab : 'tracks'
+
+    return (
+      <div className="theme-app-bg min-h-screen pb-28">
+        <div className="sticky top-0 liquid-glass z-10 px-4 pt-3 pb-3 flex items-center gap-2">
+          <button
+            onClick={() =>
+              fromDjProfileId
+                ? navigate(`/dj/${fromDjProfileId}`, { replace: true, state: { tab: 'promotions' } })
+                : navigate('/dj/promotions', { replace: true })
+            }
+            className="w-9 h-9 rounded-full theme-soft theme-pressable flex items-center justify-center shrink-0"
+            aria-label="Volver"
+          >
+            <Icon name="arrow_back" />
+          </button>
+          <div className="flex-1 min-w-0">
+            <h1 className="text-base font-bold truncate">{selectedPromotion.title}</h1>
+            {canSeeFullDetails && (
+              <p className="text-[11px] text-gray-400">
+                {isPromotionCurrentlyActive(selectedPromotion) ? 'Activa' : 'Inactiva'} · ${Number(selectedPromotion.priceNow || 0).toFixed(2)}
+              </p>
+            )}
+          </div>
+        </div>
+
+        {/* Cover */}
+        {selectedPromotion.coverUrl && (
+          <div className="px-4 pt-4">
+            <div className="w-full max-w-[220px] mx-auto aspect-square rounded-2xl overflow-hidden player-surface-strong">
+              <img src={selectedPromotion.coverUrl} alt={selectedPromotion.title} className="w-full h-full object-cover" />
+            </div>
+          </div>
+        )}
+
+        {/* Detalles — solo si es propia o tengo permiso master */}
+        {canSeeFullDetails && (
+          <div className="px-4 mt-5">
+            <div className="theme-surface rounded-2xl border border-white/10 p-4 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs text-gray-400">Título</span>
+                <span className="text-sm font-semibold text-right truncate max-w-[60%]">{selectedPromotion.title}</span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-xs text-gray-400">Precio</span>
+                <span className="text-sm font-semibold text-xtreme-green">${Number(selectedPromotion.priceNow || 0).toFixed(2)}</span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-xs text-gray-400">Fecha de lanzamiento</span>
+                <span className="text-sm font-semibold">{new Date(selectedPromotion.releaseDate).toLocaleDateString()}</span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-xs text-gray-400">Fecha de finalización</span>
+                <span className="text-sm font-semibold">
+                  {selectedPromotion.endDate ? new Date(selectedPromotion.endDate).toLocaleDateString() : 'Sin fecha'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-xs text-gray-400">Propagada</span>
+                <span className={`text-sm font-semibold ${selectedPromotion.propagate ? 'text-xtreme-green' : 'text-amber-300'}`}>
+                  {selectedPromotion.propagate ? 'Sí' : 'No'}
+                </span>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Tabs */}
+        <div className="px-4 mt-5 flex items-center gap-2">
+          {DETAIL_TABS.map((t) => (
+            <button
+              key={t.key}
+              onClick={() => setDetailTab(t.key)}
+              className={`flex-1 py-2 rounded-full text-xs font-bold transition-colors ${
+                activeDetailTab === t.key ? 'bg-xtreme-green text-black' : 'theme-soft text-gray-300'
+              }`}
+            >
+              {t.label} {(t.count ?? 0) > 0 && `(${t.count})`}
+            </button>
+          ))}
+        </div>
+
+        <div className="px-4 mt-4 space-y-2 list-end-safe">
+          {/* Pistas */}
+          {activeDetailTab === 'tracks' && (
+            tracks.length === 0
+              ? <p className="text-sm text-gray-500">Sin pistas.</p>
+              : tracks.map((track: any, idx: number) => (
+                <div key={track.id || idx} className="rounded-xl theme-surface border border-white/10 p-3 flex items-center gap-3">
+                  <div className="w-8 h-8 rounded-full theme-soft flex items-center justify-center shrink-0">
+                    <Icon name="music_note" className="text-sm text-xtreme-green" />
+                  </div>
+                  <div className="flex-1 min-w-0">
+                    <p className="text-sm font-semibold truncate">{track.title}</p>
+                    {track.durationRaw && <p className="text-[11px] text-gray-400">{track.durationRaw}</p>}
+                  </div>
+                </div>
+              ))
+          )}
+
+          {/* Vendidas */}
+          {activeDetailTab === 'sold' && (
+            soldSales.length === 0
+              ? <p className="text-sm text-gray-500">Nadie ha comprado esta promoción aún.</p>
+              : soldSales.map((sale) => (
+                <div key={sale.id} className="rounded-xl theme-surface border border-white/10 p-3">
+                  <p className="font-semibold truncate">
+                    {sale.instructorUser.name} {sale.instructorUser.lastName}
+                    {sale.instructorUser.username ? ` · @${sale.instructorUser.username}` : ''}
+                  </p>
+                  <p className="text-[11px] text-gray-400 mt-0.5">{new Date(sale.createdAt).toLocaleDateString()}</p>
+                  <p className="text-[11px] font-semibold text-xtreme-green mt-0.5">Liberada</p>
+                </div>
+              ))
+          )}
+
+          {/* Pendientes */}
+          {activeDetailTab === 'pending' && (
+            pendingSales.length === 0
+              ? <p className="text-sm text-gray-500">Sin compras pendientes para esta promoción.</p>
+              : pendingSales.map((sale) => (
+                <div key={sale.id} className="rounded-xl theme-surface border border-white/10 p-3">
+                  <p className="font-semibold truncate">
+                    {sale.instructorUser.name} {sale.instructorUser.lastName}
+                    {sale.instructorUser.username ? ` · @${sale.instructorUser.username}` : ''}
+                  </p>
+                  <p className="text-[11px] text-gray-400 mt-0.5">{new Date(sale.createdAt).toLocaleDateString()}</p>
+                  <div className="mt-2 flex gap-2">
+                    <button
+                      disabled={workingPurchaseId === sale.id}
+                      onClick={() => void handleDecision(sale.id, 'release')}
+                      className="btn-base btn-primary px-3 py-1.5 rounded-lg text-xs font-bold disabled:opacity-60"
+                    >
+                      {workingPurchaseId === sale.id ? 'Procesando...' : 'Liberar'}
+                    </button>
+                    <button
+                      disabled={workingPurchaseId === sale.id}
+                      onClick={() => void handleDecision(sale.id, 'reject')}
+                      className="px-3 py-1.5 rounded-lg bg-red-500/20 text-red-300 text-xs font-bold disabled:opacity-60"
+                    >
+                      Rechazar
+                    </button>
+                  </div>
+                </div>
+              ))
+          )}
+        </div>
+
+        {toast && (
+          <div className="fixed bottom-36 left-1/2 -translate-x-1/2 bg-[#282828] text-white text-sm font-semibold px-5 py-2.5 rounded-full shadow-xl z-[120] fade-in-up">
+            {toast}
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  // ─── Lista de promociones ────────────────────────────────────────────────────
   return (
     <div className="px-4 py-4 pb-28 space-y-4">
+      {/* KPI */}
       <div className="theme-surface rounded-2xl border border-white/10 p-4">
         <div className="flex items-center justify-between gap-2">
           <div>
             <h1 className="text-xl font-black">Centro de Promociones</h1>
-            <p className="text-xs theme-text-secondary mt-1">Promociones activas/inactivas, compras y liberaciones.</p>
+            <p className="text-xs theme-text-secondary mt-1">Gestiona tus promociones y compras.</p>
           </div>
           <button
             type="button"
@@ -156,75 +350,25 @@ export default function DjPromotions() {
         </div>
       </div>
 
+      {/* Lista de promociones */}
       <div className="theme-surface rounded-2xl border border-white/10 p-4">
-        <h2 className="text-sm font-bold uppercase tracking-wider text-gray-400 mb-2">Solicitudes pendientes</h2>
-        {pendingSales.length === 0 ? (
-          <p className="text-sm text-gray-500">No hay compras pendientes.</p>
-        ) : (
-          <div className="space-y-2">
-            {pendingSales.map((sale) => (
-              <div key={sale.id} className="rounded-xl border border-white/10 p-3 theme-soft">
-                <button
-                  type="button"
-                  onClick={() => setOpenPendingId((prev) => (prev === sale.id ? null : sale.id))}
-                  className="w-full text-left flex items-start gap-2"
-                >
-                  <div className="flex-1 min-w-0">
-                    <p className="text-sm font-semibold leading-snug">
-                      El usuario {sale.instructorUser.name || 'Usuario'}{sale.instructorUser.username ? ` - @${sale.instructorUser.username}` : ''} quiere comprar la promocion {sale.promotion.title}
-                    </p>
-                  </div>
-                  <Icon
-                    name={openPendingId === sale.id ? 'expand_less' : 'expand_more'}
-                    className="text-gray-300 shrink-0"
-                  />
-                </button>
-                {openPendingId === sale.id && (
-                  <div className="mt-3 flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => navigate('/dj/promotions', { state: { openPromotionId: sale.promotion.id } })}
-                      className="px-3 py-1.5 rounded-lg bg-white/10 text-white text-xs font-bold"
-                    >
-                      Ver promoción
-                    </button>
-                    <button
-                      type="button"
-                      disabled={workingPurchaseId === sale.id}
-                      onClick={() => void handleDecision(sale, 'release')}
-                      className="btn-base btn-primary px-3 py-1.5 rounded-lg text-xs font-bold disabled:opacity-60"
-                    >
-                      {workingPurchaseId === sale.id ? 'Procesando...' : 'Liberar'}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={workingPurchaseId === sale.id}
-                      onClick={() => void handleDecision(sale, 'reject')}
-                      className="px-3 py-1.5 rounded-lg bg-red-500/20 text-red-300 text-xs font-bold disabled:opacity-60"
-                    >
-                      Rechazar
-                    </button>
-                  </div>
-                )}
-                <div className="mt-2 text-[11px] text-gray-400 truncate">
-                  Estado: pendiente
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-
-      <div className="theme-surface rounded-2xl border border-white/10 p-4">
-        <h2 className="text-sm font-bold uppercase tracking-wider text-gray-400 mb-2">Promociones activas e inactivas</h2>
-        {promotionRows.length === 0 ? (
+        <h2 className="text-sm font-bold uppercase tracking-wider text-gray-400 mb-2">Mis promociones</h2>
+        {myPromotions.length === 0 ? (
           <p className="text-sm text-gray-500">Aún no tienes promociones registradas.</p>
         ) : (
           <div className="space-y-2 list-end-safe">
-            {promotionRows.map(({ promotion, sales, released, pending, rejected }) => {
+            {myPromotions.map((promotion) => {
+              const sales = promotionSales.filter((s) => s.promotion.id === promotion.id)
+              const released = sales.filter((s) => s.status === 'RELEASED').length
+              const pending = sales.filter((s) => s.status === 'PENDING').length
               const isActive = isPromotionCurrentlyActive(promotion)
               return (
-                <div key={promotion.id} className="rounded-xl border border-white/10 p-3 theme-soft">
+                <button
+                  key={promotion.id}
+                  type="button"
+                  onClick={() => openPromotion(promotion)}
+                  className="w-full rounded-xl border border-white/10 p-3 theme-soft text-left theme-pressable"
+                >
                   <div className="flex items-center gap-3">
                     {promotion.coverUrl ? (
                       <img src={promotion.coverUrl} alt={promotion.title} className="w-12 h-12 rounded-lg object-cover shrink-0" />
@@ -238,49 +382,21 @@ export default function DjPromotions() {
                       <p className="text-xs text-gray-400 truncate">
                         {promotion.tracks?.length || 0} canciones · ${Number(promotion.priceNow || 0).toFixed(2)}
                       </p>
-                      <p className={`text-[11px] mt-1 font-semibold ${isActive ? 'text-xtreme-green' : 'text-amber-300'}`}>
+                      <p className={`text-[11px] mt-0.5 font-semibold ${isActive ? 'text-xtreme-green' : 'text-amber-300'}`}>
                         {isActive ? 'Activa' : 'Inactiva'}
                       </p>
                     </div>
+                    <Icon name="chevron_right" className="text-gray-500 shrink-0" />
                   </div>
-                  <div className="mt-2 text-[11px] text-gray-300">
-                    Compras: <span className="text-xtreme-green">{released} liberadas</span>, <span className="text-amber-300">{pending} pendientes</span>, <span className="text-red-300">{rejected} rechazadas</span>
-                  </div>
-                  {sales.length > 0 && (
-                    <div className="mt-2 flex flex-wrap gap-1.5">
-                      {sales.map((sale) => (
-                        <span key={sale.id} className="px-2 py-1 rounded-full text-[10px] theme-surface border border-white/10">
-                          {sale.instructorUser.username || sale.instructorUser.name} · {sale.status.toLowerCase()}
-                        </span>
-                      ))}
-                    </div>
+                  {(released > 0 || pending > 0) && (
+                    <p className="mt-2 text-[11px] text-gray-300">
+                      <span className="text-xtreme-green">{released} liberadas</span>
+                      {pending > 0 && <span className="text-amber-300"> · {pending} pendientes</span>}
+                    </p>
                   )}
-                </div>
+                </button>
               )
             })}
-          </div>
-        )}
-      </div>
-
-      <div className="theme-surface rounded-2xl border border-white/10 p-4">
-        <h2 className="text-sm font-bold uppercase tracking-wider text-gray-400 mb-2">Usuarios que han comprado</h2>
-        {buyerRows.length === 0 ? (
-          <p className="text-sm text-gray-500">Aún no hay compras registradas.</p>
-        ) : (
-          <div className="space-y-2 list-end-safe">
-            {buyerRows.map((row) => (
-              <div key={row.id} className="rounded-xl border border-white/10 p-3 theme-soft">
-                <p className="font-semibold truncate">{row.buyerLabel} {row.username ? `- ${row.username}` : ''}</p>
-                <p className="text-xs text-gray-300 truncate">Promoción: {row.promotionTitle}</p>
-                <div className="mt-1 flex items-center justify-between gap-2">
-                  <p className="text-[11px] text-gray-400 truncate">{new Date(row.createdAt).toLocaleString()}</p>
-                  <p className="text-[11px] font-semibold text-xtreme-green">${row.price.toFixed(2)}</p>
-                </div>
-                <p className={`text-[11px] mt-1 font-semibold ${row.status === 'RELEASED' ? 'text-xtreme-green' : 'text-amber-300'}`}>
-                  {row.status === 'RELEASED' ? 'Liberada' : 'Pendiente'}
-                </p>
-              </div>
-            ))}
           </div>
         )}
       </div>

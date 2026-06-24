@@ -69,10 +69,13 @@ export const setStoredTrackBpm = (track: Partial<Track> | null | undefined, bpm:
 }
 
 export const getEffectiveTrackBpm = (track?: Partial<Track> | null, fallback = 120): number => {
-  const direct = normalizeTrackBpm(track?.bpm)
-  if (direct) return direct
+  // localStorage wins: covers user edits and auto-detected values.
+  // track.bpm from the API is checked last because backends often send 120 as a
+  // placeholder for "unknown" — it would hide a correctly detected BPM otherwise.
   const stored = getStoredTrackBpm(track)
   if (stored) return stored
+  const direct = normalizeTrackBpm(track?.bpm)
+  if (direct) return direct
   return fallback
 }
 

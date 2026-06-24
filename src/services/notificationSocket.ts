@@ -1,6 +1,6 @@
 import { io, Socket } from 'socket.io-client'
 import { NOTIFICATION_SOCKET_PATH, NOTIFICATION_SOCKET_RUNTIME_URL } from '../config'
-import { getSessionIdFromToken } from '../stores/authStore'
+import { getSessionIdFromToken, useAuthStore } from '../stores/authStore'
 import { useLibraryStore, type NotificationItem } from '../stores/libraryStore'
 
 type SocketNotificationPayload = Partial<NotificationItem> & {
@@ -130,6 +130,16 @@ class NotificationSocketClient {
       }
       if (this.shouldRefreshMixes(next)) {
         this.notifyMixRefresh()
+      }
+    })
+
+    this.socket.on('permissions.updated', (payload: unknown) => {
+      const data = payload && typeof payload === 'object' ? payload as Record<string, unknown> : {}
+      const userId = Number(data.userId || 0)
+      const currentUserId = Number(useAuthStore.getState().user?.id || 0)
+      if (userId && userId === currentUserId) {
+        console.info('[notification-socket] permissions.updated — refreshing session', { userId })
+        void useAuthStore.getState().refreshSession().catch(() => null)
       }
     })
 

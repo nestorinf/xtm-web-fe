@@ -1,0 +1,599 @@
+import { useEffect, useState, useCallback } from 'react'
+import { useNavigate } from 'react-router-dom'
+import { useAuthStore } from '../stores/authStore'
+import { getAuthApiUrl } from '../config'
+
+const Icon = ({ name, className = '' }: { name: string; className?: string }) => (
+  <span className={`material-icons ${className}`}>{name}</span>
+)
+
+type Permission = {
+  id: number
+  name: string
+  description: string | null
+  active: boolean
+}
+
+type Role = {
+  id: number
+  code: string
+  name: string
+  active: boolean
+}
+
+type UserSummary = {
+  id: number
+  name: string
+  lastName: string
+  email?: string
+  username: string | null
+  role?: { code: string; name: string } | null
+  hasOverrides?: boolean
+}
+
+type UserPermissionOverride = {
+  userId: number
+  permissionId: number
+  active: boolean
+  permission: Permission
+}
+
+// ─── Tab: Permisos ──────────────────────────────────────────────────────────
+
+function TabPermisos() {
+  const [permissions, setPermissions] = useState<Permission[]>([])
+  const [loading, setLoading] = useState(true)
+  const [submitting, setSubmitting] = useState(false)
+  const [formName, setFormName] = useState('')
+  const [formDesc, setFormDesc] = useState('')
+  const [error, setError] = useState('')
+  const [toast, setToast] = useState('')
+  const [editing, setEditing] = useState<Permission | null>(null)
+  const [deletingId, setDeletingId] = useState<number | null>(null)
+
+  const headers = useAuthStore.getState().getHeaders()
+
+  const showToast = (msg: string) => {
+    setToast(msg)
+    setTimeout(() => setToast(''), 2500)
+  }
+
+  const resetForm = () => {
+    setEditing(null)
+    setFormName('')
+    setFormDesc('')
+    setError('')
+  }
+
+  const openEdit = (p: Permission) => {
+    setEditing(p)
+    setFormName(p.name)
+    setFormDesc(p.description ?? '')
+    setError('')
+    window.scrollTo({ top: 0, behavior: 'smooth' })
+  }
+
+  const load = useCallback(async () => {
+    setLoading(true)
+    try {
+      const res = await fetch(getAuthApiUrl('/admin/permissions'), { headers })
+      const json = await res.json().catch(() => ({}))
+      if (res.ok) setPermissions(json.data ?? [])
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => { void load() }, [load])
+
+  const handleSubmit = async () => {
+    setError('')
+    const name = formName.trim()
+    const desc = formDesc.trim()
+    if (!name) { setError('El nombre es requerido'); return }
+    if (!desc) { setError('La descripción es requerida'); return }
+    setSubmitting(true)
+    try {
+      if (editing) {
+        const res = await fetch(getAuthApiUrl(`/admin/permissions/${editing.id}`), {
+          method: 'PATCH',
+          headers,
+          body: JSON.stringify({ description: desc }),
+        })
+        const json = await res.json().catch(() => ({}))
+        if (!res.ok) throw new Error(json?.message || 'No se pudo guardar')
+        setPermissions((prev) => prev.map((item) => item.id === editing.id ? { ...item, description: desc } : item))
+        showToast('Permiso actualizado')
+        resetForm()
+      } else {
+        const res = await fetch(getAuthApiUrl('/admin/permissions'), {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ name, description: desc }),
+        })
+        const json = await res.json().catch(() => ({}))
+        if (!res.ok) throw new Error(json?.message || 'No se pudo crear')
+        showToast('Permiso creado')
+        resetForm()
+        void load()
+      }
+    } catch (e: any) {
+      setError(e?.message || 'Error')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  const handleDelete = async (p: Permission, e: React.MouseEvent) => {
+    e.stopPropagation()
+    if (deletingId === p.id) return
+    setDeletingId(p.id)
+    try {
+      const res = await fetch(getAuthApiUrl(`/admin/permissions/${p.id}`), {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({ active: false }),
+      })
+      if (!res.ok) throw new Error()
+      setPermissions((prev) => prev.filter((item) => item.id !== p.id))
+      if (editing?.id === p.id) resetForm()
+      showToast('Permiso eliminado')
+    } catch {
+      showToast('No se pudo eliminar')
+    } finally {
+      setDeletingId(null)
+    }
+  }
+
+  return (
+    <div className="space-y-4">
+      {/* Form crear / editar */}
+      <div className="theme-surface border border-white/10 rounded-2xl p-4 space-y-3">
+        <p className="text-sm font-bold">{editing ? 'Editar permiso' : 'Nuevo permiso'}</p>
+        <input
+          className={`w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm ${editing ? 'opacity-50 pointer-events-none' : ''}`}
+          placeholder="Nombre del permiso"
+          value={formName}
+          onChange={(e) => setFormName(e.target.value)}
+          readOnly={!!editing}
+        />
+        <input
+          className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
+          placeholder="Descripción"
+          value={formDesc}
+          onChange={(e) => setFormDesc(e.target.value)}
+        />
+        {error && <p className="text-xs text-red-400">{error}</p>}
+        <div className="flex gap-2">
+          {editing && (
+            <button
+              onClick={resetForm}
+              className="flex-1 py-2 rounded-xl bg-white/10 text-sm font-bold transition-opacity"
+            >
+              Cancelar
+            </button>
+          )}
+          <button
+            onClick={() => void handleSubmit()}
+            disabled={submitting}
+            className="flex-1 py-2 rounded-xl bg-xtreme-green text-black font-bold text-sm transition-opacity disabled:opacity-50"
+          >
+            {submitting ? (editing ? 'Guardando…' : 'Creando…') : (editing ? 'Editar permiso' : 'Crear permiso')}
+          </button>
+        </div>
+      </div>
+
+      {/* List */}
+      {loading ? (
+        <p className="text-sm text-gray-500 text-center py-6">Cargando…</p>
+      ) : (
+        <div className="space-y-2">
+          {permissions.map((p) => (
+            <div
+              key={p.id}
+              className={`flex items-center justify-between theme-surface border rounded-xl px-4 py-3 gap-3 ${editing?.id === p.id ? 'border-xtreme-green/50' : 'border-white/10'}`}
+            >
+              <button
+                onClick={() => openEdit(p)}
+                className="flex-1 min-w-0 text-left theme-pressable"
+              >
+                <p className="text-sm font-bold">{p.description || p.name}</p>
+              </button>
+              <button
+                title="Eliminar permiso"
+                onClick={(e) => void handleDelete(p, e)}
+                disabled={deletingId === p.id}
+                className="shrink-0 w-8 h-8 rounded-full flex items-center justify-center text-gray-500 hover:text-red-400 hover:bg-red-400/10 transition-colors disabled:opacity-40"
+              >
+                <Icon name={deletingId === p.id ? 'hourglass_empty' : 'delete'} className="text-[18px]" />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {toast && (
+        <div className="fixed bottom-24 left-1/2 -translate-x-1/2 bg-black/80 text-white text-sm px-4 py-2 rounded-full z-50">
+          {toast}
+        </div>
+      )}
+    </div>
+  )
+}
+
+// ─── Tab: Por Rol ────────────────────────────────────────────────────────────
+
+function TabPorRol() {
+  const [roles, setRoles] = useState<Role[]>([])
+  const [permissions, setPermissions] = useState<Permission[]>([])
+  const [assigned, setAssigned] = useState<Set<string>>(new Set())
+  const [loading, setLoading] = useState(true)
+  const [busy, setBusy] = useState<string | null>(null)
+  const [toast, setToast] = useState('')
+  const [expandedRoleIds, setExpandedRoleIds] = useState<Set<number>>(new Set())
+
+  const headers = useAuthStore.getState().getHeaders()
+
+  const showToast = (msg: string) => {
+    setToast(msg)
+    setTimeout(() => setToast(''), 2500)
+  }
+
+  const toggleExpanded = (roleId: number) => {
+    setExpandedRoleIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(roleId)) next.delete(roleId)
+      else next.add(roleId)
+      return next
+    })
+  }
+
+  useEffect(() => {
+    void (async () => {
+      setLoading(true)
+      try {
+        const res = await fetch(getAuthApiUrl('/admin/role-permissions'), { headers })
+        const json = await res.json().catch(() => ({}))
+        if (res.ok) {
+          setRoles(json.roles ?? [])
+          setPermissions(json.permissions ?? [])
+          setAssigned(new Set(json.assigned ?? []))
+        }
+      } finally {
+        setLoading(false)
+      }
+    })()
+  }, [])
+
+  const toggle = async (roleCode: string, roleId: number, permId: number, isAssigned: boolean) => {
+    const key = `${roleId}:${permId}`
+    if (busy === key) return
+    setBusy(key)
+    try {
+      const method = isAssigned ? 'DELETE' : 'POST'
+      const res = await fetch(getAuthApiUrl(`/admin/role-permissions/${roleCode}/${permId}`), { method, headers, body: '{}' })
+      if (!res.ok) throw new Error()
+      setAssigned((prev) => {
+        const next = new Set(prev)
+        if (isAssigned) next.delete(key)
+        else next.add(key)
+        return next
+      })
+      showToast(isAssigned ? 'Permiso eliminado del rol' : 'Permiso asignado al rol')
+    } catch {
+      showToast('No se pudo actualizar')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  if (loading) return <p className="text-sm text-gray-500 text-center py-6">Cargando…</p>
+
+  return (
+    <div className="space-y-4">
+      {roles.map((role) => {
+        const isExpanded = expandedRoleIds.has(role.id)
+        const assignedCount = permissions.filter((perm) => assigned.has(`${role.id}:${perm.id}`)).length
+        return (
+          <div key={role.id} className="theme-surface border border-white/10 rounded-2xl p-4 space-y-2">
+            <button
+              type="button"
+              onClick={() => toggleExpanded(role.id)}
+              className="w-full flex items-center justify-between gap-3 text-left"
+            >
+              <p className="text-sm font-bold">
+                {role.name} <span className="text-gray-500 font-mono text-xs">({role.code})</span>
+                <span className="text-gray-500 text-xs font-normal ml-2">{assignedCount}/{permissions.length} permisos</span>
+              </p>
+              <Icon name={isExpanded ? 'expand_less' : 'expand_more'} className="text-xl text-gray-400 shrink-0" />
+            </button>
+            {isExpanded && (
+              <div className="space-y-1.5 pt-1">
+                {permissions.map((perm) => {
+                  const key = `${role.id}:${perm.id}`
+                  const isAssigned = assigned.has(key)
+                  const isBusy = busy === key
+                  return (
+                    <button
+                      key={perm.id}
+                      onClick={() => void toggle(role.code, role.id, perm.id, isAssigned)}
+                      disabled={isBusy}
+                      className={`w-full flex items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-all ${
+                        isAssigned
+                          ? 'bg-xtreme-green/15 border border-xtreme-green/40'
+                          : 'bg-white/5 border border-white/10'
+                      } ${isBusy ? 'opacity-50' : ''}`}
+                    >
+                      <Icon
+                        name={isBusy ? 'autorenew' : isAssigned ? 'check_circle' : 'radio_button_unchecked'}
+                        className={`text-lg shrink-0 ${isBusy ? 'animate-spin' : isAssigned ? 'text-xtreme-green' : 'text-gray-500'}`}
+                      />
+                      <span className={`text-sm ${isAssigned ? 'text-white font-semibold' : 'text-gray-400'}`}>
+                        {perm.description || perm.name}
+                      </span>
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+        )
+      })}
+
+      {toast && (
+        <div className="fixed bottom-24 left-1/2 -translate-x-1/2 bg-black/80 text-white text-sm px-4 py-2 rounded-full z-50">
+          {toast}
+        </div>
+      )}
+    </div>
+  )
+}
+
+// ─── Tab: Por Usuario ────────────────────────────────────────────────────────
+
+const initialOf = (name: string) => (name.trim()[0] || '?').toUpperCase()
+const hueOf = (name: string) => (name.charCodeAt(0) * 47) % 360
+
+function TabPorUsuario() {
+  const [djUsers, setDjUsers] = useState<UserSummary[]>([])
+  const [loadingList, setLoadingList] = useState(true)
+  const [selectedUser, setSelectedUser] = useState<UserSummary | null>(null)
+  const [allPermissions, setAllPermissions] = useState<Permission[]>([])
+  const [overrides, setOverrides] = useState<UserPermissionOverride[]>([])
+  const [loadingUser, setLoadingUser] = useState(false)
+  const [busy, setBusy] = useState<number | null>(null)
+  const [toast, setToast] = useState('')
+  const [permsExpanded, setPermsExpanded] = useState(true)
+
+  const headers = useAuthStore.getState().getHeaders()
+
+  const showToast = (msg: string) => {
+    setToast(msg)
+    setTimeout(() => setToast(''), 2500)
+  }
+
+  useEffect(() => {
+    void (async () => {
+      setLoadingList(true)
+      try {
+        const res = await fetch(getAuthApiUrl('/admin/dj-users'), { headers })
+        const json = await res.json().catch(() => ({}))
+        if (res.ok) setDjUsers(json.data ?? [])
+      } finally {
+        setLoadingList(false)
+      }
+    })()
+  }, [])
+
+  const selectUser = async (user: UserSummary) => {
+    if (selectedUser?.id === user.id) { setSelectedUser(null); return }
+    setSelectedUser(user)
+    setPermsExpanded(true)
+    setLoadingUser(true)
+    try {
+      const res = await fetch(getAuthApiUrl(`/admin/user-permissions/${user.id}`), { headers })
+      const json = await res.json().catch(() => ({}))
+      if (res.ok) {
+        setAllPermissions(json.allPermissions ?? [])
+        setOverrides(json.overrides ?? [])
+      }
+    } finally {
+      setLoadingUser(false)
+    }
+  }
+
+  const toggleOverride = async (permId: number, hasOverride: boolean, isActive: boolean) => {
+    if (busy === permId || !selectedUser) return
+    setBusy(permId)
+    try {
+      if (!hasOverride || !isActive) {
+        const res = await fetch(getAuthApiUrl(`/admin/user-permissions/${selectedUser.id}/${permId}`), {
+          method: 'POST', headers, body: '{}',
+        })
+        if (!res.ok) throw new Error()
+        setOverrides((prev) => {
+          const existing = prev.find((o) => o.permissionId === permId)
+          if (existing) return prev.map((o) => o.permissionId === permId ? { ...o, active: true } : o)
+          const perm = allPermissions.find((p) => p.id === permId)!
+          return [...prev, { userId: selectedUser.id, permissionId: permId, active: true, permission: perm }]
+        })
+        setDjUsers((prev) => prev.map((u) => u.id === selectedUser.id ? { ...u, hasOverrides: true } : u))
+        showToast('Permiso añadido')
+      } else {
+        const res = await fetch(getAuthApiUrl(`/admin/user-permissions/${selectedUser.id}/${permId}`), {
+          method: 'DELETE', headers, body: '{}',
+        })
+        if (!res.ok) throw new Error()
+        const next = overrides.filter((o) => o.permissionId !== permId)
+        setOverrides(next)
+        setDjUsers((prev) => prev.map((u) => u.id === selectedUser.id ? { ...u, hasOverrides: next.length > 0 } : u))
+        showToast('Permiso eliminado')
+      }
+    } catch {
+      showToast('No se pudo actualizar')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  return (
+    <div className="space-y-4">
+      {/* Lista de DJs */}
+      {loadingList ? (
+        <p className="text-sm text-gray-500 text-center py-6">Cargando DJs…</p>
+      ) : djUsers.length === 0 ? (
+        <p className="text-sm text-gray-500 text-center py-6">No hay usuarios con rol DJ.</p>
+      ) : (
+        <div className="space-y-2">
+          {djUsers.map((u) => {
+            const label = `${u.name} ${u.lastName}`.trim()
+            const isSelected = selectedUser?.id === u.id
+            return (
+              <button
+                key={u.id}
+                onClick={() => void selectUser(u)}
+                className={`w-full flex items-center gap-3 rounded-2xl border p-3 text-left transition-all theme-pressable ${
+                  isSelected
+                    ? 'border-xtreme-green/60 bg-xtreme-green/5'
+                    : 'theme-surface border-white/10'
+                }`}
+              >
+                <div
+                  className="w-10 h-10 rounded-full flex items-center justify-center shrink-0"
+                  style={{ background: `hsl(${hueOf(label)},45%,32%)` }}
+                >
+                  <span className="text-base font-bold text-white">{initialOf(label)}</span>
+                </div>
+                <div className="flex-1 min-w-0">
+                  <p className="text-sm font-bold truncate">{label}</p>
+                  {u.username && <p className="text-xs text-gray-400 truncate">@{u.username}</p>}
+                  {u.hasOverrides && (
+                    <p className="text-[11px] text-xtreme-green font-semibold mt-0.5">Este usuario tiene permisos asignados</p>
+                  )}
+                </div>
+              </button>
+            )
+          })}
+        </div>
+      )}
+
+      {/* Permisos del usuario seleccionado */}
+      {selectedUser && (
+        <div className="theme-surface border border-white/10 rounded-2xl p-4 space-y-3">
+          <button
+            type="button"
+            onClick={() => setPermsExpanded((v) => !v)}
+            className="w-full flex items-center justify-between gap-3 text-left"
+          >
+            <p className="text-sm font-bold">
+              {selectedUser.name} {selectedUser.lastName}
+              {overrides.length > 0 && (
+                <span className="text-gray-500 text-xs font-normal ml-2">{overrides.filter((o) => o.active).length} overrides</span>
+              )}
+            </p>
+            <Icon name={permsExpanded ? 'expand_less' : 'expand_more'} className="text-xl text-gray-400 shrink-0" />
+          </button>
+          {permsExpanded && (loadingUser ? (
+            <p className="text-sm text-gray-500 text-center py-4">Cargando…</p>
+          ) : (
+            <>
+              <p className="text-xs text-gray-400">
+                {overrides.length > 0
+                  ? 'Permisos individuales activos. Reemplazan los del rol.'
+                  : 'Sin overrides: hereda los permisos de su rol. Marca uno para personalizar.'}
+              </p>
+              <div className="space-y-1.5">
+                {allPermissions.map((perm) => {
+                  const override = overrides.find((o) => o.permissionId === perm.id)
+                  const hasThisOverride = !!override && override.active
+                  const isBusy = busy === perm.id
+                  return (
+                    <button
+                      key={perm.id}
+                      onClick={() => void toggleOverride(perm.id, !!override, override?.active ?? false)}
+                      disabled={isBusy}
+                      className={`w-full flex items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-all ${
+                        hasThisOverride
+                          ? 'bg-xtreme-green/15 border border-xtreme-green/40'
+                          : 'bg-white/5 border border-white/10'
+                      } ${isBusy ? 'opacity-50' : ''}`}
+                    >
+                      <Icon
+                        name={isBusy ? 'autorenew' : hasThisOverride ? 'check_circle' : 'radio_button_unchecked'}
+                        className={`text-lg shrink-0 ${isBusy ? 'animate-spin' : hasThisOverride ? 'text-xtreme-green' : 'text-gray-500'}`}
+                      />
+                      <span className={`text-sm ${hasThisOverride ? 'text-white font-semibold' : 'text-gray-400'}`}>
+                        {perm.description || perm.name}
+                      </span>
+                    </button>
+                  )
+                })}
+              </div>
+            </>
+          ))}
+        </div>
+      )}
+
+      {toast && (
+        <div className="fixed bottom-24 left-1/2 -translate-x-1/2 bg-black/80 text-white text-sm px-4 py-2 rounded-full z-50">
+          {toast}
+        </div>
+      )}
+    </div>
+  )
+}
+
+// ─── Vista principal ─────────────────────────────────────────────────────────
+
+type Tab = 'permisos' | 'por-rol' | 'por-usuario'
+
+export default function PermissionsAdmin() {
+  const navigate = useNavigate()
+  const [tab, setTab] = useState<Tab>('permisos')
+
+  const TABS: { id: Tab; label: string }[] = [
+    { id: 'permisos', label: 'Permisos' },
+    { id: 'por-rol', label: 'Por Rol' },
+    { id: 'por-usuario', label: 'Por Usuario' },
+  ]
+
+  return (
+    <div className="theme-app-bg min-h-screen pb-28">
+      {/* Header */}
+      <div className="sticky top-0 liquid-glass z-10 px-4 pt-5 pb-3">
+        <div className="flex items-center gap-3 mb-3">
+          <button
+            onClick={() => navigate(-1)}
+            className="w-9 h-9 rounded-full theme-surface flex items-center justify-center theme-text-secondary"
+          >
+            <Icon name="arrow_back" />
+          </button>
+          <h1 className="text-[22px] font-black leading-none">Permisos</h1>
+        </div>
+
+        {/* Tabs */}
+        <div className="flex gap-1 theme-soft rounded-xl p-1">
+          {TABS.map((t) => (
+            <button
+              key={t.id}
+              onClick={() => setTab(t.id)}
+              className={`flex-1 py-1.5 rounded-lg text-xs font-bold transition-all ${
+                tab === t.id
+                  ? 'bg-xtreme-green text-black'
+                  : 'theme-text-secondary'
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="px-4 mt-4">
+        {tab === 'permisos' && <TabPermisos />}
+        {tab === 'por-rol' && <TabPorRol />}
+        {tab === 'por-usuario' && <TabPorUsuario />}
+      </div>
+    </div>
+  )
+}

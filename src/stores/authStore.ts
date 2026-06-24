@@ -8,8 +8,10 @@ interface AuthUser {
   lastName: string
   email: string
   username?: string | null
+  avatarUrl?: string | null
   role: 'ROOT' | 'ADMINISTRADOR' | 'INSTRUCTOR' | 'DJ'
   scopes: string[]
+  permissions?: string[]
   mustChangePassword: boolean
   djApproved?: boolean
   subscriptionActive?: boolean
@@ -106,11 +108,13 @@ const patchUserFromToken = (token: string | null, user: AuthUser | null): AuthUs
   if (!payload) return user
   const role = payload.role as AuthRole | undefined
   const scopes = Array.isArray(payload.scopes) ? payload.scopes as string[] : undefined
+  const permissions = Array.isArray(payload.permissions) ? payload.permissions as string[] : undefined
   if (!user.role && !role) return user
   return {
     ...user,
     role: (user.role || role) as AuthRole,
     scopes: user.scopes?.length ? user.scopes : scopes || [],
+    permissions: permissions ?? user.permissions ?? [],
   }
 }
 
@@ -128,6 +132,8 @@ interface AuthState {
   verifyLoginMfa: (challengeId: string, code: string) => Promise<{ mustChangePassword: boolean }>
   register: (data: { name: string; lastName: string; email: string; cedula: string; password: string; requestedRole: 'INSTRUCTOR' | 'DJ' }) => Promise<void>
   changePassword: (currentPassword: string, newPassword: string, confirmPassword?: string, mfaCode?: string, username?: string) => Promise<void>
+  requestPasswordChange: (currentPassword: string, newPassword: string, confirmPassword: string, mfaCode?: string) => Promise<{ challengeId: string }>
+  confirmPasswordChange: (challengeId: string, code: string) => Promise<void>
   requestPasswordRecovery: (email: string) => Promise<string>
   validatePasswordRecoveryToken: (token: string) => Promise<{ valid: boolean; emailHint?: string; expiresAt?: string; mfaRequired?: boolean }>
   resetPasswordWithToken: (token: string, newPassword: string, confirmPassword: string, mfaCode?: string) => Promise<void>
@@ -141,7 +147,14 @@ interface AuthState {
   revokeSession: (sessionId: string) => Promise<{ revokedCurrent: boolean }>
   revokeOtherSessions: () => Promise<{ revokedCount: number }>
   refreshMe: () => Promise<void>
+  activePermissionNames: string[]
+  fetchActivePermissionNames: () => Promise<void>
   updateUsername: (username: string) => Promise<void>
+  uploadAvatar: (file: File) => Promise<void>
+  fetchPhone: () => Promise<string | null>
+  updatePhone: (phone: string) => Promise<void>
+  fetchSocialNetworks: () => Promise<{ redSocial: string; username: string }[]>
+  updateSocialNetwork: (redSocial: string, username: string) => Promise<void>
   logout: () => Promise<void>
   getHeaders: () => Record<string, string>
   hasScope: (scope: string) => boolean
@@ -157,6 +170,7 @@ export const useAuthStore = create<AuthState>()(
       menus: readStoredMenus(),
       isAuthenticated: false,
       hasHydrated: false,
+      activePermissionNames: [],
       setHasHydrated: (value) => set({ hasHydrated: value }),
 
       getHeaders: () => {
@@ -318,6 +332,33 @@ export const useAuthStore = create<AuthState>()(
         }
       },
 
+      requestPasswordChange: async (currentPassword, newPassword, confirmPassword, mfaCode) => {
+        const res = await get().authFetch(getAuthApiUrl('/auth/change-password/request'), {
+          method: 'POST',
+          headers: get().getHeaders(),
+          body: JSON.stringify({
+            currentPassword,
+            newPassword,
+            confirmPassword,
+            ...(mfaCode ? { mfaCode } : {}),
+          })
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) throw new Error(data.error || 'No se pudo iniciar el cambio de contraseña')
+        return { challengeId: String(data.challengeId || '') }
+      },
+
+      confirmPasswordChange: async (challengeId, code) => {
+        const res = await get().authFetch(getAuthApiUrl('/auth/change-password/confirm'), {
+          method: 'POST',
+          headers: get().getHeaders(),
+          body: JSON.stringify({ challengeId, code })
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) throw new Error(data.error || 'Código inválido')
+        await get().refreshMe().catch(() => null)
+      },
+
       requestPasswordRecovery: async (email) => {
         const res = await fetch(getAuthApiUrl('/auth/password-recovery/request'), {
           method: 'POST',
@@ -447,6 +488,21 @@ export const useAuthStore = create<AuthState>()(
         })
       },
 
+      // Catálogo global de permisos activos (no lo que tiene asignado el
+      // usuario, sino qué permisos siguen habilitados en el sistema). Se usa
+      // para que un permiso desactivado oculte su botón de acción incluso
+      // para Admin/Root, que de otro modo bypasean el check por rol.
+      fetchActivePermissionNames: async () => {
+        const token = get().token
+        if (!token) return
+        const res = await fetch(getApiUrl('/auth/permissions/active'), {
+          headers: get().getHeaders(),
+        }).catch(() => null)
+        if (!res?.ok) return
+        const data = await res.json().catch(() => null)
+        set({ activePermissionNames: Array.isArray(data?.data) ? data.data : [] })
+      },
+
       updateUsername: async (username) => {
         const res = await fetch(getApiUrl('/auth/profile/username'), {
           method: 'PATCH',
@@ -455,6 +511,66 @@ export const useAuthStore = create<AuthState>()(
         })
         const data = await res.json()
         if (!res.ok) throw new Error(data.error || 'No se pudo actualizar username')
+        if (data?.user) {
+          const nextMenus: MenuItem[] = Array.isArray(data?.menus)
+            ? data.menus
+            : Array.isArray(data.user?.menus)
+              ? data.user.menus
+              : get().menus
+          persistMenus(nextMenus)
+          set({ user: data.user, menus: nextMenus })
+        }
+      },
+
+      fetchPhone: async () => {
+        const res = await fetch(getApiUrl('/auth/profile/phone'), {
+          headers: get().getHeaders(),
+        }).catch(() => null)
+        if (!res?.ok) return null
+        const data = await res.json().catch(() => null)
+        return data?.phone || null
+      },
+
+      updatePhone: async (phone) => {
+        const res = await fetch(getApiUrl('/auth/profile/phone'), {
+          method: 'PATCH',
+          headers: get().getHeaders(),
+          body: JSON.stringify({ phone })
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) throw new Error(data?.error || 'No se pudo actualizar el teléfono')
+      },
+
+      fetchSocialNetworks: async () => {
+        const res = await fetch(getApiUrl('/red-social'), {
+          headers: get().getHeaders(),
+        }).catch(() => null)
+        if (!res?.ok) return []
+        const data = await res.json().catch(() => null)
+        return Array.isArray(data?.data) ? data.data : []
+      },
+
+      updateSocialNetwork: async (redSocial, username) => {
+        const res = await fetch(getApiUrl('/red-social'), {
+          method: 'POST',
+          headers: get().getHeaders(),
+          body: JSON.stringify({ redSocial, username })
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) throw new Error(data?.error || 'No se pudo actualizar la red social')
+      },
+
+      uploadAvatar: async (file) => {
+        const token = get().token
+        const form = new FormData()
+        form.append('avatar', file)
+        const res = await fetch(getApiUrl('/auth/profile/avatar'), {
+          method: 'POST',
+          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+          body: form,
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) throw new Error(data?.error || 'No se pudo subir el avatar')
         if (data?.user) {
           const nextMenus: MenuItem[] = Array.isArray(data?.menus)
             ? data.menus

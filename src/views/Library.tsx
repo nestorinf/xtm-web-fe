@@ -4,14 +4,15 @@ import { useLibraryStore } from '../stores/libraryStore'
 import { audioA, audioB, usePlayerStore } from '../stores/playerStore'
 import { useLocalStore } from '../stores/localStore'
 import { useAuthStore } from '../stores/authStore'
-import { useLocation, useNavigate } from 'react-router-dom'
-import type { DjSoldShareItem, Track, TrackPromotionItem } from '../stores/libraryStore'
+import { useLocation, useNavigate, useParams } from 'react-router-dom'
+import type { DjSoldShareItem, Track, TrackPromotionItem, UserSummary } from '../stores/libraryStore'
 import { downloadManyTracksOffline, downloadTrackOffline } from '../utils/download'
 import { fetchTrackObjectUrlForPlayback, isTrackCached } from '../audioCache'
-import { getApiUrl } from '../config'
+import { getApiUrl, getAuthApiUrl } from '../config'
 import { getEffectiveTrackBpm, setStoredTrackBpm } from '../utils/bpmStore'
 import { formatTrackMeta, getTrackBpmValue } from '../utils/trackMeta'
 import BpmEditorSheet from '../components/BpmEditorSheet'
+import { SkeletonCircle, SkeletonTrackList, SkeletonCardGrid } from '../components/Skeleton'
 import { DndContext, MouseSensor, TouchSensor, closestCenter, useSensor, useSensors } from '@dnd-kit/core'
 import { SortableContext, arrayMove, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
@@ -241,6 +242,20 @@ type CollectionView = {
   sourceId?: string
   title: string
   subtitle: string
+  // Browsing a DJ's carpeta/promotion from the public "DJs" directory: playback
+  // only — no 3-dot menu (download/add to playlist) or crossfade. Those actions
+  // belong to the instructor's own library, once the carpeta is actually shared.
+  readOnly?: boolean
+  // Private carpetas/promotions previewed from the DJ directory: not even
+  // playback for the instructor (only admins can still preview-play). They
+  // must get real access (share/purchase) to actually listen.
+  hidePlayback?: boolean
+  // Carpeta/promoción abierta desde el perfil de un DJ (propio o ajeno, para
+  // cualquier rol): al volver, en vez de un simple history.back(), navegamos
+  // directo a ese perfil con la pestaña correspondiente ya tildada.
+  backToDjProfileId?: string
+  backToDjProfileTab?: 'public' | 'private' | 'promotions'
+  coverUrl?: string
   groups: Array<{
     id: string
     name: string
@@ -281,6 +296,7 @@ const normalizeCollectionView = (view: CollectionView): CollectionView => ({
 export default function Library() {
   const location = useLocation()
   const navigate = useNavigate()
+  const { userId: routeUserId, visibility: routeVisibility, folderId: routeFolderId } = useParams<{ userId?: string; visibility?: string; folderId?: string }>()
   const play = usePlayerStore((s) => s.play)
   const playContinuous = usePlayerStore((s) => s.playContinuous)
   const currentTrack = usePlayerStore((s) => s.currentTrack)
@@ -296,6 +312,7 @@ export default function Library() {
 
   const likedSongs = useLibraryStore((s) => s.likedSongs)
   const playlists = useLibraryStore((s) => s.playlists)
+  const libraryCategories = useLibraryStore((s) => s.libraryCategories)
   const uploadedPlaylists = useLibraryStore((s) => s.uploadedPlaylists)
   const djSoldPlaylists = useLibraryStore((s) => s.djSoldPlaylists)
   const djSharedPlaylists = useLibraryStore((s) => s.djSharedPlaylists)
@@ -306,6 +323,8 @@ export default function Library() {
   const toggleLike = useLibraryStore((s) => s.toggleLike)
   const isLiked = useLibraryStore((s) => s.isLiked)
   const deletePlaylist = useLibraryStore((s) => s.deletePlaylist)
+  const addLocalTrackToPlaylist = useLibraryStore((s) => s.addLocalTrackToPlaylist)
+  const removeLocalTrackFromPlaylist = useLibraryStore((s) => s.removeLocalTrackFromPlaylist)
   const removeFromPlaylist = useLibraryStore((s) => s.removeFromPlaylist)
   const reorderLikedSongs = useLibraryStore((s) => s.reorderLikedSongs)
   const reorderPlaylistTracks = useLibraryStore((s) => s.reorderPlaylistTracks)
@@ -334,7 +353,9 @@ export default function Library() {
   const setSharedPlaylistPinned = useLibraryStore((s) => s.setSharedPlaylistPinned)
   const removeSharedPlaylist = useLibraryStore((s) => s.removeSharedPlaylist)
   const removeDjSharedPlaylist = useLibraryStore((s) => s.removeDjSharedPlaylist)
+  const fetchLikes = useLibraryStore((s) => s.fetchLikes)
   const fetchUsers = useLibraryStore((s) => s.fetchUsers)
+  const searchPlaylistShareUsers = useLibraryStore((s) => s.searchPlaylistShareUsers)
   const fetchSharedPlaylists = useLibraryStore((s) => s.fetchSharedPlaylists)
   const fetchUploadedPlaylists = useLibraryStore((s) => s.fetchUploadedPlaylists)
   const fetchDjSoldPlaylists = useLibraryStore((s) => s.fetchDjSoldPlaylists)
@@ -359,15 +380,24 @@ export default function Library() {
   const broadcastDjSoldPlaylistPublic = useLibraryStore((s) => s.broadcastDjSoldPlaylistPublic)
   const setDjSoldVisibility = useLibraryStore((s) => s.setDjSoldVisibility)
 
-  const [filter, setFilter] = useState<'Todos' | 'Me Gusta' | 'Playlists' | 'Subidas' | 'Mixes' | 'Compartidas' | 'Mis pistas' | 'Pistas de DJ'>('Todos')
+  const [filter, setFilter] = useState<'Todos' | 'Me Gusta' | 'Playlists' | 'Subidas' | 'Mixes' | 'Compartidas'>('Todos')
+  const [activeCategoryId, setActiveCategoryId] = useState<string | null>(null)
+  // Si la categoría activa se borra (p.ej. desde el modal global de categorías
+  // abierto en otra pantalla), no debe quedar un filtro apuntando a un id que
+  // ya no existe.
+  useEffect(() => {
+    if (activeCategoryId && !libraryCategories.some((c) => sameId(c.id, activeCategoryId))) {
+      setActiveCategoryId(null)
+    }
+  }, [libraryCategories, activeCategoryId])
   const viewMode = useLocalStore((s) => s.libraryViewMode)
   const setViewMode = useLocalStore((s) => s.setLibraryViewMode)
   const [libraryQuery, setLibraryQuery] = useState('')
   const [showCreate, setShowCreate] = useState(false)
+  const [addSongMenuOpen, setAddSongMenuOpen] = useState(false)
+  const localAudioInputRef = useRef<HTMLInputElement>(null)
   const [showUpload, setShowUpload] = useState(false)
   const [uploadTarget, setUploadTarget] = useState<'uploaded' | 'dj_sold'>('uploaded')
-  const [showProfileEdit, setShowProfileEdit] = useState(false)
-  const [profileUsername, setProfileUsername] = useState((useAuthStore.getState().user?.username || '').toLowerCase())
   const [newName, setNewName] = useState('')
   const [newPlaylistPublic, setNewPlaylistPublic] = useState(false)
   const [uploadName, setUploadName] = useState('')
@@ -375,6 +405,7 @@ export default function Library() {
   const [albumCoverFile, setAlbumCoverFile] = useState<File | null>(null)
   const [albumCoverPreview, setAlbumCoverPreview] = useState<string>('')
   const [djSoldLoading, setDjSoldLoading] = useState(false)
+  const [libraryLoading, setLibraryLoading] = useState(true)
   const [uploadSheetSwipeY, setUploadSheetSwipeY] = useState(0)
   const [uploadSheetDragging, setUploadSheetDragging] = useState(false)
   const uploadSheetStartYRef = useRef<number | null>(null)
@@ -389,6 +420,8 @@ export default function Library() {
   // Álbum (backend) → Carpeta(djSold) → Pistas
   const [activeAlbumId, setActiveAlbumId] = useState<string | null>(null)
   const [djCreateKind, setDjCreateKind] = useState<'album' | 'carpeta'>('album')
+  const [albumOwnerUserId, setAlbumOwnerUserId] = useState('')
+  const [djUsersList, setDjUsersList] = useState<{ id: number; name: string; lastName: string; username: string | null }[]>([])
   // Instructor: which shared-DJ album (group label) is currently open
   const [activeSharedAlbum, setActiveSharedAlbum] = useState<string | null>(null)
   const [djPlaylistVisibility, setDjPlaylistVisibility] = useState<'PRIVATE' | 'PUBLIC'>('PRIVATE')
@@ -399,9 +432,12 @@ export default function Library() {
   const [djSharePanel, setDjSharePanel] = useState<{ playlistId: string; playlistName: string } | null>(null)
   const [djSharePanelLoading, setDjSharePanelLoading] = useState(false)
   const [djShareUsers, setDjShareUsers] = useState<DjSoldShareItem[]>([])
+  const [sharesPopover, setSharesPopover] = useState<{ playlistId: string; users: DjSoldShareItem[]; loading: boolean } | null>(null)
   const [toast, setToast] = useState('')
   const [shareTarget, setShareTarget] = useState<ShareTarget>(null)
   const [shareUserQuery, setShareUserQuery] = useState('')
+  const [playlistShareUsers, setPlaylistShareUsers] = useState<UserSummary[]>([])
+  const [playlistShareLoading, setPlaylistShareLoading] = useState(false)
   const [selectedShareUserIds, setSelectedShareUserIds] = useState<string[]>([])
   const [shareSubmitting, setShareSubmitting] = useState(false)
   const appendInputRef = useRef<HTMLInputElement | null>(null)
@@ -416,6 +452,14 @@ export default function Library() {
   const [deletingDjSoldPlaylistId, setDeletingDjSoldPlaylistId] = useState<string | null>(null)
   const [offlineDownloadKey, setOfflineDownloadKey] = useState<string | null>(null)
   const [offlineFailedTrackIds, setOfflineFailedTrackIds] = useState<Record<string, boolean>>({})
+  // Live download progress for the visible "Descargar" overlay (per-song, one by one).
+  const [downloadProgress, setDownloadProgress] = useState<{
+    label: string
+    index: number   // 0-based current track
+    total: number
+    title: string
+    trackPercent: number // -1 = indeterminate (no Content-Length)
+  } | null>(null)
   const hasMiniPlayer = !!currentTrack && !isPlayerExpanded
   const [uploadSubmitting, setUploadSubmitting] = useState(false)
   const [syncProgressByDraftId, setSyncProgressByDraftId] = useState<Record<string, number>>({})
@@ -475,25 +519,20 @@ export default function Library() {
     useSensor(TouchSensor, { activationConstraint: { delay: 220, tolerance: 8 } })
   )
   const authUser = useAuthStore((s) => s.user)
-  const updateUsername = useAuthStore((s) => s.updateUsername)
   const isAdmin = authUser?.role === 'ADMINISTRADOR' || authUser?.role === 'ROOT'
   const isDj = authUser?.role === 'DJ'
+  const isInstructor = authUser?.role === 'INSTRUCTOR'
+  const permissions = authUser?.permissions ?? []
   const canViewDjSold = isDj || isAdmin
   const canManageDjSold = isDj || isAdmin
-  const canViewDjShared = authUser?.role === 'INSTRUCTOR' || isAdmin
+  // edit_folder/delete_folder solo aplican al rol DJ (admin/root siempre pueden);
+  // un DJ los tiene si se los asignaron por rol o por usuario.
+  const canEditFolder = isAdmin || (isDj && permissions.includes('edit_folder'))
+  const canDeleteFolder = isAdmin || (isDj && permissions.includes('delete_folder'))
+  const canViewDjShared = authUser?.role === 'INSTRUCTOR' || isAdmin || isDj
   const canManagePromotions = isDj || isAdmin
   const hideUploadsAndMixes = ['ADMINISTRADOR', 'INSTRUCTOR', 'DJ'].includes(String(authUser?.role || ''))
   const canViewUploadsAndMixes = !hideUploadsAndMixes
-  const profileRoleLabel =
-    authUser?.role === 'ROOT'
-      ? 'Root'
-      : authUser?.role === 'ADMINISTRADOR'
-      ? 'Administrador'
-      : authUser?.role === 'DJ'
-        ? 'DJ'
-        : authUser?.role === 'INSTRUCTOR'
-          ? 'Instructor'
-          : 'Sin rol'
 
   useEffect(() => {
     if (!openActionsMenuId) return
@@ -522,6 +561,8 @@ export default function Library() {
   useEffect(() => {
     if (!shareTarget) {
       setShareUserQuery('')
+      setPlaylistShareUsers([])
+      setPlaylistShareLoading(false)
       setSelectedShareUserIds([])
       setShareSubmitting(false)
       return
@@ -536,6 +577,44 @@ export default function Library() {
       setSelectedShareUserIds([])
     }
   }, [shareTarget, users])
+
+  useEffect(() => {
+    if (!shareTarget || shareTarget.type !== 'playlist' || !isInstructor) {
+      setPlaylistShareUsers([])
+      setPlaylistShareLoading(false)
+      return
+    }
+
+    const query = shareUserQuery.trim()
+    if (query.length < 3) {
+      setPlaylistShareUsers([])
+      setPlaylistShareLoading(false)
+      return
+    }
+
+    let active = true
+    setPlaylistShareLoading(true)
+    const timer = window.setTimeout(() => {
+      searchPlaylistShareUsers(query, 30)
+        .then((items) => {
+          if (!active) return
+          setPlaylistShareUsers(items)
+        })
+        .catch(() => {
+          if (!active) return
+          setPlaylistShareUsers([])
+        })
+        .finally(() => {
+          if (!active) return
+          setPlaylistShareLoading(false)
+        })
+    }, 250)
+
+    return () => {
+      active = false
+      window.clearTimeout(timer)
+    }
+  }, [shareTarget, shareUserQuery, isInstructor, searchPlaylistShareUsers])
 
   const parseDurationSec = (raw?: string) => {
     const value = String(raw || '').trim()
@@ -598,9 +677,10 @@ export default function Library() {
   }
 
   useEffect(() => {
-    fetchUsers()
-    fetchSharedPlaylists()
-    fetchUploadedPlaylists()
+    setLibraryLoading(true)
+    Promise.allSettled([fetchLikes(), fetchUsers(), fetchSharedPlaylists(), fetchUploadedPlaylists()]).finally(() =>
+      setLibraryLoading(false)
+    )
     if (canViewDjSold) {
       setDjSoldLoading(true)
       Promise.resolve(fetchDjSoldPlaylists()).finally(() => setDjSoldLoading(false))
@@ -609,6 +689,7 @@ export default function Library() {
     }
     if (canViewDjShared) fetchDjSharedPlaylists()
   }, [
+    fetchLikes,
     fetchUsers,
     fetchSharedPlaylists,
     fetchUploadedPlaylists,
@@ -675,7 +756,11 @@ export default function Library() {
       ;(map.get(label) as any).push(pl)
     })
     return Array.from(map.entries())
-      .map(([label, items]) => ({ label, items }))
+      .map(([label, items]) => {
+        const dj = items[0]?.djUser
+        const djLabel = dj ? (dj.username ? `@${dj.username}` : `${dj.name} ${dj.lastName}`.trim()) : ''
+        return { label, items, djLabel }
+      })
       .sort((a, b) => a.label.localeCompare(b.label))
   })()
   const activeSharedCarpetas = activeSharedAlbum
@@ -729,6 +814,16 @@ export default function Library() {
 
   const isOfflineLoading = (key: string) => offlineDownloadKey === key
 
+  // Lock the bottom nav while a download is in progress so the user can't switch
+  // sections mid-download. App.tsx listens and disables the nav; cleared the moment
+  // the whole download finishes or fails (downloadProgress → null).
+  useEffect(() => {
+    window.dispatchEvent(new CustomEvent('xtm:download-busy', { detail: { busy: !!downloadProgress } }))
+  }, [downloadProgress])
+  useEffect(() => () => {
+    window.dispatchEvent(new CustomEvent('xtm:download-busy', { detail: { busy: false } }))
+  }, [])
+
   const renderDownloadIcon = ({
     loading = false,
     failed = false,
@@ -753,12 +848,17 @@ export default function Library() {
     }
     try {
       await withOfflineDownload(`track:${track.id}`, async () => {
-        await downloadTrackOffline(track)
+        setDownloadProgress({ label: track.title || 'Canción', index: 0, total: 1, title: track.title || 'Canción', trackPercent: 0 })
+        await downloadTrackOffline(track, (pct) =>
+          setDownloadProgress({ label: track.title || 'Canción', index: 0, total: 1, title: track.title || 'Canción', trackPercent: pct })
+        )
       })
       setOfflineFailedTrackIds((prev) => ({ ...prev, [track.id]: false }))
     } catch {
       setOfflineFailedTrackIds((prev) => ({ ...prev, [track.id]: true }))
       throw new Error('No se pudo descargar')
+    } finally {
+      setDownloadProgress(null)
     }
     const ok = await isTrackCached(track)
     if (!ok) throw new Error('Cache validation failed')
@@ -774,7 +874,11 @@ export default function Library() {
       if (!silent) showToast(`${label} ya disponible offline`)
       return
     }
-    const report = await withOfflineDownload(key, async () => downloadManyTracksOffline(pending))
+    const report = await withOfflineDownload(key, async () =>
+      downloadManyTracksOffline(pending, silent ? undefined : (p) => {
+        setDownloadProgress({ label, index: p.index, total: p.total, title: p.title, trackPercent: p.trackPercent })
+      })
+    ).finally(() => { if (!silent) setDownloadProgress(null) })
     if (report.failed.length) {
       const failedMap: Record<string, boolean> = {}
       report.failed.forEach((id) => { failedMap[id] = true })
@@ -802,15 +906,21 @@ export default function Library() {
     () => users.slice().sort((a, b) => `${a.name} ${a.lastName}`.localeCompare(`${b.name} ${b.lastName}`)),
     [users]
   )
+  const usesPlaylistShareSearch = shareTarget?.type === 'playlist' && isInstructor
+  const shareUsersSource = useMemo(
+    () => (usesPlaylistShareSearch ? playlistShareUsers : sortedUsers),
+    [usesPlaylistShareSearch, playlistShareUsers, sortedUsers]
+  )
   const availableShareUsers = useMemo(
     () =>
-      sortedUsers.filter((u) => {
+      shareUsersSource.filter((u) => {
         if (shareTarget?.ownerUserId && u.id === shareTarget.ownerUserId) return false
         return true
       }),
-    [sortedUsers, shareTarget]
+    [shareUsersSource, shareTarget]
   )
   const filteredShareUsers = useMemo(() => {
+    if (usesPlaylistShareSearch) return availableShareUsers
     const q = shareUserQuery.trim().toLowerCase()
     if (!q) return availableShareUsers
     return availableShareUsers.filter((u) => {
@@ -821,7 +931,7 @@ export default function Library() {
         (u.username || '').toLowerCase().includes(q)
       )
     })
-  }, [shareUserQuery, availableShareUsers])
+  }, [usesPlaylistShareSearch, shareUserQuery, availableShareUsers])
 
   const showToast = (msg: string) => {
     setToast(msg)
@@ -830,7 +940,7 @@ export default function Library() {
 
   const canEditCollectionTitle = !!activeCollection && (
     activeCollection.kind === 'playlist' ||
-    (activeCollection.kind === 'shared' && activeCollection.id.startsWith('dj_sold_'))
+    (activeCollection.kind === 'shared' && activeCollection.id.startsWith('dj_sold_') && canEditFolder)
   )
 
   const startCollectionTitleEdit = () => {
@@ -1204,6 +1314,17 @@ export default function Library() {
     }
   }
 
+  const openSharesPopover = async (playlistId: string) => {
+    setSharesPopover({ playlistId, users: [], loading: true })
+    try {
+      const shares = await fetchDjSoldPlaylistShares(playlistId)
+      const filtered = shares.filter((s) => s.toUser.id !== authUser?.id)
+      setSharesPopover({ playlistId, users: filtered, loading: false })
+    } catch {
+      setSharesPopover({ playlistId, users: [], loading: false })
+    }
+  }
+
   const handleDjShareRevoke = async (shareId: string) => {
     try {
       await revokeDjSoldShare(shareId)
@@ -1381,9 +1502,11 @@ export default function Library() {
     (activeAlbumIdRef.current ? 1 : 0) +
     (activeSharedAlbumRef.current ? 1 : 0)
 
-  const pushLayerHistory = (depth: number) => {
+  const pushLayerHistory = (depth: number, replace = false) => {
     try {
-      window.history.pushState({ ...(window.history.state || {}), xtmLibDepth: depth }, '')
+      const nextState = { ...(window.history.state || {}), xtmLibDepth: depth }
+      if (replace) window.history.replaceState(nextState, '')
+      else window.history.pushState(nextState, '')
     } catch {}
   }
 
@@ -1411,12 +1534,15 @@ export default function Library() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  const openCollection = (view: CollectionView) => {
+  const openCollection = (view: CollectionView, options?: { replaceHistory?: boolean }) => {
     setCollectionQuery('')
     const wasOpen = !!activeCollectionRef.current
     activeCollectionRef.current = view
     // New layer (not replacing an already-open collection): own history entry.
-    if (!wasOpen) pushLayerHistory(countOpenLayers())
+    // When arriving via a deep link (e.g. from the DJ profile), replace the just-
+    // pushed bare /library entry instead of stacking another one, so a single
+    // back-tap returns straight to where the user came from.
+    if (!wasOpen) pushLayerHistory(countOpenLayers(), options?.replaceHistory)
     setActiveCollection(normalizeCollectionView(view))
     setCollectionTitleEditor(null)
   }
@@ -1443,6 +1569,14 @@ export default function Library() {
 
   const goBackFromCollection = () => {
     setCollectionTitleEditor(null)
+    // Abierta desde el perfil de un DJ (propio o ajeno, cualquier rol): volver
+    // directo a ese perfil con su pestaña tildada, en vez de un history.back()
+    // que aterriza en la entrada previa sin ese estado.
+    const backToDjProfileId = activeCollection?.backToDjProfileId
+    if (backToDjProfileId) {
+      navigate(`/dj/${backToDjProfileId}`, { replace: true, state: { tab: activeCollection?.backToDjProfileTab || 'public' } })
+      return
+    }
     // The collection got its own history entry on open; going back pops it and the
     // popstate handler closes the layer, keeping the active tab/section as-is
     // (it must NOT force the filter back to 'Todos').
@@ -1518,24 +1652,8 @@ export default function Library() {
   }
 
   const clearRouteOpenState = () => {
-    navigate(location.pathname, { replace: true, state: {} })
-  }
-
-  const openProfileEditor = () => {
-    // Ensure profile editor behaves as a single global sheet in this view.
-    closeCollectionLayer()
-    setShareTarget(null)
-    setDjSharePanel(null)
-    setDjShareUsers([])
-    setShowUpload(false)
-    setDjPlaylistVisibility('PRIVATE')
-    setShowCreate(false)
-    setMixClipOpen(false)
-    setOpenActionsMenuId(null)
-    setSelectedShareUserIds([])
-    setShareSubmitting(false)
-    setShowProfileEdit(false)
-    requestAnimationFrame(() => setShowProfileEdit(true))
+    const fromSection = (location.state as any)?.fromSection
+    navigate(location.pathname, { replace: true, state: fromSection ? { fromSection } : {} })
   }
 
   useEffect(() => {
@@ -1545,14 +1663,32 @@ export default function Library() {
       openSharedPlaylistId?: string
       openDjSharedId?: string
       openDjPlaylistId?: string
-      openProfileEdit?: boolean
+      openCreateDjCarpeta?: 'PUBLIC' | 'PRIVATE'
+      openMisPistas?: boolean
+      autoAppend?: boolean
+      readOnly?: boolean
+      hidePlayback?: boolean
+      fromSection?: string
+      openFilter?: 'Todos' | 'Me Gusta' | 'Playlists' | 'Subidas' | 'Mixes' | 'Compartidas'
+      backToDjProfileId?: string
+      backToDjProfileTab?: 'public' | 'private' | 'promotions'
     }
-    if (state.openProfileEdit) {
-      setProfileUsername((useAuthStore.getState().user?.username || '').toLowerCase())
-      openProfileEditor()
+
+    if (state.openFilter) {
       clearRouteOpenState()
+      setFilter(state.openFilter)
       return
     }
+
+    if (state.openCreateDjCarpeta && canManageDjSold) {
+      clearRouteOpenState()
+      setUploadTarget('dj_sold')
+      setDjCreateKind('carpeta')
+      setDjPlaylistVisibility(state.openCreateDjCarpeta)
+      setShowUpload(true)
+      return
+    }
+
     // NOTE: clearRouteOpenState (history REPLACE) must run BEFORE openCollection
     // (history PUSH): otherwise the replace lands on the pushed layer entry and the
     // previous entry keeps the open* state — pressing back would re-open the
@@ -1615,12 +1751,41 @@ export default function Library() {
           sourceId: djShared.id,
           title: djShared.name,
           subtitle: `${djShared.tracks.length} canciones · DJ ${djShared.djUser.username || djShared.djUser.name}`,
+          readOnly: !!state.readOnly,
+          hidePlayback: !!state.hidePlayback,
+          coverUrl: djShared.coverUrl,
+          backToDjProfileId: state.backToDjProfileId,
+          backToDjProfileTab: state.backToDjProfileTab,
           groups: [{ id: djShared.id, name: djShared.name, tracks: djShared.tracks }],
-        })
+        }, { replaceHistory: !!state.readOnly })
         return
       }
     }
-  }, [location.state, likedSongs, playlists, sharedPlaylists, djSharedPlaylists])
+  }, [location.state, likedSongs, playlists, sharedPlaylists, djSharedPlaylists, djSoldPlaylists, canManageDjSold, canManagePromotions])
+
+  // Deep-link route: /dj/:userId/folder/:visibility/:folderId — own dj-sold carpeta,
+  // reuses the same collection view (with upload) as any other dj_sold playlist.
+  useEffect(() => {
+    if (!routeFolderId) return
+    const sold = djSoldPlaylists.find((p) => sameId(p.id, routeFolderId))
+    if (!sold) return
+    if (activeCollection?.id === `dj_sold_${sold.id}`) return
+    openCollection({
+      id: `dj_sold_${sold.id}`,
+      kind: 'shared',
+      sourceId: sold.id,
+      title: sold.name,
+      subtitle: `${sold.tracks.length} canciones · Mis pistas`,
+      coverUrl: sold.coverUrl,
+      backToDjProfileId: routeUserId,
+      backToDjProfileTab: routeVisibility === 'private' ? 'private' : 'public',
+      groups: [{ id: sold.id, name: sold.name, tracks: sold.tracks }],
+    }, { replaceHistory: true })
+    if ((location.state as any)?.autoAppend) {
+      clearRouteOpenState()
+      window.setTimeout(() => openAppendFiles(sold.id, 'dj_sold'), 100)
+    }
+  }, [routeFolderId, routeUserId, routeVisibility, djSoldPlaylists, activeCollection?.id])
 
   useEffect(() => {
     applyCrossfadeScope(getCollectionCrossfadeScope(activeCollection))
@@ -1645,25 +1810,8 @@ export default function Library() {
   }, [activeCollection?.id, cachedTrackIds])
 
   useEffect(() => {
-    if (!shareTarget) return
-    setShowProfileEdit(false)
-  }, [shareTarget])
-
-  useEffect(() => {
     setCollectionCrossfadeOpen(false)
   }, [activeCollection?.id])
-
-  useEffect(() => {
-    if (!showProfileEdit) return
-    // If profile is opened, force-close any other active sheet/modal.
-    setShareTarget(null)
-    setDjSharePanel(null)
-    setDjShareUsers([])
-    setShowUpload(false)
-    setShowCreate(false)
-    setMixClipOpen(false)
-    setOpenActionsMenuId(null)
-  }, [showProfileEdit])
 
   const getTrackPersistKey = (_collectionKind: CollectionView['kind'], track: Track) => String(track.trackId || track.id || '')
 
@@ -1681,7 +1829,10 @@ export default function Library() {
       if (collection.kind === 'liked') {
         await reorderLikedSongs(ids)
       } else if (collection.kind === 'playlist' && collection.sourceId) {
-        await reorderPlaylistTracks(collection.sourceId, ids)
+        // El backend no conoce las canciones locales: se excluyen del orden que
+        // se persiste ahí, pero siguen reordenándose visualmente en el cliente.
+        const remoteIds = orderedTracks.filter((t) => !t.isLocalOnly).map((t) => getTrackPersistKey(collection.kind, t))
+        await reorderPlaylistTracks(collection.sourceId, remoteIds)
       } else if (collection.kind === 'uploaded' && collection.sourceId) {
         await reorderUploadedTracks(collection.sourceId, ids)
       } else if (collection.kind === 'mix' && collection.sourceId) {
@@ -1748,7 +1899,12 @@ export default function Library() {
     : crossfadeSec
 
   const canUseCollectionCrossfade = (collection?: CollectionView | null) =>
-    !!collection && ['liked', 'playlist', 'uploaded', 'shared'].includes(collection.kind)
+    !!collection && !collection.readOnly && ['liked', 'playlist', 'uploaded', 'shared'].includes(collection.kind)
+
+  // Private carpetas/promotions previewed from the DJ directory: instructors get
+  // no playback at all there (admins can still preview-play for QA).
+  const canPlayInActiveCollection = (collection?: CollectionView | null) =>
+    !collection?.hidePlayback || isAdmin
 
   const selectCollectionCrossfade = (seconds: number) => {
     if (activeCollectionCrossfadeScope) {
@@ -1793,6 +1949,8 @@ export default function Library() {
     try {
       if (activeCollection.kind === 'liked') {
         await toggleLike(song)
+      } else if (activeCollection.kind === 'playlist' && sourceId && song.isLocalOnly) {
+        await removeLocalTrackFromPlaylist(sourceId, removeTrackId)
       } else if (activeCollection.kind === 'playlist' && sourceId) {
         await removeFromPlaylist(sourceId, removeTrackId)
       } else if (activeCollection.kind === 'uploaded' && sourceId) {
@@ -1872,7 +2030,7 @@ export default function Library() {
 
   const createList = () => {
     if (!newName.trim()) return
-    createPlaylist(newName.trim(), undefined, newPlaylistPublic)
+    createPlaylist(newName.trim(), undefined, newPlaylistPublic, activeCategoryId)
     setNewName('')
     setNewPlaylistPublic(false)
     setShowCreate(false)
@@ -1885,22 +2043,11 @@ export default function Library() {
       return
     }
     if (filter === 'Playlists') {
+      setNewPlaylistPublic(false)
       setShowCreate(true)
       return
     }
-    if (filter === 'Mis pistas' && canManageDjSold) {
-      setUploadTarget('dj_sold')
-      setDjCreateKind('album')
-      setDjCreateSource('upload')
-      setDjPlaylistVisibility('PRIVATE')
-      setShowUpload(true)
-      return
-    }
-    if (filter === 'Subidas' || filter === 'Mixes' || filter === 'Compartidas' || filter === 'Pistas de DJ') {
-      if (filter === 'Pistas de DJ' && authUser?.role === 'INSTRUCTOR') {
-        showToast('Como instructor solo puedes ver las pistas que te comparten DJs')
-        return
-      }
+    if (filter === 'Subidas' || filter === 'Mixes' || filter === 'Compartidas') {
       setUploadTarget('uploaded')
       setDjPlaylistVisibility('PRIVATE')
       setShowUpload(true)
@@ -1910,13 +2057,11 @@ export default function Library() {
   }
 
   const getFilterActionLabel = () => {
-    if (filter === 'Playlists') return 'Crear playlist'
-    if (filter === 'Mis pistas') return 'Crear Álbum'
+    if (filter === 'Playlists') return activeCategoryName ? `Crear ${activeCategoryName.toLowerCase()}` : 'Crear playlist'
     if (filter === 'Subidas') return 'Subir playlist local'
     if (filter === 'Me Gusta') return 'Subir para Me Gusta'
     if (filter === 'Mixes') return 'Subir para Mix'
     if (filter === 'Compartidas') return 'Subir para compartir'
-    if (filter === 'Pistas de DJ') return 'Solo lectura'
     return 'Crear'
   }
 
@@ -2069,6 +2214,55 @@ export default function Library() {
     </div>
   ) : null
 
+  // Per-song download progress overlay (one by one, in order). Rendered wherever a
+  // "Descargar" can start.
+  const downloadingOverlay = downloadProgress ? (() => {
+    const dp = downloadProgress
+    const indeterminate = dp.trackPercent < 0
+    const songNum = Math.min(dp.index + 1, dp.total)
+    // Overall progress across the collection = finished songs + current song fraction.
+    const overall = dp.total > 0
+      ? Math.round(((dp.index + (indeterminate ? 0 : dp.trackPercent / 100)) / dp.total) * 100)
+      : 0
+    return (
+      <div className="fixed inset-0 z-[210] flex items-center justify-center bg-black/60 px-6">
+        <div className="theme-modal-panel rounded-2xl px-6 py-5 flex flex-col items-center gap-3 w-full max-w-[320px]">
+          <div className="w-10 h-10 border-3 border-xtreme-green border-t-transparent rounded-full animate-spin" style={{ borderWidth: 3 }} />
+          <p className="text-sm font-bold text-center">
+            Descargando {songNum} de {dp.total}
+          </p>
+          <p className="text-xs theme-text-muted text-center truncate w-full" title={dp.title}>{dp.title}</p>
+          {/* Current song progress */}
+          <div className="w-full">
+            <div className="flex items-center justify-between text-[11px] theme-text-muted mb-1">
+              <span>Esta canción</span>
+              <span>{indeterminate ? 'descargando…' : `${dp.trackPercent}%`}</span>
+            </div>
+            <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
+              {indeterminate ? (
+                <div className="h-full w-1/3 bg-xtreme-green/70 animate-pulse" />
+              ) : (
+                <div className="h-full bg-xtreme-green transition-[width] duration-150" style={{ width: `${dp.trackPercent}%` }} />
+              )}
+            </div>
+          </div>
+          {/* Overall progress across the collection */}
+          {dp.total > 1 && (
+            <div className="w-full">
+              <div className="flex items-center justify-between text-[11px] theme-text-muted mb-1">
+                <span>Total</span>
+                <span>{overall}%</span>
+              </div>
+              <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
+                <div className="h-full bg-xtreme-blue transition-[width] duration-150" style={{ width: `${overall}%` }} />
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    )
+  })() : null
+
   const renameCarpetaModal = renameCarpeta ? (
     <div className="fixed inset-0 z-[200] flex flex-col justify-end">
       <div className="absolute inset-0 bg-black/40" onClick={closeRenameCarpeta} />
@@ -2113,6 +2307,15 @@ export default function Library() {
     </div>
   ) : null
 
+  useEffect(() => {
+    if (!isAdmin || !showUpload || uploadTarget !== 'dj_sold' || djCreateKind !== 'album') return
+    if (djUsersList.length > 0) return
+    void fetch(getAuthApiUrl('/admin/dj-users'), { headers: useAuthStore.getState().getHeaders() })
+      .then((r) => r.json())
+      .then((j) => { if (Array.isArray(j?.data)) setDjUsersList(j.data) })
+      .catch(() => null)
+  }, [isAdmin, showUpload, uploadTarget, djCreateKind])
+
   const saveUploadDraft = () => {
     if (uploadSubmitting) return
     if (uploadTarget === 'dj_sold') {
@@ -2123,7 +2326,7 @@ export default function Library() {
           setUploadSubmitting(true)
           if (isAlbum) {
             // Album = backend container (name only). Carpetas (with cover) go inside.
-            await createDjAlbum(uploadName.trim())
+            await createDjAlbum(uploadName.trim(), isAdmin && albumOwnerUserId ? albumOwnerUserId : undefined)
             showToast('Álbum creado')
           } else {
             // Carpeta = djSold playlist (with optional cover); assign to active album.
@@ -2140,6 +2343,7 @@ export default function Library() {
           setUploadFiles([])
           setAlbumCoverFile(null)
           setAlbumCoverPreview('')
+          setAlbumOwnerUserId('')
           setSelectedLibraryTrackIds([])
           setDjCreateSource('upload')
           setDjPlaylistVisibility('PRIVATE')
@@ -2370,12 +2574,7 @@ export default function Library() {
     if (!userId) return
     try {
       if (shareTarget.type === 'playlist') {
-        const first = await sharePlaylist(shareTarget.id, userId)
-        if (first?.requiresAuthorization) {
-          const code = window.prompt('Ingresa el codigo de 5 digitos enviado a tu correo')
-          if (!code) return
-          await sharePlaylist(shareTarget.id, userId, code.trim())
-        }
+        await sharePlaylist(shareTarget.id, userId)
       } else if (shareTarget.type === 'uploaded') {
         await shareUploadedPlaylist(shareTarget.id, userId)
       } else if (shareTarget.type === 'dj_sold') {
@@ -2544,21 +2743,6 @@ export default function Library() {
     }
   }
 
-  const saveUsername = async () => {
-    const normalized = profileUsername.trim().toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 24)
-    if (!normalized || normalized.length < 3) {
-      showToast('Username inválido (mínimo 3 caracteres)')
-      return
-    }
-    try {
-      await updateUsername(normalized)
-      setShowProfileEdit(false)
-      showToast('Username actualizado')
-    } catch (error: any) {
-      showToast(error?.message || 'No se pudo actualizar username')
-    }
-  }
-
   const onAppendFilesSelected = async (files: FileList | null) => {
     if (!appendTarget || !files?.length) return
     const selected = Array.from(files)
@@ -2610,6 +2794,11 @@ export default function Library() {
       return next
     })
   }
+
+  // libraryCategories solo contiene categorías custom: las 4 estándar
+  // (Todos/Me Gusta/Playlists/Compartidas) son tabs fijos en la barra y no
+  // pasan por el backend.
+  const customCategories = libraryCategories
 
   if (activeCollection) {
     const q = normalize(collectionQuery)
@@ -2839,14 +3028,28 @@ export default function Library() {
     }
     return (
       <div className="theme-app-bg h-[calc(100dvh-56px)] flex flex-col overflow-visible">
-        <div className="shrink-0 relative min-h-[290px] theme-collection-hero p-5 pb-8">
+        <div className="shrink-0 relative theme-collection-hero p-5 pb-8">
           <button
             onClick={goBackFromCollection}
             className="theme-floating-back"
           >
             <Icon name="arrow_back" />
           </button>
-          <div className="pt-14 pl-10 flex items-center gap-2">
+          {activeCollection.coverUrl && (
+            <div className="pt-4 flex justify-center">
+              <div
+                className={`w-full ${
+                  activeCollection.kind === 'shared' &&
+                  (activeCollection.id.startsWith('dj_sold_') || activeCollection.id.startsWith('dj_shared_'))
+                    ? 'max-w-[170px]'
+                    : 'max-w-[260px]'
+                } aspect-square rounded-2xl overflow-hidden player-surface-strong`}
+              >
+                <img src={activeCollection.coverUrl} alt="" className="w-full h-full object-cover" />
+              </div>
+            </div>
+          )}
+          <div className={`flex items-center gap-2 ${activeCollection.coverUrl ? 'mt-4' : 'pt-14 pl-10'}`}>
             <div className="flex-1 h-12 rounded-xl theme-hero-search px-3 flex items-center gap-2">
               <Icon name="search" className="theme-hero-search-icon" />
               <input
@@ -2910,22 +3113,24 @@ export default function Library() {
         </div>
 
         <div className="shrink-0 px-4 mt-2 mb-3 flex items-center justify-between">
-          <button
-            onClick={async () => {
-              try {
-                await ensureCollectionCached(activeCollection.title, allTracks, `collection:${activeCollection.id}`)
-              } catch {
-                showToast('No se pudo descargar offline')
-              }
-            }}
-            className="w-10 h-10 rounded-full flex items-center justify-center text-xtreme-green bg-black/40"
-          >
-            {renderDownloadIcon({
-              loading: isOfflineLoading(`collection:${activeCollection.id}`),
-              failed: allTracks.some((track) => !!offlineFailedTrackIds[track.id]),
-              className: 'text-xtreme-green',
-            })}
-          </button>
+          {(!activeCollection.readOnly || activeCollection.id.startsWith('dj_shared_')) && !activeCollection.hidePlayback && (
+            <button
+              onClick={async () => {
+                try {
+                  await ensureCollectionCached(activeCollection.title, allTracks, `collection:${activeCollection.id}`)
+                } catch {
+                  showToast('No se pudo descargar offline')
+                }
+              }}
+              className="w-10 h-10 rounded-full flex items-center justify-center text-xtreme-green bg-black/40"
+            >
+              {renderDownloadIcon({
+                loading: isOfflineLoading(`collection:${activeCollection.id}`),
+                failed: allTracks.some((track) => !!offlineFailedTrackIds[track.id]),
+                className: 'text-xtreme-green',
+              })}
+            </button>
+          )}
           <div className="flex items-center gap-2">
             {activeCollection.kind === 'draft' && (
               <button
@@ -3015,18 +3220,20 @@ export default function Library() {
                 )}
               </div>
             )}
-            <button
-              onClick={() => {
-                if (!allTracks.length) return
-                currentTrack?.id === allTracks[0].id
-                  ? togglePlay()
-                  : playWithCollectionCrossfade(activeCollection, allTracks[0], allTracks)
-              }}
-              className="w-12 h-12 rounded-full bg-xtreme-green text-black flex items-center justify-center shadow-[0_0_14px_rgba(164,212,108,0.24)]"
-            >
-              <Icon name={currentTrack?.id === allTracks[0]?.id && isPlaying ? 'pause' : 'play_arrow'} className="text-[24px]" />
-            </button>
-            {activeCollection.kind !== 'mix' && (
+            {canPlayInActiveCollection(activeCollection) && (
+              <button
+                onClick={() => {
+                  if (!allTracks.length) return
+                  currentTrack?.id === allTracks[0].id
+                    ? togglePlay()
+                    : playWithCollectionCrossfade(activeCollection, allTracks[0], allTracks)
+                }}
+                className="w-12 h-12 rounded-full bg-xtreme-green text-black flex items-center justify-center shadow-[0_0_14px_rgba(164,212,108,0.24)]"
+              >
+                <Icon name={currentTrack?.id === allTracks[0]?.id && isPlaying ? 'pause' : 'play_arrow'} className="text-[24px]" />
+              </button>
+            )}
+            {activeCollection.kind !== 'mix' && !activeCollection.readOnly && (
               <div className="relative group">
                 <button
                   onClick={() => {
@@ -3043,7 +3250,7 @@ export default function Library() {
                       return
                     }
                     if (activeCollection.kind === 'playlist') {
-                      navigate('/search')
+                      setAddSongMenuOpen(true)
                       return
                     }
                     if (activeCollection.kind === 'liked') {
@@ -3106,7 +3313,10 @@ export default function Library() {
                               {({ attributes, listeners }) => (
                                 <>
                                   <div
-                                    onClick={() => (currentTrack?.id === song.id ? togglePlay() : playWithCollectionCrossfade(activeCollection, song, group.tracks))}
+                                    onClick={() => {
+                                      if (!canPlayInActiveCollection(activeCollection)) return
+                                      currentTrack?.id === song.id ? togglePlay() : playWithCollectionCrossfade(activeCollection, song, group.tracks)
+                                    }}
                                     className="flex items-center gap-3 p-2.5 rounded-xl cursor-pointer theme-pressable transition-colors"
                                   >
                                     {canReorderActiveCollection && (
@@ -3140,6 +3350,7 @@ export default function Library() {
                                       </div>
                                       <p className="text-xs text-gray-400 truncate">{song.channel || 'Sin canal'} · {formatTrackMeta(song)}</p>
                                     </div>
+                                    {canPlayInActiveCollection(activeCollection) && (
                                     <button
                                       onClick={(e) => {
                                         e.preventDefault()
@@ -3191,6 +3402,8 @@ export default function Library() {
                                         className="text-[22px]"
                                       />
                                     </button>
+                                    )}
+                                    {(!activeCollection.readOnly || activeCollection.id.startsWith('dj_shared_')) && !activeCollection.hidePlayback && (
                                     <ActionsDropdown
                                       open={openActionsMenuId === `collection-track:${activeCollection.id}:${group.id}:${songKey}`}
                                       onToggle={() =>
@@ -3201,6 +3414,21 @@ export default function Library() {
                                         )
                                       }
                                     >
+                                    {song.isLocalOnly ? (
+                                      <button
+                                        onClick={(e) => {
+                                          e.preventDefault()
+                                          e.stopPropagation()
+                                          setOpenActionsMenuId(null)
+                                          void removeTrackFromActiveCollection(song)
+                                        }}
+                                        className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable text-red-300 flex items-center gap-2"
+                                      >
+                                        <Icon name="delete" className="text-red-300" />
+                                        <span>Eliminar canción</span>
+                                      </button>
+                                    ) : (
+                                    <>
                                     <button
                                       onClick={async (e) => {
                                         e.preventDefault()
@@ -3305,7 +3533,10 @@ export default function Library() {
                                             <span>Eliminar canción</span>
                                           </button>
                                         )}
+                                    </>
+                                    )}
                                     </ActionsDropdown>
+                                    )}
                                   </div>
                                   {canClipCurrentMix && mixClipOpen && (() => {
                                     const draft = mixClipDrafts[song.id] || { selected: true, expanded: false, startSec: 0, endSec: 30 }
@@ -3887,6 +4118,7 @@ export default function Library() {
         {playlistPickerSheet}
         {renameCarpetaModal}
         {appendingOverlay}
+        {downloadingOverlay}
 
         <BpmEditorSheet
           open={!!bpmEditor}
@@ -3922,6 +4154,70 @@ export default function Library() {
           className="hidden"
           onChange={(e) => onDraftAppendFilesSelected(e.target.files)}
         />
+        <input
+          ref={localAudioInputRef}
+          type="file"
+          accept=".mp3,audio/mpeg"
+          className="hidden"
+          onChange={async (e) => {
+            const file = e.target.files?.[0]
+            e.target.value = ''
+            if (!file || !activeCollection.sourceId) return
+            const isMp3 = file.type === 'audio/mpeg' || /\.mp3$/i.test(file.name)
+            if (!isMp3) {
+              showToast('Solo se permiten archivos MP3')
+              return
+            }
+            try {
+              await addLocalTrackToPlaylist(activeCollection.sourceId, file)
+              showToast('Canción local agregada')
+            } catch {
+              showToast('No se pudo agregar la canción local')
+            }
+          }}
+        />
+        {addSongMenuOpen && (
+          <div className="fixed inset-0 z-[95] flex flex-col justify-end" onClick={() => setAddSongMenuOpen(false)}>
+            <div className="absolute inset-0 bg-black/60" />
+            <div
+              className="relative liquid-glass-strong rounded-t-2xl p-5 pb-[calc(max(env(safe-area-inset-bottom),12px)+76px)]"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="w-12 h-1 rounded-full bg-white/20 mx-auto mb-4" />
+              <p className="text-xs text-gray-400 font-semibold uppercase tracking-wider px-1 mb-2">Agregar canción</p>
+              <button
+                onClick={() => {
+                  setAddSongMenuOpen(false)
+                  navigate('/search')
+                }}
+                className="w-full flex items-center gap-3 px-3 py-3.5 rounded-xl theme-soft theme-pressable text-left mb-2"
+              >
+                <span className="w-9 h-9 rounded-full bg-xtreme-green/15 flex items-center justify-center shrink-0">
+                  <Icon name="search" className="text-xtreme-green text-lg" />
+                </span>
+                <div>
+                  <p className="text-sm font-semibold">Agregar canción desde buscador</p>
+                  <p className="text-[11px] text-gray-400">Busca y agrega canciones desde el buscador</p>
+                </div>
+              </button>
+              <button
+                onClick={() => {
+                  setAddSongMenuOpen(false)
+                  localAudioInputRef.current?.click()
+                }}
+                className="w-full flex items-center gap-3 px-3 py-3.5 rounded-xl theme-soft theme-pressable text-left"
+              >
+                <span className="w-9 h-9 rounded-full bg-white/10 flex items-center justify-center shrink-0">
+                  <Icon name="folder" className="text-gray-300 text-lg" />
+                </span>
+                <div>
+                  <p className="text-sm font-semibold">Agregar canción local</p>
+                  <p className="text-[11px] text-gray-400">Se guarda solo en este dispositivo, no se sincroniza</p>
+                </div>
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     )
   }
@@ -3981,10 +4277,7 @@ export default function Library() {
             </button>
           )}
           {djSoldLoading && visibleDjSoldPlaylists.length === 0 ? (
-            <div className="flex items-center justify-center gap-2 py-10 text-sm text-gray-400">
-              <Icon name="autorenew" className="animate-spin text-[20px]" />
-              Cargando pistas...
-            </div>
+            <SkeletonTrackList count={5} />
           ) : visibleDjSoldPlaylists.length === 0 ? (
             <div className="py-6 flex flex-col items-center gap-3 text-center">
               <p className="text-sm text-gray-500">Este álbum no tiene carpetas todavía.</p>
@@ -4003,6 +4296,7 @@ export default function Library() {
                     sourceId: pl.id,
                     title: pl.name,
                     subtitle: `${pl.tracks.length} canciones · Mis pistas`,
+                    coverUrl: pl.coverUrl,
                     groups: [{ id: pl.id, name: pl.name, tracks: pl.tracks }],
                   })
                 return (
@@ -4036,9 +4330,11 @@ export default function Library() {
                         <button onClick={() => { setOpenActionsMenuId(null); if (isBusy) return; openAppendFiles(pl.id, 'dj_sold') }} className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2">
                           <Icon name="add" className="text-white" /><span>Subir canciones</span>
                         </button>
-                        <button onClick={() => { setOpenActionsMenuId(null); if (isBusy) return; setRenameCarpetaError(''); setRenameCarpeta({ id: pl.id, value: pl.name }) }} className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2">
-                          <Icon name="edit" className="text-white" /><span>Editar nombre</span>
-                        </button>
+                        {canEditFolder && (
+                          <button onClick={() => { setOpenActionsMenuId(null); if (isBusy) return; setRenameCarpetaError(''); setRenameCarpeta({ id: pl.id, value: pl.name }) }} className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2">
+                            <Icon name="edit" className="text-white" /><span>Editar nombre</span>
+                          </button>
+                        )}
                         <button onClick={() => { setOpenActionsMenuId(null); if (isBusy) return; void syncDjSoldLibrary(pl.id) }} className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2">
                           <Icon name="sync" className="text-xtreme-blue" /><span>Sincronizar</span>
                         </button>
@@ -4053,9 +4349,11 @@ export default function Library() {
                             <Icon name="notification_important" className="text-amber-300" /><span>Notificar a todos</span>
                           </button>
                         )}
-                        <button onClick={() => { setOpenActionsMenuId(null); if (isBusy) return; void handleDeleteDjSoldPlaylist(pl.id) }} className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2">
-                          <Icon name="delete" className="text-red-400" /><span>Eliminar</span>
-                        </button>
+                        {canDeleteFolder && (
+                          <button onClick={() => { setOpenActionsMenuId(null); if (isBusy) return; void handleDeleteDjSoldPlaylist(pl.id) }} className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2">
+                            <Icon name="delete" className="text-red-400" /><span>Eliminar</span>
+                          </button>
+                        )}
                       </ActionsDropdown>
                     </div>
                   </div>
@@ -4090,6 +4388,7 @@ export default function Library() {
                     sourceId: pl.id,
                     title: pl.name,
                     subtitle: `${pl.tracks.length} canciones · DJ ${pl.djUser.username || pl.djUser.name}`,
+                    coverUrl: pl.coverUrl,
                     groups: [{ id: pl.id, name: pl.name, tracks: pl.tracks }],
                   })
                 return (
@@ -4117,6 +4416,7 @@ export default function Library() {
                                   sourceId: pl.id,
                                   title: pl.name,
                                   subtitle: `${pl.tracks.length} canciones · DJ ${pl.djUser.username || pl.djUser.name}`,
+                                  coverUrl: pl.coverUrl,
                                   groups: [{ id: pl.id, name: pl.name, tracks: pl.tracks }],
                                 },
                                 pl.tracks[0],
@@ -4153,6 +4453,265 @@ export default function Library() {
       </div>
   ) : null
 
+  // Sin categoría activa (tab "Playlists" sin chip, o tab "Todos"), solo se
+  // listan las playlists sin categoría: las que tienen libraryCategoryId
+  // aparecen únicamente bajo su propia sección de categoría, no aquí también.
+  const visiblePlaylists = activeCategoryId
+    ? playlists.filter((pl) => sameId(pl.libraryCategoryId, activeCategoryId))
+    : playlists.filter((pl) => !pl.libraryCategoryId)
+  const activeCategoryName = activeCategoryId
+    ? libraryCategories.find((c) => sameId(c.id, activeCategoryId))?.name
+    : null
+  const renderPlaylistsSection = (title: string, list: typeof playlists, emptyMessage: string) => (
+    <div key={title} className="px-4 mb-4">
+      <h3 className="text-sm font-bold uppercase tracking-wider text-gray-400 mb-2">{title}</h3>
+      {libraryLoading && list.length === 0 ? (
+        viewMode === 'grid' ? <SkeletonCardGrid count={4} columns={2} /> : <SkeletonTrackList count={4} />
+      ) : list.length === 0 ? (
+        <p className="text-sm text-gray-500">{emptyMessage}</p>
+      ) : (
+        <div className={viewMode === 'grid' ? 'grid grid-cols-2 gap-2' : 'space-y-1'}>
+          {list.filter((pl) => collectionMatchesQuery(pl.name, pl.tracks)).map((pl) => {
+            const visibleTracks = filterTracksByQuery(pl.tracks)
+            return (
+              <LongPressPinRow
+                key={pl.id}
+                isPinned={pl.isPinned}
+                onPin={async (isPinned) => {
+                  try {
+                    await setPlaylistPinned(pl.id, isPinned)
+                    showToast(isPinned ? 'Playlist fijada' : 'Playlist desfijada')
+                  } catch {
+                    showToast('No se pudo fijar playlist')
+                  }
+                }}
+              >
+                {viewMode === 'grid' ? (
+                  <div className="w-full rounded-xl p-4 text-left theme-surface theme-pressable min-h-[124px]">
+                    <div className="flex items-start justify-between mb-3">
+                      <div className="w-12 h-12 rounded-lg theme-soft flex items-center justify-center">
+                        <Icon name="folder" className="text-xtreme-blue text-xl" />
+                      </div>
+                      <ActionsDropdown
+                        open={openActionsMenuId === `playlist:${pl.id}`}
+                        onToggle={() =>
+                          setOpenActionsMenuId((prev) => (prev === `playlist:${pl.id}` ? null : `playlist:${pl.id}`))
+                        }
+                      >
+                        <button
+                          onClick={async () => {
+                            setOpenActionsMenuId(null)
+                            try {
+                              await setPlaylistVisibility(pl.id, !pl.isPublic)
+                              showToast(`Playlist ahora ${!pl.isPublic ? 'pública' : 'privada'}`)
+                            } catch {
+                              showToast('No se pudo cambiar visibilidad')
+                            }
+                          }}
+                          className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
+                        >
+                          <Icon name={pl.isPublic ? 'public' : 'lock'} className={pl.isPublic ? 'text-xtreme-green' : 'text-gray-400'} />
+                          <span>{pl.isPublic ? 'Hacer privada' : 'Hacer pública'}</span>
+                        </button>
+                        <button
+                          onClick={async () => {
+                            setOpenActionsMenuId(null)
+                            try {
+                              await ensureCollectionCached('Playlist', pl.tracks, `playlist:${pl.id}`)
+                            } catch {
+                              showToast('No se pudo descargar offline')
+                            }
+                          }}
+                          className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
+                        >
+                          {renderDownloadIcon({
+                            loading: isOfflineLoading(`playlist:${pl.id}`),
+                            failed: pl.tracks.some((track) => !!offlineFailedTrackIds[track.id]),
+                          })}
+                          <span>Descargar</span>
+                        </button>
+                        <button
+                          onClick={() => {
+                            setOpenActionsMenuId(null)
+                            setShareTarget({ type: 'playlist', id: pl.id, name: pl.name })
+                          }}
+                          className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
+                        >
+                          <Icon name="send" className="text-xtreme-green" />
+                          <span>Compartir</span>
+                        </button>
+                        <button
+                          onClick={async () => {
+                            setOpenActionsMenuId(null)
+                            try {
+                              await setPlaylistPinned(pl.id, !pl.isPinned)
+                              showToast(!pl.isPinned ? 'Playlist fijada' : 'Playlist desfijada')
+                            } catch {
+                              showToast('No se pudo fijar playlist')
+                            }
+                          }}
+                          className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
+                        >
+                          <Icon name={'push_pin'} className={pl.isPinned ? 'text-xtreme-green' : 'text-gray-400'} />
+                          <span>{pl.isPinned ? 'Desfijar' : 'Fijar'}</span>
+                        </button>
+                        <button
+                          onClick={() => {
+                            setOpenActionsMenuId(null)
+                            deletePlaylist(pl.id)
+                          }}
+                          className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable text-red-300 flex items-center gap-2"
+                        >
+                          <Icon name="delete_outline" className="text-red-300" />
+                          <span>Eliminar</span>
+                        </button>
+                      </ActionsDropdown>
+                    </div>
+                    <button
+                      onClick={() =>
+                        openCollection({
+                          id: pl.id,
+                          kind: 'playlist',
+                          sourceId: pl.id,
+                          title: pl.name,
+                          subtitle: `${pl.tracks.length} canciones`,
+                          groups: [{ id: pl.id, name: pl.name, tracks: pl.tracks }],
+                        })
+                      }
+                      className="w-full text-left"
+                    >
+                      <p className="font-bold truncate">{pl.name}</p>
+                      <p className="text-xs text-gray-400">{visibleTracks.length} canciones</p>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="rounded-xl theme-pressable mb-1">
+                    <div className="flex items-center gap-3 p-3">
+                      <button
+                        onClick={() =>
+                          openCollection({
+                            id: pl.id,
+                            kind: 'playlist',
+                            sourceId: pl.id,
+                            title: pl.name,
+                            subtitle: `${pl.tracks.length} canciones`,
+                            groups: [{ id: pl.id, name: pl.name, tracks: pl.tracks }],
+                          })
+                        }
+                        className="w-11 h-11 rounded-lg theme-soft flex items-center justify-center"
+                      >
+                        <Icon name="queue_music" className="text-xtreme-blue text-xl" />
+                      </button>
+                      <button
+                        onClick={() =>
+                          openCollection({
+                            id: pl.id,
+                            kind: 'playlist',
+                            sourceId: pl.id,
+                            title: pl.name,
+                            subtitle: `${pl.tracks.length} canciones`,
+                            groups: [{ id: pl.id, name: pl.name, tracks: pl.tracks }],
+                          })
+                        }
+                        className="flex-1 min-w-0 text-left"
+                      >
+                        <p className="font-bold truncate">{pl.name}</p>
+                        <p className="text-xs text-gray-400">{visibleTracks.length} canciones · {pl.isPublic ? 'Pública' : 'Privada'}</p>
+                      </button>
+                      <button
+                        onClick={() => {
+                          if (!pl.tracks.length) return
+                          currentTrack?.id === pl.tracks[0].id ? togglePlay() : playWithCrossfadeScope(`playlist:${pl.id}`, pl.tracks[0], pl.tracks)
+                        }}
+                        className="w-11 h-11 rounded-full bg-[#202226] hover:bg-[#2a2f38] text-white flex items-center justify-center transition-transform active:scale-95"
+                      >
+                        <Icon name={currentTrack?.id === pl.tracks[0]?.id && isPlaying ? 'pause' : 'play_arrow'} className="text-[30px]" />
+                      </button>
+                      <ActionsDropdown
+                        open={openActionsMenuId === `playlist:${pl.id}`}
+                        onToggle={() =>
+                          setOpenActionsMenuId((prev) => (prev === `playlist:${pl.id}` ? null : `playlist:${pl.id}`))
+                        }
+                      >
+                        <button
+                          onClick={async () => {
+                            setOpenActionsMenuId(null)
+                            try {
+                              await setPlaylistVisibility(pl.id, !pl.isPublic)
+                              showToast(`Playlist ahora ${!pl.isPublic ? 'pública' : 'privada'}`)
+                            } catch {
+                              showToast('No se pudo cambiar visibilidad')
+                            }
+                          }}
+                          className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
+                        >
+                          <Icon name={pl.isPublic ? 'public' : 'lock'} className={pl.isPublic ? 'text-xtreme-green' : 'text-gray-400'} />
+                          <span>{pl.isPublic ? 'Hacer privada' : 'Hacer pública'}</span>
+                        </button>
+                        <button
+                          onClick={async () => {
+                            setOpenActionsMenuId(null)
+                            try {
+                              await ensureCollectionCached('Playlist', pl.tracks, `playlist:${pl.id}`)
+                            } catch {
+                              showToast('No se pudo descargar offline')
+                            }
+                          }}
+                          className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
+                        >
+                          {renderDownloadIcon({
+                            loading: isOfflineLoading(`playlist:${pl.id}`),
+                            failed: pl.tracks.some((track) => !!offlineFailedTrackIds[track.id]),
+                          })}
+                          <span>Descargar</span>
+                        </button>
+                        <button
+                          onClick={() => {
+                            setOpenActionsMenuId(null)
+                            setShareTarget({ type: 'playlist', id: pl.id, name: pl.name })
+                          }}
+                          className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
+                        >
+                          <Icon name="send" className="text-xtreme-green" />
+                          <span>Compartir</span>
+                        </button>
+                        <button
+                          onClick={async () => {
+                            setOpenActionsMenuId(null)
+                            try {
+                              await setPlaylistPinned(pl.id, !pl.isPinned)
+                              showToast(!pl.isPinned ? 'Playlist fijada' : 'Playlist desfijada')
+                            } catch {
+                              showToast('No se pudo fijar playlist')
+                            }
+                          }}
+                          className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
+                        >
+                          <Icon name={'push_pin'} className={pl.isPinned ? 'text-xtreme-green' : 'text-gray-400'} />
+                          <span>{pl.isPinned ? 'Desfijar' : 'Fijar'}</span>
+                        </button>
+                        <button
+                          onClick={() => {
+                            setOpenActionsMenuId(null)
+                            deletePlaylist(pl.id)
+                          }}
+                          className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable text-red-300 flex items-center gap-2"
+                        >
+                          <Icon name="delete_outline" className="text-red-300" />
+                          <span>Eliminar</span>
+                        </button>
+                      </ActionsDropdown>
+                    </div>
+                  </div>
+                )}
+              </LongPressPinRow>
+            )
+          })}
+        </div>
+      )}
+    </div>
+  )
+
   return (
     <div className="theme-app-bg min-h-screen pb-28">
       {albumWindow}
@@ -4169,24 +4728,36 @@ export default function Library() {
             'Playlists',
             ...(canViewUploadsAndMixes ? (['Subidas', 'Mixes'] as const) : []),
             'Compartidas',
-            ...(canViewDjSold ? (['Mis pistas'] as const) : []),
-            ...(canViewDjShared ? (['Pistas de DJ'] as const) : []),
           ] as const
         ).map((f) => (
           <button
             key={f}
-            onClick={() => setFilter(f)}
-            className={`btn-base px-4 py-1.5 rounded-full text-sm font-semibold shrink-0 transition-colors ${filter === f ? 'btn-primary' : 'btn-secondary'
+            onClick={() => {
+              setFilter(f)
+              setActiveCategoryId(null)
+            }}
+            className={`btn-base px-4 py-1.5 rounded-full text-sm font-semibold shrink-0 transition-colors ${filter === f && !activeCategoryId ? 'btn-primary' : 'btn-secondary'
               }`}
           >
             {f}
           </button>
         ))}
+        {[...customCategories].sort((a, b) => (a.order ?? 0) - (b.order ?? 0)).map((c) => (
+          <button
+            key={c.id}
+            onClick={() => {
+              setFilter('Playlists')
+              setActiveCategoryId(c.id)
+            }}
+            className={`btn-base px-4 py-1.5 rounded-full text-sm font-semibold shrink-0 transition-colors ${filter === 'Playlists' && activeCategoryId === c.id ? 'btn-primary' : 'btn-secondary'
+              }`}
+          >
+            {c.name}
+          </button>
+        ))}
       </div>
       {filter !== 'Todos'
-        && !['Me Gusta', 'Mixes', 'Compartidas'].includes(filter)
-        && !(filter === 'Pistas de DJ' && authUser?.role === 'INSTRUCTOR') && (
-        !(filter === 'Mis pistas' && !canManageDjSold) && (
+        && !['Me Gusta', 'Mixes', 'Compartidas'].includes(filter) && (
           <div className="px-4 pb-2">
             <button
               onClick={openCreateForCurrentFilter}
@@ -4195,7 +4766,7 @@ export default function Library() {
               {getFilterActionLabel()}
             </button>
           </div>
-        ))}
+        )}
 
       <div className="px-4 pb-3">
         <div className="flex items-center gap-2">
@@ -4242,7 +4813,9 @@ export default function Library() {
       {(filter === 'Todos' || filter === 'Me Gusta') && (
         <div className="px-4 mb-3">
           <h3 className="text-sm font-bold uppercase tracking-wider text-gray-400 mb-2">Me gusta</h3>
-          {likedSongs.length === 0 ? (
+          {libraryLoading && likedSongs.length === 0 ? (
+            <SkeletonTrackList count={1} />
+          ) : likedSongs.length === 0 ? (
             <p className="text-sm text-gray-500">No tienes canciones guardadas.</p>
           ) : (
             <div className={viewMode === 'grid' ? 'grid grid-cols-2 gap-2' : 'space-y-1'}>
@@ -4271,253 +4844,21 @@ export default function Library() {
         </div>
       )}
 
-      {(filter === 'Todos' || filter === 'Playlists') && (
-        <div className="px-4 mb-4">
-          <h3 className="text-sm font-bold uppercase tracking-wider text-gray-400 mb-2">Playlists</h3>
-          {playlists.length === 0 ? (
-            <p className="text-sm text-gray-500">No tienes playlists.</p>
-          ) : (
-            <div className={viewMode === 'grid' ? 'grid grid-cols-2 gap-2' : 'space-y-1'}>
-              {playlists.filter((pl) => collectionMatchesQuery(pl.name, pl.tracks)).map((pl) => {
-                const visibleTracks = filterTracksByQuery(pl.tracks)
-                return (
-                  <LongPressPinRow
-                    key={pl.id}
-                    isPinned={pl.isPinned}
-                    onPin={async (isPinned) => {
-                      try {
-                        await setPlaylistPinned(pl.id, isPinned)
-                        showToast(isPinned ? 'Playlist fijada' : 'Playlist desfijada')
-                      } catch {
-                        showToast('No se pudo fijar playlist')
-                      }
-                    }}
-                  >
-                    {viewMode === 'grid' ? (
-                      <div className="w-full rounded-xl p-4 text-left theme-surface theme-pressable min-h-[124px]">
-                        <div className="flex items-start justify-between mb-3">
-                          <div className="w-12 h-12 rounded-lg theme-soft flex items-center justify-center">
-                            <Icon name="folder" className="text-xtreme-blue text-xl" />
-                          </div>
-                          <ActionsDropdown
-                            open={openActionsMenuId === `playlist:${pl.id}`}
-                            onToggle={() =>
-                              setOpenActionsMenuId((prev) => (prev === `playlist:${pl.id}` ? null : `playlist:${pl.id}`))
-                            }
-                          >
-                            <button
-                              onClick={async () => {
-                                setOpenActionsMenuId(null)
-                                try {
-                                  await setPlaylistVisibility(pl.id, !pl.isPublic)
-                                  showToast(`Playlist ahora ${!pl.isPublic ? 'pública' : 'privada'}`)
-                                } catch {
-                                  showToast('No se pudo cambiar visibilidad')
-                                }
-                              }}
-                              className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
-                            >
-                              <Icon name={pl.isPublic ? 'public' : 'lock'} className={pl.isPublic ? 'text-xtreme-green' : 'text-gray-400'} />
-                              <span>{pl.isPublic ? 'Hacer privada' : 'Hacer pública'}</span>
-                            </button>
-                            <button
-                              onClick={async () => {
-                                setOpenActionsMenuId(null)
-                                try {
-                                  await ensureCollectionCached('Playlist', pl.tracks, `playlist:${pl.id}`)
-                                } catch {
-                                  showToast('No se pudo descargar offline')
-                                }
-                              }}
-                              className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
-                            >
-                              {renderDownloadIcon({
-                                loading: isOfflineLoading(`playlist:${pl.id}`),
-                                failed: pl.tracks.some((track) => !!offlineFailedTrackIds[track.id]),
-                              })}
-                              <span>Descargar</span>
-                            </button>
-                            <button
-                              onClick={() => {
-                                setOpenActionsMenuId(null)
-                                setShareTarget({ type: 'playlist', id: pl.id, name: pl.name })
-                              }}
-                              className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
-                            >
-                              <Icon name="send" className="text-xtreme-green" />
-                              <span>Compartir</span>
-                            </button>
-                            <button
-                              onClick={async () => {
-                                setOpenActionsMenuId(null)
-                                try {
-                                  await setPlaylistPinned(pl.id, !pl.isPinned)
-                                  showToast(!pl.isPinned ? 'Playlist fijada' : 'Playlist desfijada')
-                                } catch {
-                                  showToast('No se pudo fijar playlist')
-                                }
-                              }}
-                              className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
-                            >
-                              <Icon name={'push_pin'} className={pl.isPinned ? 'text-xtreme-green' : 'text-gray-400'} />
-                              <span>{pl.isPinned ? 'Desfijar' : 'Fijar'}</span>
-                            </button>
-                            <button
-                              onClick={() => {
-                                setOpenActionsMenuId(null)
-                                deletePlaylist(pl.id)
-                              }}
-                              className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable text-red-300 flex items-center gap-2"
-                            >
-                              <Icon name="delete_outline" className="text-red-300" />
-                              <span>Eliminar</span>
-                            </button>
-                          </ActionsDropdown>
-                        </div>
-                        <button
-                          onClick={() =>
-                            openCollection({
-                              id: pl.id,
-                              kind: 'playlist',
-                              sourceId: pl.id,
-                              title: pl.name,
-                              subtitle: `${pl.tracks.length} canciones`,
-                              groups: [{ id: pl.id, name: pl.name, tracks: pl.tracks }],
-                            })
-                          }
-                          className="w-full text-left"
-                        >
-                          <p className="font-bold truncate">{pl.name}</p>
-                          <p className="text-xs text-gray-400">{visibleTracks.length} canciones</p>
-                        </button>
-                      </div>
-                    ) : (
-                      <div className="rounded-xl theme-pressable mb-1">
-                        <div className="flex items-center gap-3 p-3">
-                          <button
-                            onClick={() =>
-                              openCollection({
-                                id: pl.id,
-                                kind: 'playlist',
-                                sourceId: pl.id,
-                                title: pl.name,
-                                subtitle: `${pl.tracks.length} canciones`,
-                                groups: [{ id: pl.id, name: pl.name, tracks: pl.tracks }],
-                              })
-                            }
-                            className="w-11 h-11 rounded-lg theme-soft flex items-center justify-center"
-                          >
-                            <Icon name="queue_music" className="text-xtreme-blue text-xl" />
-                          </button>
-                          <button
-                            onClick={() =>
-                              openCollection({
-                                id: pl.id,
-                                kind: 'playlist',
-                                sourceId: pl.id,
-                                title: pl.name,
-                                subtitle: `${pl.tracks.length} canciones`,
-                                groups: [{ id: pl.id, name: pl.name, tracks: pl.tracks }],
-                              })
-                            }
-                            className="flex-1 min-w-0 text-left"
-                          >
-                            <p className="font-bold truncate">{pl.name}</p>
-                            <p className="text-xs text-gray-400">{visibleTracks.length} canciones · {pl.isPublic ? 'Pública' : 'Privada'}</p>
-                          </button>
-                          <button
-                            onClick={() => {
-                              if (!pl.tracks.length) return
-                              currentTrack?.id === pl.tracks[0].id ? togglePlay() : playWithCrossfadeScope(`playlist:${pl.id}`, pl.tracks[0], pl.tracks)
-                            }}
-                            className="w-11 h-11 rounded-full bg-[#202226] hover:bg-[#2a2f38] text-white flex items-center justify-center transition-transform active:scale-95"
-                          >
-                            <Icon name={currentTrack?.id === pl.tracks[0]?.id && isPlaying ? 'pause' : 'play_arrow'} className="text-[30px]" />
-                          </button>
-                          <ActionsDropdown
-                            open={openActionsMenuId === `playlist:${pl.id}`}
-                            onToggle={() =>
-                              setOpenActionsMenuId((prev) => (prev === `playlist:${pl.id}` ? null : `playlist:${pl.id}`))
-                            }
-                          >
-                            <button
-                              onClick={async () => {
-                                setOpenActionsMenuId(null)
-                                try {
-                                  await setPlaylistVisibility(pl.id, !pl.isPublic)
-                                  showToast(`Playlist ahora ${!pl.isPublic ? 'pública' : 'privada'}`)
-                                } catch {
-                                  showToast('No se pudo cambiar visibilidad')
-                                }
-                              }}
-                              className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
-                            >
-                              <Icon name={pl.isPublic ? 'public' : 'lock'} className={pl.isPublic ? 'text-xtreme-green' : 'text-gray-400'} />
-                              <span>{pl.isPublic ? 'Hacer privada' : 'Hacer pública'}</span>
-                            </button>
-                            <button
-                              onClick={async () => {
-                                setOpenActionsMenuId(null)
-                                try {
-                                  await ensureCollectionCached('Playlist', pl.tracks, `playlist:${pl.id}`)
-                                } catch {
-                                  showToast('No se pudo descargar offline')
-                                }
-                              }}
-                              className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
-                            >
-                              {renderDownloadIcon({
-                                loading: isOfflineLoading(`playlist:${pl.id}`),
-                                failed: pl.tracks.some((track) => !!offlineFailedTrackIds[track.id]),
-                              })}
-                              <span>Descargar</span>
-                            </button>
-                            <button
-                              onClick={() => {
-                                setOpenActionsMenuId(null)
-                                setShareTarget({ type: 'playlist', id: pl.id, name: pl.name })
-                              }}
-                              className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
-                            >
-                              <Icon name="send" className="text-xtreme-green" />
-                              <span>Compartir</span>
-                            </button>
-                            <button
-                              onClick={async () => {
-                                setOpenActionsMenuId(null)
-                                try {
-                                  await setPlaylistPinned(pl.id, !pl.isPinned)
-                                  showToast(!pl.isPinned ? 'Playlist fijada' : 'Playlist desfijada')
-                                } catch {
-                                  showToast('No se pudo fijar playlist')
-                                }
-                              }}
-                              className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
-                            >
-                              <Icon name={'push_pin'} className={pl.isPinned ? 'text-xtreme-green' : 'text-gray-400'} />
-                              <span>{pl.isPinned ? 'Desfijar' : 'Fijar'}</span>
-                            </button>
-                            <button
-                              onClick={() => {
-                                setOpenActionsMenuId(null)
-                                deletePlaylist(pl.id)
-                              }}
-                              className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable text-red-300 flex items-center gap-2"
-                            >
-                              <Icon name="delete_outline" className="text-red-300" />
-                              <span>Eliminar</span>
-                            </button>
-                          </ActionsDropdown>
-                        </div>
-                      </div>
-                    )}
-                  </LongPressPinRow>
-                )
-              })}
-            </div>
-          )}
-        </div>
-      )}
+      {(filter === 'Todos' || filter === 'Playlists') &&
+        renderPlaylistsSection(
+          filter === 'Playlists' && activeCategoryName ? activeCategoryName : 'Playlists',
+          visiblePlaylists,
+          activeCategoryName ? `No tienes playlists en "${activeCategoryName}".` : 'No tienes playlists.'
+        )}
+
+      {filter === 'Todos' &&
+        customCategories.map((c) =>
+          renderPlaylistsSection(
+            c.name,
+            playlists.filter((pl) => sameId(pl.libraryCategoryId, c.id)),
+            `No tienes playlists en "${c.name}".`
+          )
+        )}
 
       {canViewUploadsAndMixes && (filter === 'Todos' || filter === 'Subidas') && (
         <div className="px-4 mb-4">
@@ -4804,424 +5145,13 @@ export default function Library() {
         </div>
       )}
 
-      {canViewDjSold && !activeAlbumId && (filter === 'Todos' || filter === 'Mis pistas') && (
-        <div className="px-4 mb-6">
-          <div className="flex items-center justify-between mb-2 gap-2">
-            <h3 className="text-sm font-bold uppercase tracking-wider text-gray-400">Mis pistas</h3>
-            {djSoldLoading && (
-              <Icon name="autorenew" className="animate-spin text-gray-400 text-[18px]" />
-            )}
-          </div>
-          {!activeAlbumId ? (
-            djSoldLoading && djAlbums.length === 0 ? (
-              <div className="flex items-center gap-2 py-6 text-sm text-gray-400">
-                <Icon name="autorenew" className="animate-spin text-[18px]" />
-                Cargando álbumes...
-              </div>
-            ) : (
-              <div className="space-y-1 list-end-safe">
-                {djAlbums.map((album) => (
-                  <div key={album.id} className="rounded-xl theme-pressable mb-1">
-                    <div className="flex items-center gap-3 p-3">
-                      <button onClick={() => openAlbumWindow(album.id)} className="w-11 h-11 rounded-lg theme-soft overflow-hidden flex items-center justify-center shrink-0">
-                        {album.cover ? (
-                          <img src={album.cover} alt={album.name} className="w-full h-full object-cover" />
-                        ) : (
-                          <Icon name="album" className="text-xtreme-green text-xl" />
-                        )}
-                      </button>
-                      <button onClick={() => openAlbumWindow(album.id)} className="flex-1 min-w-0 text-left">
-                        <p className="font-bold truncate">{album.name}</p>
-                        <p className="text-xs text-gray-400">{album.playlistIds.length} carpetas</p>
-                      </button>
-                      <ActionsDropdown
-                        open={openActionsMenuId === `album:${album.id}`}
-                        onToggle={() => setOpenActionsMenuId((prev) => (prev === `album:${album.id}` ? null : `album:${album.id}`))}
-                      >
-                        <button onClick={() => { setOpenActionsMenuId(null); openAlbumWindow(album.id) }} className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2">
-                          <Icon name="folder_open" className="text-xtreme-blue" /><span>Abrir</span>
-                        </button>
-                        <button onClick={() => { setOpenActionsMenuId(null); void handleDeleteDjAlbum(album.id); showToast('Álbum eliminado') }} className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2">
-                          <Icon name="delete" className="text-red-400" /><span>Eliminar álbum</span>
-                        </button>
-                      </ActionsDropdown>
-                      <button onClick={() => openAlbumWindow(album.id)} className="w-9 h-9 rounded-full theme-soft theme-pressable flex items-center justify-center shrink-0">
-                        <Icon name="chevron_right" className="text-gray-300" />
-                      </button>
-                    </div>
-                  </div>
-                ))}
-                {ungroupedDjSold.length > 0 && (
-                  <div className="rounded-xl theme-pressable mb-1">
-                    <button onClick={() => openAlbumWindow('__none__')} className="w-full flex items-center gap-3 p-3 text-left">
-                      <div className="w-11 h-11 rounded-lg theme-soft flex items-center justify-center shrink-0">
-                        <Icon name="folder_open" className="text-gray-300 text-xl" />
-                      </div>
-                      <div className="flex-1 min-w-0">
-                        <p className="font-bold truncate">Sin álbum</p>
-                        <p className="text-xs text-gray-400">{ungroupedDjSold.length} carpetas</p>
-                      </div>
-                      <Icon name="chevron_right" className="text-gray-300" />
-                    </button>
-                  </div>
-                )}
-                {djAlbums.length === 0 && ungroupedDjSold.length === 0 && (
-                  <p className="text-sm text-gray-500">No tienes álbumes creados.</p>
-                )}
-                {canManageDjSold && (
-                  <button
-                    onClick={() => {
-                      setUploadTarget('dj_sold')
-                      setDjCreateKind('album')
-                      setDjCreateSource('upload')
-                      setDjPlaylistVisibility('PRIVATE')
-                      setShowUpload(true)
-                    }}
-                    className="w-full mt-2 theme-soft theme-pressable px-3 py-2.5 rounded-xl text-sm font-bold flex items-center justify-center gap-2"
-                  >
-                    <Icon name="add" className="text-xtreme-green" />
-                    Crear Álbum
-                  </button>
-                )}
-              </div>
-            )
-          ) : (
-            <>
-              <div className="flex items-center justify-between mb-3 gap-2">
-                <button onClick={() => window.history.back()} className="flex items-center gap-1 text-sm theme-text-secondary">
-                  <Icon name="arrow_back" className="text-[18px]" />
-                  <span className="truncate max-w-[60vw]">{currentAlbumLabel}</span>
-                </button>
-                {isDj && activeAlbumId !== '__none__' && (
-                  <button
-                    onClick={() => {
-                      setUploadTarget('dj_sold')
-                      setDjCreateKind('carpeta')
-                      setDjCreateSource('upload')
-                      setDjPlaylistVisibility('PUBLIC')
-                      setShowUpload(true)
-                    }}
-                    className="theme-soft theme-pressable px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1 shrink-0"
-                  >
-                    <Icon name="create_new_folder" className="text-[16px]" />
-                    Crear Carpeta
-                  </button>
-                )}
-              </div>
-              {visibleDjSoldPlaylists.length === 0 ? (
-                <p className="text-sm text-gray-500 py-4">Este álbum no tiene carpetas todavía. Crea una.</p>
-              ) : (
-                <div className={viewMode === 'grid' ? 'grid grid-cols-2 gap-2' : 'space-y-1'}>
-                  {visibleDjSoldPlaylists.filter((pl) => collectionMatchesQuery(pl.name, pl.tracks)).map((pl) => {
-                const visibleTracks = filterTracksByQuery(pl.tracks)
-                const isUploading = uploadingDjSoldPlaylistId === pl.id
-                const isSyncing = syncingDjSoldPlaylistId === pl.id
-                const isDeleting = deletingDjSoldPlaylistId === pl.id
-                const isBusy = isUploading || isSyncing || isDeleting
-                return (
-                  <div key={pl.id} className="rounded-xl theme-pressable mb-1">
-                    {viewMode === 'grid' ? (
-                      <div className="rounded-xl p-3 theme-surface min-h-[170px] flex flex-col">
-                        <button
-                          onClick={() =>
-                            openCollection({
-                              id: `dj_sold_${pl.id}`,
-                              kind: 'shared',
-                              sourceId: pl.id,
-                              title: pl.name,
-                              subtitle: `${pl.tracks.length} canciones · Mis pistas`,
-                              groups: [{ id: pl.id, name: pl.name, tracks: pl.tracks }],
-                            })
-                          }
-                          className="w-full text-left"
-                        >
-                          <div className="w-12 h-12 rounded-lg theme-soft overflow-hidden flex items-center justify-center mb-3">
-                            {pl.coverUrl ? (
-                              <img src={pl.coverUrl} alt={pl.name} className="w-full h-full object-cover" />
-                            ) : (
-                              <Icon name="album" className="text-xtreme-green text-xl" />
-                            )}
-                          </div>
-                          <p className="font-bold truncate">{pl.name}</p>
-                          <p className="text-xs text-gray-400 truncate">{visibleTracks.length} canciones</p>
-                        </button>
-                        <div className="mt-auto pt-3 flex items-center gap-2">
-                          <button
-                            onClick={() => {
-                              if (isBusy) return
-                              if (!pl.tracks.length) return
-                              currentTrack?.id === pl.tracks[0].id ? togglePlay() : playWithCrossfadeScope(`dj-sold:${pl.id}`, pl.tracks[0], pl.tracks)
-                            }}
-                            className="flex-1 h-9 rounded-full bg-[#202226] hover:bg-[#2a2f38] text-white flex items-center justify-center transition-transform active:scale-95"
-                            title="Reproducir"
-                          >
-                            <Icon name={currentTrack?.id === pl.tracks[0]?.id && isPlaying ? 'pause' : 'play_arrow'} className="text-[24px]" />
-                          </button>
-                          {isBusy && (
-                            <div className="h-9 px-2 rounded-full theme-soft text-xtreme-green flex items-center justify-center" title="Procesando">
-                              <Icon name="autorenew" className="text-[18px] animate-spin" />
-                            </div>
-                          )}
-                          <ActionsDropdown
-                            open={openActionsMenuId === `dj-sold:${pl.id}`}
-                            onToggle={() =>
-                              setOpenActionsMenuId((prev) => (prev === `dj-sold:${pl.id}` || isBusy ? null : `dj-sold:${pl.id}`))
-                            }
-                          >
-                            <button
-                              onClick={() => {
-                                setOpenActionsMenuId(null)
-                                if (isBusy) return
-                                setShareTarget({ type: 'dj_sold', id: pl.id, name: pl.name, ownerUserId: pl.djUser?.id || authUser?.id })
-                              }}
-                              className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
-                            >
-                              <Icon name="send" className="text-xtreme-green" />
-                              <span>Compartir</span>
-                            </button>
-                            {pl.isPublic && pl.tracks.length > 0 && (
-                              <button
-                                onClick={() => {
-                                  setOpenActionsMenuId(null)
-                                  if (isBusy) return
-                                  void handleBroadcastPublicDjSold(pl.id, pl.name)
-                                }}
-                                className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
-                              >
-                                <Icon name="notification_important" className="text-amber-300" />
-                                <span>Notificar a todos</span>
-                              </button>
-                            )}
-                            <button
-                              onClick={() => {
-                                setOpenActionsMenuId(null)
-                                if (isBusy) return
-                                if (uploadingDjSoldPlaylistId === pl.id) return
-                                openAppendFiles(pl.id, 'dj_sold')
-                              }}
-                              className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
-                            >
-                              <Icon name={uploadingDjSoldPlaylistId === pl.id ? 'autorenew' : 'add'} className={`text-white ${uploadingDjSoldPlaylistId === pl.id ? 'animate-spin' : ''}`} />
-                              <span>Subir canciones</span>
-                            </button>
-                            <button
-                              onClick={() => {
-                                setOpenActionsMenuId(null)
-                                if (isBusy) return
-                                if (syncingDjSoldPlaylistId === pl.id) return
-                                void syncDjSoldLibrary(pl.id)
-                              }}
-                              className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
-                            >
-                              <Icon name={syncingDjSoldPlaylistId === pl.id ? 'autorenew' : 'sync'} className={`text-white ${syncingDjSoldPlaylistId === pl.id ? 'animate-spin' : ''}`} />
-                              <span>Sincronizar</span>
-                            </button>
-                            <button
-                              onClick={() => {
-                                setOpenActionsMenuId(null)
-                                if (isBusy) return
-                                void openDjSharePanel(pl.id, pl.name)
-                              }}
-                              className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
-                            >
-                              <Icon name="group_add" className="text-xtreme-blue" />
-                              <span>Usuarios compartidos</span>
-                            </button>
-                            <button
-                              onClick={() => {
-                                setOpenActionsMenuId(null)
-                                if (isBusy) return
-                                void handleDeleteDjSoldPlaylist(pl.id)
-                              }}
-                              className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable text-red-300 flex items-center gap-2"
-                            >
-                              <Icon name="delete_outline" className="text-red-300" />
-                              <span>Eliminar</span>
-                            </button>
-                          </ActionsDropdown>
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="flex items-center gap-3 p-3">
-                        <button
-                          onClick={() =>
-                            openCollection({
-                              id: `dj_sold_${pl.id}`,
-                              kind: 'shared',
-                              sourceId: pl.id,
-                              title: pl.name,
-                              subtitle: `${pl.tracks.length} canciones · Mis pistas`,
-                              groups: [{ id: pl.id, name: pl.name, tracks: pl.tracks }],
-                            })
-                          }
-                          className="w-11 h-11 rounded-lg theme-soft flex items-center justify-center"
-                        >
-                          <Icon name="sell" className="text-xtreme-green" />
-                        </button>
-                        <button
-                          onClick={() =>
-                            openCollection({
-                              id: `dj_sold_${pl.id}`,
-                              kind: 'shared',
-                              sourceId: pl.id,
-                              title: pl.name,
-                              subtitle: `${pl.tracks.length} canciones · Mis pistas`,
-                              groups: [{ id: pl.id, name: pl.name, tracks: pl.tracks }],
-                            })
-                          }
-                          className="flex-1 min-w-0 text-left"
-                        >
-                          <p className="font-bold truncate">{pl.name}</p>
-                          <p className="text-xs text-gray-400 truncate">{visibleTracks.length} canciones</p>
-                        </button>
-                        <button
-                          onClick={() => {
-                            if (isBusy) return
-                            if (!pl.tracks.length) return
-                            currentTrack?.id === pl.tracks[0].id ? togglePlay() : playWithCrossfadeScope(`dj-sold:${pl.id}`, pl.tracks[0], pl.tracks)
-                          }}
-                          className="w-11 h-11 rounded-full bg-[#202226] hover:bg-[#2a2f38] text-white flex items-center justify-center transition-transform active:scale-95"
-                        >
-                          <Icon name={currentTrack?.id === pl.tracks[0]?.id && isPlaying ? 'pause' : 'play_arrow'} className="text-[30px]" />
-                        </button>
-                        {isBusy && (
-                          <div className="w-10 h-10 rounded-full theme-soft text-xtreme-green flex items-center justify-center" title="Procesando">
-                            <Icon name="autorenew" className="text-[19px] animate-spin" />
-                          </div>
-                        )}
-                        <ActionsDropdown
-                          open={openActionsMenuId === `dj-sold:${pl.id}`}
-                          onToggle={() =>
-                            setOpenActionsMenuId((prev) => (prev === `dj-sold:${pl.id}` || isBusy ? null : `dj-sold:${pl.id}`))
-                          }
-                        >
-                          <button
-                            onClick={() => {
-                              setOpenActionsMenuId(null)
-                              if (isBusy) return
-                              setShareTarget({ type: 'dj_sold', id: pl.id, name: pl.name, ownerUserId: pl.djUser?.id || authUser?.id })
-                            }}
-                            className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
-                          >
-                            <Icon name="send" className="text-xtreme-green" />
-                            <span>Compartir</span>
-                          </button>
-                          {pl.isPublic && pl.tracks.length > 0 && (
-                            <button
-                              onClick={() => {
-                                setOpenActionsMenuId(null)
-                                if (isBusy) return
-                                void handleBroadcastPublicDjSold(pl.id, pl.name)
-                              }}
-                              className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
-                            >
-                              <Icon name="notification_important" className="text-amber-300" />
-                              <span>Notificar a todos</span>
-                            </button>
-                          )}
-                          <button
-                            onClick={() => {
-                              setOpenActionsMenuId(null)
-                              if (isBusy) return
-                              if (uploadingDjSoldPlaylistId === pl.id) return
-                              openAppendFiles(pl.id, 'dj_sold')
-                            }}
-                            className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
-                          >
-                            <Icon name={uploadingDjSoldPlaylistId === pl.id ? 'autorenew' : 'add'} className={`text-white ${uploadingDjSoldPlaylistId === pl.id ? 'animate-spin' : ''}`} />
-                            <span>Subir canciones</span>
-                          </button>
-                          <button
-                            onClick={() => {
-                              setOpenActionsMenuId(null)
-                              if (isBusy) return
-                              if (syncingDjSoldPlaylistId === pl.id) return
-                              void syncDjSoldLibrary(pl.id)
-                            }}
-                            className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
-                          >
-                            <Icon name={syncingDjSoldPlaylistId === pl.id ? 'autorenew' : 'sync'} className={`text-white ${syncingDjSoldPlaylistId === pl.id ? 'animate-spin' : ''}`} />
-                            <span>Sincronizar</span>
-                          </button>
-                          <button
-                            onClick={() => {
-                              setOpenActionsMenuId(null)
-                              if (isBusy) return
-                              void openDjSharePanel(pl.id, pl.name)
-                            }}
-                            className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
-                          >
-                            <Icon name="group_add" className="text-xtreme-blue" />
-                            <span>Usuarios compartidos</span>
-                          </button>
-                          <button
-                            onClick={() => {
-                              setOpenActionsMenuId(null)
-                              if (isBusy) return
-                              void handleDeleteDjSoldPlaylist(pl.id)
-                            }}
-                            className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable text-red-300 flex items-center gap-2"
-                          >
-                            <Icon name="delete_outline" className="text-red-300" />
-                            <span>Eliminar</span>
-                          </button>
-                        </ActionsDropdown>
-                      </div>
-                    )}
-                  </div>
-                )
-              })}
-                </div>
-              )}
-            </>
-          )}
-        </div>
-      )}
-
-      {canViewDjShared && !activeSharedAlbum && (filter === 'Todos' || filter === 'Pistas de DJ') && (
-        <div className="px-4 mb-6">
-          <h3 className="text-sm font-bold uppercase tracking-wider text-gray-400 mb-2">Pistas de DJ</h3>
-          {djSharedPlaylists.length === 0 ? (
-            <p className="text-sm text-gray-500">No tienes pistas de DJ compartidas.</p>
-          ) : (
-            <div className={viewMode === 'grid' ? 'grid grid-cols-2 gap-2 list-end-safe' : 'space-y-1 list-end-safe'}>
-              {sharedAlbumGroups.map((group) =>
-                viewMode === 'grid' ? (
-                  <button
-                    key={group.label}
-                    onClick={() => openSharedAlbumWindow(group.label)}
-                    className="w-full rounded-xl p-4 text-left theme-surface theme-pressable min-h-[124px]"
-                  >
-                    <div className="w-12 h-12 rounded-lg theme-soft flex items-center justify-center mb-3">
-                      <Icon name="album" className="text-xtreme-green text-xl" />
-                    </div>
-                    <p className="font-bold truncate">{group.label}</p>
-                    <p className="text-xs text-gray-400">{group.items.length} {group.items.length === 1 ? 'carpeta' : 'carpetas'}</p>
-                  </button>
-                ) : (
-                  <div key={group.label} className="rounded-xl theme-pressable mb-1">
-                    <button onClick={() => openSharedAlbumWindow(group.label)} className="w-full flex items-center gap-3 p-3 text-left">
-                      <div className="w-11 h-11 rounded-lg theme-soft flex items-center justify-center shrink-0">
-                        <Icon name="album" className="text-xtreme-green text-xl" />
-                      </div>
-                      <div className="flex-1 min-w-0">
-                        <p className="font-bold truncate">{group.label}</p>
-                        <p className="text-xs text-gray-400">{group.items.length} {group.items.length === 1 ? 'carpeta' : 'carpetas'}</p>
-                      </div>
-                      <Icon name="chevron_right" className="text-gray-300" />
-                    </button>
-                  </div>
-                )
-              )}
-            </div>
-          )}
-        </div>
-      )}
 
       {(filter === 'Todos' || filter === 'Compartidas') && (
         <div className="px-4 mb-6">
           <h3 className="text-sm font-bold uppercase tracking-wider text-gray-400 mb-2">Compartidas contigo</h3>
-          {sharedPlaylists.length === 0 ? (
+          {libraryLoading && sharedPlaylists.length === 0 ? (
+            viewMode === 'grid' ? <SkeletonCardGrid count={4} columns={2} /> : <SkeletonTrackList count={4} />
+          ) : sharedPlaylists.length === 0 ? (
             <p className="text-sm text-gray-500">Aún no has aceptado playlists compartidas.</p>
           ) : (
             <div className={viewMode === 'grid' ? 'grid grid-cols-2 gap-2' : 'space-y-1'}>
@@ -5694,7 +5624,9 @@ export default function Library() {
         <div className="fixed inset-0 z-[95] flex flex-col justify-end">
           <div className="absolute inset-0 bg-black/60" onClick={() => setShowCreate(false)} />
           <div className="relative liquid-glass-strong rounded-t-2xl p-5 pb-[calc(max(env(safe-area-inset-bottom),12px)+130px)]">
-            <h3 className="font-bold text-lg mb-4">Nueva Playlist</h3>
+            <h3 className="font-bold text-lg mb-4">
+              {filter === 'Playlists' && activeCategoryName ? `Crear ${activeCategoryName.toLowerCase()}` : 'Nueva Playlist'}
+            </h3>
             <input
               value={newName}
               onChange={(e) => setNewName(e.target.value)}
@@ -5759,6 +5691,23 @@ export default function Library() {
               placeholder={uploadTarget === 'dj_sold' ? (djCreateKind === 'album' ? 'Nombre del álbum' : 'Nombre de la carpeta') : 'Nombre de la playlist'}
               className="w-full bg-[#222] rounded-lg px-4 py-3 border border-gray-700 focus:border-xtreme-green outline-none mb-3"
             />
+            {isAdmin && uploadTarget === 'dj_sold' && djCreateKind === 'album' && (
+              <div className="mb-3">
+                <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider block mb-1">DJ propietario</label>
+                <select
+                  value={albumOwnerUserId}
+                  onChange={(e) => setAlbumOwnerUserId(e.target.value)}
+                  className="w-full bg-[#222] rounded-lg px-4 py-2 border border-gray-700 outline-none text-sm"
+                >
+                  <option value="">— Seleccionar DJ —</option>
+                  {djUsersList.map((u) => (
+                    <option key={u.id} value={String(u.id)}>
+                      {u.name} {u.lastName}{u.username ? ` (@${u.username})` : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
             {uploadTarget === 'dj_sold' && djCreateKind === 'carpeta' && (
               <div className="flex items-center justify-between gap-3 mb-3 theme-soft rounded-xl px-3 py-2 border border-gray-800">
                 <span className="text-sm font-semibold text-gray-200">{djPlaylistVisibility === 'PUBLIC' ? 'Pública' : 'Privada'}</span>
@@ -5992,31 +5941,43 @@ export default function Library() {
         </div>
       )}
 
-      {showProfileEdit && (
-        <div className="fixed inset-0 z-[200] flex flex-col justify-end">
-          <div className="absolute inset-0 bg-black/60" onClick={() => setShowProfileEdit(false)} />
+      {sharesPopover && (
+        <div className="fixed inset-0 z-[95] flex flex-col justify-end" onClick={() => setSharesPopover(null)}>
+          <div className="absolute inset-0 bg-black/60" />
           <div
-            className="relative liquid-glass-strong rounded-t-2xl p-5 pb-[calc(max(env(safe-area-inset-bottom),10px)+65px)] max-h-[calc(100dvh-140px)] overflow-y-auto no-scrollbar overscroll-contain"
+            className="relative liquid-glass-strong rounded-t-2xl p-5 pb-[calc(max(env(safe-area-inset-bottom),10px)+65px)]"
             style={{ marginBottom: hasMiniPlayer ? 'calc(max(env(safe-area-inset-bottom),0px) + 65px)' : 'max(env(safe-area-inset-bottom), 0px)' }}
+            onClick={(e) => e.stopPropagation()}
           >
-            <h3 className="font-bold text-lg mb-1">Editar perfil</h3>
-            <p className="text-xs text-gray-400 mb-4">Usuario: {authUser?.name} {authUser?.lastName}</p>
-            <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Rol</label>
-            <input
-              value={profileRoleLabel}
-              readOnly
-              className="w-full mt-1 mb-4 theme-soft text-gray-300 rounded-lg px-4 py-3 border border-gray-700 outline-none cursor-not-allowed"
-            />
-            <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Username</label>
-            <input
-              value={profileUsername}
-              onChange={(e) => setProfileUsername(e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 24))}
-              placeholder="username"
-              className="w-full mt-1 mb-4 bg-[#222] rounded-lg px-4 py-3 border border-gray-700 focus:border-xtreme-green outline-none"
-            />
-            <button onClick={() => void saveUsername()} className="w-full bg-xtreme-green text-black font-bold py-3 rounded-xl">
-              Actualizar
-            </button>
+            <div className="w-12 h-1 rounded-full bg-white/20 mx-auto mb-4" />
+            <p className="text-xs text-gray-400 font-semibold uppercase tracking-wider mb-3">Usuarios con acceso</p>
+            {sharesPopover.loading ? (
+              <div className="flex flex-wrap gap-3">
+                {Array.from({ length: 4 }).map((_, i) => (
+                  <SkeletonCircle key={i} size={48} />
+                ))}
+              </div>
+            ) : sharesPopover.users.length === 0 ? (
+              <p className="text-sm text-gray-500 py-2">Sin usuarios compartidos.</p>
+            ) : (
+              <div className="flex flex-wrap gap-3">
+                {sharesPopover.users.map((share) => {
+                  const label = share.toUser.username || share.toUser.name || '?'
+                  const initial = label[0].toUpperCase()
+                  const hue = (label.charCodeAt(0) * 47) % 360
+                  return (
+                    <div
+                      key={share.id}
+                      className="w-12 h-12 rounded-full flex items-center justify-center shrink-0"
+                      style={{ background: `hsl(${hue},45%,32%)` }}
+                      title={label}
+                    >
+                      <span className="text-base font-bold text-white">{initial}</span>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -6037,7 +5998,7 @@ export default function Library() {
             <h3 className="font-bold text-lg mb-1">Accesos de "{djSharePanel.playlistName}"</h3>
             <p className="text-xs text-gray-400 mb-3">Las pistas compartidas se aprueban automáticamente. Puedes retirar acceso cuando quieras.</p>
             {djSharePanelLoading ? (
-              <p className="text-sm text-gray-400">Cargando usuarios...</p>
+              <SkeletonTrackList count={3} />
             ) : djShareUsers.length === 0 ? (
               <p className="text-sm text-gray-500">Aún no has compartido esta pista.</p>
             ) : (
@@ -6177,7 +6138,11 @@ export default function Library() {
               </>
             ) : (
               <>
-                <p className="text-xs text-gray-400 mb-3">Busca un usuario y selecciónalo para enviar de una vez.</p>
+                <p className="text-xs text-gray-400 mb-3">
+                  {usesPlaylistShareSearch
+                    ? 'Busca un usuario para compartir esta playlist.'
+                    : 'Busca un usuario y selecciónalo para enviar de una vez.'}
+                </p>
                 <div className="mb-4 h-11 rounded-xl bg-[#1d2230]/70 border border-white/10 px-3 flex items-center gap-2">
                   <Icon name="search" className="text-gray-300" />
                   <input
@@ -6187,6 +6152,9 @@ export default function Library() {
                     className="flex-1 bg-transparent outline-none text-sm placeholder:text-gray-400"
                   />
                 </div>
+                {usesPlaylistShareSearch && playlistShareLoading && (
+                  <p className="text-sm text-gray-400 py-3">Buscando usuarios...</p>
+                )}
                 {filteredShareUsers.map((u) => (
                   <button
                     key={u.id}
@@ -6206,8 +6174,13 @@ export default function Library() {
                   </button>
                 ))}
                 <div className="h-10" />
-                {!shareUserQuery.trim() && <p className="text-sm text-gray-500">Escribe para buscar usuarios.</p>}
-                {shareUserQuery.trim() && filteredShareUsers.length === 0 && <p className="text-sm text-gray-500">No hay coincidencias.</p>}
+                {!playlistShareLoading && !shareUserQuery.trim() && <p className="text-sm text-gray-500">Escribe para buscar usuarios.</p>}
+                {!playlistShareLoading && usesPlaylistShareSearch && shareUserQuery.trim().length > 0 && shareUserQuery.trim().length < 3 && (
+                  <p className="text-sm text-gray-500">Escribe al menos 3 caracteres.</p>
+                )}
+                {!playlistShareLoading && shareUserQuery.trim().length >= 3 && filteredShareUsers.length === 0 && (
+                  <p className="text-sm text-gray-500">No hay coincidencias.</p>
+                )}
               </>
             )}
           </div>
@@ -6262,6 +6235,7 @@ export default function Library() {
       )}
 
       {appendingOverlay}
+        {downloadingOverlay}
 
       {propagatePrompt && (
         <div className="fixed inset-0 z-[180] flex items-center justify-center p-6">

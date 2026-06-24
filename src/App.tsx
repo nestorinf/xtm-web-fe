@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type TouchEvent } from 'react'
-import { Routes, Route, NavLink, useLocation, Navigate, useNavigate } from 'react-router-dom'
+import { Routes, Route, Link, useLocation, Navigate, useNavigate } from 'react-router-dom'
 import { usePlayerStore } from './stores/playerStore'
 import { useLibraryStore } from './stores/libraryStore'
 import { getSessionIdFromToken, getTokenExpiresAtMs, useAuthStore } from './stores/authStore'
@@ -13,14 +13,22 @@ import Library from './views/Library'
 import Mixer from './views/Mixer'
 import AdminUsers from './views/AdminUsers'
 import DjPromotions from './views/DjPromotions'
+import DjsList from './views/DjsList'
+import DjProfile from './views/DjProfile'
+import FollowUsers from './views/FollowUsers'
+import UserSocialProfile from './views/UserSocialProfile'
+import Profile from './views/Profile'
 import AppVersions from './views/AppVersions'
+import PermissionsAdmin from './views/PermissionsAdmin'
+import BillingRatesAdmin from './views/BillingRatesAdmin'
+import BankAccountsAdmin from './views/BankAccountsAdmin'
+import CurrenciesAdmin from './views/CurrenciesAdmin'
+import BanksAdmin from './views/BanksAdmin'
 import PlaylistDetail from './views/PlaylistDetail'
 import Login from './views/Login'
 import ChangePassword from './views/ChangePassword'
 import ForgotPassword from './views/ForgotPassword'
 import ResetPassword from './views/ResetPassword'
-import { getEffectiveTrackBpm } from './utils/bpmStore'
-import BpmEditorSheet from './components/BpmEditorSheet'
 import TopPromptStack, { topPromptStackOffsetClass, type TopPromptItem } from './components/TopPromptStack'
 import { getApiUrl } from './config'
 import { notificationSocket } from './services/notificationSocket'
@@ -38,7 +46,6 @@ type MembershipPaymentRequest = {
   reviewedAt?: string | null
   createdAt: string
 }
-const DEFAULT_BPM = 120
 const THEME_KEY = 'xtm-theme'
 const THEMES = [
   { id: 'dark', label: 'XTM' },
@@ -148,8 +155,8 @@ export default function App() {
   const hasHydrated = useAuthStore(s => s.hasHydrated)
   const mustChangePassword = useAuthStore(s => s.user?.mustChangePassword)
   const authUser = useAuthStore(s => s.user)
-  const updateUsername = useAuthStore(s => s.updateUsername)
   const refreshSession = useAuthStore(s => s.refreshSession)
+  const refreshMe = useAuthStore(s => s.refreshMe)
   const getMfaStatus = useAuthStore(s => s.getMfaStatus)
   const startMfaSetup = useAuthStore(s => s.startMfaSetup)
   const verifyMfaSetup = useAuthStore(s => s.verifyMfaSetup)
@@ -162,6 +169,8 @@ export default function App() {
   const isRoot = String(authUser?.role || '') === 'ROOT'
   const canUseDjMix = useAuthStore(s => s.canUseDjMix())
   const isDj = authUser?.role === 'DJ'
+  const isInstructor = authUser?.role === 'INSTRUCTOR'
+  const canViewDjsDirectory = isInstructor || isAdmin || isDj
   const fetchLibrary = useLibraryStore(s => s.fetchLibrary)
   const notifications = useLibraryStore(s => s.notifications)
   const fetchNotifications = useLibraryStore(s => s.fetchNotifications)
@@ -175,8 +184,14 @@ export default function App() {
   const releasePromotionPurchase = useLibraryStore(s => s.releasePromotionPurchase)
   const rejectPromotionPurchase = useLibraryStore(s => s.rejectPromotionPurchase)
   const clearLibrarySession = useLibraryStore(s => s.clearSessionData)
+  const libraryCategories = useLibraryStore(s => s.libraryCategories)
+  const createLibraryCategory = useLibraryStore(s => s.createLibraryCategory)
+  const renameLibraryCategory = useLibraryStore(s => s.renameLibraryCategory)
+  const deleteLibraryCategory = useLibraryStore(s => s.deleteLibraryCategory)
 
   const currentTrack = usePlayerStore(s => s.currentTrack)
+  const djSoldPlaylistsForArt = useLibraryStore(s => s.djSoldPlaylists)
+  const djSharedPlaylistsForArt = useLibraryStore(s => s.djSharedPlaylists)
   const isPlaying = usePlayerStore(s => s.isPlaying)
   const isBuffering = usePlayerStore(s => s.isBuffering)
   const progress = usePlayerStore(s => s.progress)
@@ -188,7 +203,6 @@ export default function App() {
   const prev = usePlayerStore(s => s.prev)
   const stopAndClose = usePlayerStore(s => s.stopAndClose)
   const setExpanded = usePlayerStore(s => s.setExpanded)
-  const setTrackBpm = usePlayerStore(s => s.setTrackBpm)
 
   const isLiked = useLibraryStore(s => s.isLiked)
   const toggleLike = useLibraryStore(s => s.toggleLike)
@@ -203,8 +217,13 @@ export default function App() {
   const [playerToast, setPlayerToast] = useState('')
   const [notifOpen, setNotifOpen] = useState(false)
   const [clearingNotifications, setClearingNotifications] = useState(false)
-  const [playerBpmEditor, setPlayerBpmEditor] = useState<{ trackId: string; bpm: number } | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [categoryManagerOpen, setCategoryManagerOpen] = useState(false)
+  const [categoryNameInput, setCategoryNameInput] = useState('')
+  const [editingCategoryId, setEditingCategoryId] = useState<string | null>(null)
+  const [categorySheetSwipeY, setCategorySheetSwipeY] = useState(0)
+  const [categorySheetDragging, setCategorySheetDragging] = useState(false)
+  const categorySheetStartYRef = useRef<number | null>(null)
   const [settingsView, setSettingsView] = useState<'main' | 'themes' | 'mfa' | 'sessions' | 'membership'>('main')
   const [mfaEnabled, setMfaEnabled] = useState(false)
   const [mfaQrDataUrl, setMfaQrDataUrl] = useState('')
@@ -254,8 +273,6 @@ export default function App() {
   const [membershipMessage, setMembershipMessage] = useState('')
   const [membershipError, setMembershipError] = useState('')
   const [membershipRequests, setMembershipRequests] = useState<MembershipPaymentRequest[]>([])
-  const [showProfileEdit, setShowProfileEdit] = useState(false)
-  const [profileUsername, setProfileUsername] = useState('')
   const [playerCommentsOpen, setPlayerCommentsOpen] = useState(false)
   const [trackComments, setTrackComments] = useState<TrackUserComment[]>([])
   const [commentDraft, setCommentDraft] = useState('')
@@ -273,6 +290,9 @@ export default function App() {
   const [isOffline, setIsOffline] = useState(() =>
     typeof navigator !== 'undefined' ? !navigator.onLine : false
   )
+  // True while an offline download is running (emitted by Library) — locks the bottom
+  // nav so the user can't switch sections mid-download.
+  const [downloadBusy, setDownloadBusy] = useState(false)
   const [hasVersionUpdate, setHasVersionUpdate] = useState(false)
   const [availableBuildVersion, setAvailableBuildVersion] = useState<string | null>(null)
   const [checkingVersion, setCheckingVersion] = useState(false)
@@ -288,12 +308,12 @@ export default function App() {
   const settingsButtonRef = useRef<HTMLButtonElement | null>(null)
   const notifButtonRef = useRef<HTMLButtonElement | null>(null)
   const notifPanelRef = useRef<HTMLDivElement | null>(null)
-  const profileSheetRef = useRef<HTMLDivElement | null>(null)
   const handledPromotionStateRef = useRef<string | null>(null)
   const promotionSwipeStartRef = useRef<{ y: number; at: number } | null>(null)
   const playerSwipeStartRef = useRef<{ x: number; y: number; at: number } | null>(null)
   const playerSwipeCloseTimerRef = useRef<number | null>(null)
   const sessionValidationRef = useRef(false)
+  const initialMeFetchedRef = useRef(false)
   const sessionExpiredLogoutRef = useRef(false)
   const pendingSessionExpiredRef = useRef(false)
   const [playerSwipeOffsetY, setPlayerSwipeOffsetY] = useState(0)
@@ -303,6 +323,77 @@ export default function App() {
   const showPlayerToast = (msg: string) => {
     setPlayerToast(msg)
     setTimeout(() => setPlayerToast(''), 2200)
+  }
+
+  const startEditingCategory = (categoryId: string, name: string) => {
+    setEditingCategoryId(categoryId)
+    setCategoryNameInput(name)
+  }
+
+  const cancelEditingCategory = () => {
+    setEditingCategoryId(null)
+    setCategoryNameInput('')
+  }
+
+  const closeCategoryManager = () => {
+    setCategoryManagerOpen(false)
+    setCategorySheetSwipeY(0)
+    setCategorySheetDragging(false)
+    cancelEditingCategory()
+  }
+
+  const onCategorySheetTouchStart = (e: React.TouchEvent) => {
+    categorySheetStartYRef.current = e.touches[0]?.clientY ?? null
+    setCategorySheetDragging(true)
+  }
+  const onCategorySheetTouchMove = (e: React.TouchEvent) => {
+    const start = categorySheetStartYRef.current
+    if (start == null) return
+    const el = e.currentTarget as HTMLDivElement
+    const dy = (e.touches[0]?.clientY ?? start) - start
+    if (dy <= 0 || el.scrollTop > 0) {
+      if (categorySheetSwipeY !== 0) setCategorySheetSwipeY(0)
+      return
+    }
+    setCategorySheetSwipeY(Math.min(dy, 260))
+  }
+  const onCategorySheetTouchEnd = () => {
+    const offset = categorySheetSwipeY
+    setCategorySheetDragging(false)
+    setCategorySheetSwipeY(0)
+    categorySheetStartYRef.current = null
+    if (offset > 110) closeCategoryManager()
+  }
+
+  const submitCategoryInput = async () => {
+    if (!categoryNameInput.trim()) return
+    if (editingCategoryId) {
+      try {
+        await renameLibraryCategory(editingCategoryId, categoryNameInput.trim())
+      } catch {
+        showPlayerToast('No se pudo renombrar la categoría')
+      }
+      setEditingCategoryId(null)
+      setCategoryNameInput('')
+      return
+    }
+    try {
+      await createLibraryCategory(categoryNameInput.trim())
+      showPlayerToast('Categoría creada')
+    } catch (e: any) {
+      showPlayerToast(e?.message || 'No se pudo crear la categoría')
+    }
+    setCategoryNameInput('')
+  }
+
+  const removeCategory = async (categoryId: string) => {
+    try {
+      await deleteLibraryCategory(categoryId)
+      if (editingCategoryId && String(editingCategoryId) === String(categoryId)) cancelEditingCategory()
+      showPlayerToast('Categoría eliminada')
+    } catch {
+      showPlayerToast('No se pudo eliminar la categoría')
+    }
   }
 
   const normalizeMenuTitle = (value: string) => String(value || '').trim().toUpperCase()
@@ -340,7 +431,18 @@ export default function App() {
     const merged = filteredByRole.length ? filteredByRole : defaults.filter((entry) => entry.to !== '/mixer')
     const dedup = new Map<string, { to: string; icon: string; label: string }>()
     merged.forEach((item) => dedup.set(item.to, item))
-    return Array.from(dedup.values())
+    const result = Array.from(dedup.values())
+
+    // "DJs" is not backend-menu-driven: client-only entry, gated by role, placed
+    // right after Biblioteca.
+    if (canViewDjsDirectory) {
+      const djsItem = { to: '/djs', icon: 'album', label: 'DJs' }
+      const libraryIndex = result.findIndex((item) => item.to === '/library')
+      if (libraryIndex >= 0) result.splice(libraryIndex + 1, 0, djsItem)
+      else result.push(djsItem)
+    }
+
+    return result
   }
 
   const forceRefreshApp = async () => {
@@ -410,38 +512,12 @@ export default function App() {
     setAvailableBuildVersion(required)
   }
 
-  const profileRoleLabel =
-    authUser?.role === 'ROOT'
-      ? 'Root'
-      : authUser?.role === 'ADMINISTRADOR'
-      ? 'Administrador'
-      : authUser?.role === 'DJ'
-        ? 'DJ'
-        : authUser?.role === 'INSTRUCTOR'
-          ? 'Instructor'
-          : 'Sin rol'
   const canBuyPromotions = authUser?.role === 'INSTRUCTOR'
 
   const openProfileEditor = () => {
     setSettingsOpen(false)
     setSettingsView('main')
-    setProfileUsername((authUser?.username || '').toLowerCase())
-    setShowProfileEdit(true)
-  }
-
-  const saveProfileUsername = async () => {
-    const username = profileUsername.trim().toLowerCase()
-    if (!username) {
-      showPlayerToast('Username requerido')
-      return
-    }
-    try {
-      await updateUsername(username)
-      setShowProfileEdit(false)
-      showPlayerToast('Perfil actualizado')
-    } catch (error: any) {
-      showPlayerToast(error?.message || 'No se pudo actualizar username')
-    }
+    navigate('/profile')
   }
 
   const openMfaSettings = async () => {
@@ -650,18 +726,6 @@ export default function App() {
   const isTrackMatchId = (track: { id?: string; trackId?: string } | null | undefined, trackId: string) =>
     !!track && (track.id === trackId || track.trackId === trackId)
 
-  const showEditBpm = (trackId: string, bpm = DEFAULT_BPM) => {
-    if (!trackId) return
-    setPlayerMenuOpen(false)
-    window.setTimeout(() => setPlayerBpmEditor({ trackId, bpm }), 0)
-  }
-
-  const updateBpm = (trackId: string, bpm: number) => {
-    if (!currentTrack || !isTrackMatchId(currentTrack, trackId)) return
-    setTrackBpm(currentTrack, bpm)
-    showPlayerToast(`BPM actualizado a ${bpm}`)
-  }
-
   // Fetch base data after auth state is fully hydrated (page refresh safe).
   useEffect(() => {
     cleanupUpdateQueryParam()
@@ -810,7 +874,7 @@ export default function App() {
       const last = Number(sessionStorage.getItem('xtm_auth_reload_at') || 0)
       if (Date.now() - last < 60_000) return
       sessionStorage.setItem('xtm_auth_reload_at', String(Date.now()))
-    } catch {}
+    } catch { }
     window.location.reload()
   }, [refreshSession])
 
@@ -827,7 +891,7 @@ export default function App() {
     // Proactive refresh shortly before the token expires.
     const timer = expiresAt
       ? window.setTimeout(() => { void ensureFreshSessionOrRecover() },
-          Math.max(15_000, expiresAt - Date.now() - AUTH_REFRESH_BEFORE_EXPIRY_MS))
+        Math.max(15_000, expiresAt - Date.now() - AUTH_REFRESH_BEFORE_EXPIRY_MS))
       : undefined
 
     // Resume-from-background signals. iOS standalone fires these unreliably, so the
@@ -847,21 +911,72 @@ export default function App() {
     }
   }, [hasHydrated, isAuthenticated, authToken, ensureFreshSessionOrRecover])
 
+  // Tracks the last time fetchLibrary ran so the foreground-resume listener can
+  // skip re-fetches that happen too close together (token refreshes, quick
+  // app-switches). 5 minutes is enough to feel fresh without hammering the API.
+  const lastLibraryFetchRef = useRef<number>(0)
+  const LIBRARY_STALE_MS = 5 * 60 * 1000
+
   // Initial data load: runs ONCE per authenticated session (login / hydration).
   // Intentionally NOT keyed on authToken — the silent session refresh rotates the
   // token, and re-running this here would re-fire fetchLibrary/notifications/shared
   // on every refresh, adding unnecessary background requests. Only the session
   // refresh and the socket should run in the background.
+  //
+  // Always refreshes the token first: after iOS kills the PWA process (1h+ background),
+  // the app does a full reload with a persisted-but-expired token. Without the refresh
+  // the initial fetchLibrary hits the API with a 401, stamps lastLibraryFetchRef, and
+  // then onForeground (pageshow) skips its own refresh because the stale check passes.
   useEffect(() => {
     if (!hasHydrated) return
     if (typeof navigator !== 'undefined' && !navigator.onLine) return
-    if (isAuthenticated && useAuthStore.getState().token) {
+    if (!isAuthenticated || !useAuthStore.getState().token) return
+    const load = async () => {
+      await refreshSession().catch(() => null)
+      if (!useAuthStore.getState().isAuthenticated) return
+      lastLibraryFetchRef.current = Date.now()
       fetchLibrary()
       fetchNotifications()
       fetchSharedPlaylists()
+      if (!initialMeFetchedRef.current) {
+        initialMeFetchedRef.current = true
+        void refreshMe().catch(() => null)
+      }
     }
+    void load()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasHydrated, isAuthenticated])
+
+  // Re-fetch library data when the app returns to the foreground after a background
+  // suspension (the "Me Gusta / playlists not loading" bug). The initial load above
+  // runs only once per session, so coming back from background leaves stale data.
+  //
+  // IMPORTANT: /auth/refresh must complete before any library endpoint is called.
+  // The parallel onResume handler (token refresh) races with this — if fetchLibrary
+  // fires first it hits the API with the expired token and gets 401. Awaiting
+  // refreshSession() here serializes the two so data calls always have a fresh token.
+  useEffect(() => {
+    if (!hasHydrated || !isAuthenticated) return
+    const onForeground = async () => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return
+      if (typeof document !== 'undefined' && document.hidden) return
+      if (Date.now() - lastLibraryFetchRef.current < LIBRARY_STALE_MS) return
+      lastLibraryFetchRef.current = Date.now()
+      await refreshSession().catch(() => null)
+      if (!useAuthStore.getState().isAuthenticated) return
+      fetchLibrary()
+      fetchSharedPlaylists()
+      fetchNotifications()
+    }
+    window.addEventListener('focus', onForeground)
+    window.addEventListener('pageshow', onForeground)
+    document.addEventListener('visibilitychange', onForeground)
+    return () => {
+      window.removeEventListener('focus', onForeground)
+      window.removeEventListener('pageshow', onForeground)
+      document.removeEventListener('visibilitychange', onForeground)
+    }
+  }, [hasHydrated, isAuthenticated, fetchLibrary, fetchSharedPlaylists, fetchNotifications, refreshSession])
 
   // Connect the socket ONCE per session. Not keyed on authToken: the silent refresh
   // rotates the token, and reconnecting on every rotation caused repeated connects.
@@ -977,6 +1092,12 @@ export default function App() {
   }, [isAuthenticated])
 
   useEffect(() => {
+    const onDownloadBusy = (e: Event) => setDownloadBusy(!!(e as CustomEvent).detail?.busy)
+    window.addEventListener('xtm:download-busy', onDownloadBusy as EventListener)
+    return () => window.removeEventListener('xtm:download-busy', onDownloadBusy as EventListener)
+  }, [])
+
+  useEffect(() => {
     if (typeof window === 'undefined') return
     let disposed = false
     let probeInFlight = false
@@ -1040,6 +1161,43 @@ export default function App() {
     }
   }, [])
 
+  // Recovery poll: while OFFLINE, re-probe connectivity every few seconds so the
+  // banner clears as soon as wifi/data returns. The main effect only re-checks on
+  // online/focus/visibility events, which iOS standalone PWAs fire unreliably — so
+  // without this the "Modo offline" legend could stay stuck after the network is
+  // back. Runs ONLY while offline (no background polling once online). Ignores
+  // navigator.onLine (stale on iOS) — the real test is whether /health responds.
+  useEffect(() => {
+    if (!isOffline || typeof window === 'undefined') return
+    let disposed = false
+    let inFlight = false
+    const probe = async () => {
+      if (disposed || inFlight) return
+      inFlight = true
+      const controller = new AbortController()
+      const timeout = window.setTimeout(() => controller.abort(), 4500)
+      try {
+        const separator = getApiUrl('/health').includes('?') ? '&' : '?'
+        const response = await fetch(
+          `${getApiUrl('/health')}${separator}_xtm_connectivity=${Date.now()}`,
+          { method: 'GET', cache: 'no-store', signal: controller.signal, headers: { Accept: 'application/json' } }
+        )
+        if (!disposed && response.ok) setIsOffline(false)
+      } catch {
+        // still offline — keep polling
+      } finally {
+        window.clearTimeout(timeout)
+        inFlight = false
+      }
+    }
+    const timer = window.setInterval(() => void probe(), 5000)
+    void probe()
+    return () => {
+      disposed = true
+      window.clearInterval(timer)
+    }
+  }, [isOffline])
+
   useEffect(() => {
     const handleOutsideTap = (event: MouseEvent | TouchEvent) => {
       const target = event.target as Node | null
@@ -1080,6 +1238,25 @@ export default function App() {
   )
   const renderedClipDurationLabel = `Duración ${formatTime(duration || 0)}`
   const hasMiniPlayer = !!currentTrack && !isExpanded
+
+  // DJ "pistas" have no per-track thumbnail — fall back to the cover image loaded on
+  // their carpeta (dj-sold for the DJ, dj-shared for the instructor). Used everywhere
+  // the maximized player shows artwork (background blur, the art tile, the equalizer).
+  const playerArtwork = useMemo(() => {
+    const t = currentTrack
+    if (!t) return ''
+    if (t.thumbnail) return t.thumbnail
+    const isDjPista =
+      String(t.id || '').startsWith('djsale_') || !!t.trackId || t.channel === 'Pista en venta'
+    if (!isDjPista) return ''
+    const matches = (track: { id?: string; trackId?: string }) =>
+      (track.id && String(track.id) === String(t.id)) ||
+      (track.trackId && t.trackId && String(track.trackId) === String(t.trackId))
+    const fromSold = djSoldPlaylistsForArt.find((p) => p.tracks?.some(matches))?.coverUrl
+    if (fromSold) return fromSold
+    const fromShared = djSharedPlaylistsForArt.find((p) => p.tracks?.some(matches))?.coverUrl
+    return fromShared || ''
+  }, [currentTrack, djSoldPlaylistsForArt, djSharedPlaylistsForArt])
 
   const handleLogout = async (loginState?: Record<string, string>) => {
     notificationSocket.disconnect()
@@ -1279,11 +1456,6 @@ export default function App() {
   }
 
   useEffect(() => {
-    if (!showProfileEdit) return
-    setShowProfileEdit(false)
-  }, [location.pathname])
-
-  useEffect(() => {
     if (!isExpanded) {
       setPlayerCommentsOpen(false)
       setCommentDraft('')
@@ -1298,49 +1470,6 @@ export default function App() {
     }
     void loadTrackComments(trackId)
   }, [isExpanded, currentTrack?.id, isAuthenticated])
-
-  useEffect(() => {
-    if (!showProfileEdit) return
-    const closeOnSearchFocus = (event: FocusEvent) => {
-      const target = event.target as HTMLElement | null
-      if (!(target instanceof HTMLInputElement)) return
-      const placeholder = (target.placeholder || '').toLowerCase()
-      const isSearchInput = target.type === 'search' || placeholder.includes('buscar') || placeholder.includes('search')
-      if (!isSearchInput) return
-      setShowProfileEdit(false)
-    }
-    const closeOnSearchTyping = (event: Event) => {
-      const target = event.target as HTMLElement | null
-      if (!(target instanceof HTMLInputElement)) return
-      const placeholder = (target.placeholder || '').toLowerCase()
-      const isSearchInput = target.type === 'search' || placeholder.includes('buscar') || placeholder.includes('search')
-      if (!isSearchInput) return
-      if (!target.value?.length) return
-      setShowProfileEdit(false)
-    }
-    document.addEventListener('focusin', closeOnSearchFocus)
-    document.addEventListener('input', closeOnSearchTyping)
-    return () => {
-      document.removeEventListener('focusin', closeOnSearchFocus)
-      document.removeEventListener('input', closeOnSearchTyping)
-    }
-  }, [showProfileEdit])
-
-  useEffect(() => {
-    if (!showProfileEdit) return
-    const closeOnOutsideTap = (event: MouseEvent | TouchEvent) => {
-      const target = event.target as Node | null
-      if (!target) return
-      if (profileSheetRef.current?.contains(target)) return
-      setShowProfileEdit(false)
-    }
-    document.addEventListener('mousedown', closeOnOutsideTap)
-    document.addEventListener('touchstart', closeOnOutsideTap, { passive: true })
-    return () => {
-      document.removeEventListener('mousedown', closeOnOutsideTap)
-      document.removeEventListener('touchstart', closeOnOutsideTap)
-    }
-  }, [showProfileEdit])
 
   const unreadCount = notifications.filter(n => !n.isRead).length
   const pendingNotifications = notifications.filter(n => !n.isRead)
@@ -1421,7 +1550,7 @@ export default function App() {
 
   useEffect(() => {
     if (!isAuthenticated) return
-    const state = (location.state || {}) as { openPromotionId?: string }
+    const state = (location.state || {}) as { openPromotionId?: string; readOnly?: boolean; hidePlayback?: boolean }
     const promotionId = String(state.openPromotionId || '').trim()
     if (!promotionId) return
     const stateKey = `${location.key}:${promotionId}`
@@ -1429,31 +1558,38 @@ export default function App() {
     handledPromotionStateRef.current = stateKey
 
     let cancelled = false
-    ; (async () => {
-      try {
-        setPromotionPreviewLoadingId('route-open')
-        const promotion = await getPromotionById(promotionId)
-        if (!promotion) throw new Error('No se pudo cargar la promoción')
-        if (cancelled) return
-        // Go straight to the promoted carpeta (same as the notification "Ver").
-        const carpetaId =
-          promotion.track?.djSoldPlaylistId ||
-          promotion.tracks?.find((t) => t.djSoldPlaylistId)?.djSoldPlaylistId ||
-          ''
-        if (carpetaId) {
-          await useLibraryStore.getState().fetchDjSharedPlaylists().catch(() => null)
+      ; (async () => {
+        try {
+          setPromotionPreviewLoadingId('route-open')
+          const promotion = await getPromotionById(promotionId)
+          if (!promotion) throw new Error('No se pudo cargar la promoción')
           if (cancelled) return
-          navigate('/library', { state: { openDjPlaylistId: String(carpetaId) } })
-        } else {
-          setPromotionPreview(promotion)
+          // Go straight to the promoted carpeta (same as the notification "Ver").
+          const carpetaId =
+            promotion.track?.djSoldPlaylistId ||
+            promotion.tracks?.find((t) => t.djSoldPlaylistId)?.djSoldPlaylistId ||
+            ''
+          if (carpetaId) {
+            await useLibraryStore.getState().fetchDjSharedPlaylists().catch(() => null)
+            if (cancelled) return
+            // Replace (not push) when read-only: this whole effect run already
+            // consumed the pushed "/library" entry from DjProfile's navigate — add
+            // another and a single back-tap would land on a blank library instead
+            // of the DJ profile.
+            navigate('/library', {
+              state: { openDjPlaylistId: String(carpetaId), readOnly: !!state.readOnly, hidePlayback: !!state.hidePlayback },
+              replace: !!state.readOnly,
+            })
+          } else {
+            setPromotionPreview(promotion)
+          }
+        } catch (error: any) {
+          if (cancelled) return
+          showPlayerToast(error?.message || 'No se pudo abrir la promoción')
+        } finally {
+          if (!cancelled) setPromotionPreviewLoadingId(null)
         }
-      } catch (error: any) {
-        if (cancelled) return
-        showPlayerToast(error?.message || 'No se pudo abrir la promoción')
-      } finally {
-        if (!cancelled) setPromotionPreviewLoadingId(null)
-      }
-    })()
+      })()
 
     return () => {
       cancelled = true
@@ -1595,6 +1731,12 @@ export default function App() {
   }
 
   const NAV = buildNavFromMenus(authMenus)
+  const fromSection = (location.state as any)?.fromSection
+  const activeNavPath = fromSection
+    ? `/${fromSection}`
+    : location.pathname.startsWith('/dj')
+      ? '/djs'
+      : location.pathname
   const showMfaPrompt = Boolean(
     !isAuthPage &&
     isAuthenticated &&
@@ -1612,14 +1754,14 @@ export default function App() {
   const topPrompts: TopPromptItem[] = [
     ...(showMfaPrompt
       ? [{
-          id: 'mfa-security',
-          title: 'Protege tu cuenta configura tu MFA',
-          description: 'Toca aquí para generar el QR de Google Authenticator.',
-          icon: 'shield',
-          tone: 'info' as const,
-          onClick: handleOpenMfaPrompt,
-          onDismiss: dismissMfaPrompt,
-        }]
+        id: 'mfa-security',
+        title: 'Protege tu cuenta configura tu MFA',
+        description: 'Toca aquí para generar el QR de Google Authenticator.',
+        icon: 'shield',
+        tone: 'info' as const,
+        onClick: handleOpenMfaPrompt,
+        onDismiss: dismissMfaPrompt,
+      }]
       : []),
   ]
 
@@ -1661,8 +1803,17 @@ export default function App() {
               </button>
             )}
             <button
+              disabled={downloadBusy}
+              className={`theme-text-secondary hover:text-white transition-all duration-200 ease-out active:scale-95 ${downloadBusy ? 'opacity-50 pointer-events-none' : ''}`}
+              onClick={() => navigate('/people')}
+              title="Seguir usuarios"
+            >
+              <Icon name="group" />
+            </button>
+            <button
               ref={notifButtonRef}
-              className="text-xtreme-green animate-pulse transition-transform duration-200 ease-out active:scale-95"
+              disabled={downloadBusy}
+              className={`text-xtreme-green animate-pulse transition-transform duration-200 ease-out active:scale-95 ${downloadBusy ? 'opacity-50 pointer-events-none' : ''}`}
               onClick={() => setNotifOpen(v => !v)}
             >
               <div className="relative">
@@ -1676,7 +1827,8 @@ export default function App() {
             </button>
             <button
               ref={settingsButtonRef}
-              className="theme-text-secondary hover:text-white transition-all duration-200 ease-out active:scale-95"
+              disabled={downloadBusy}
+              className={`theme-text-secondary hover:text-white transition-all duration-200 ease-out active:scale-95 ${downloadBusy ? 'opacity-50 pointer-events-none' : ''}`}
               onClick={() => {
                 setNotifOpen(false)
                 setSettingsOpen((prev) => {
@@ -1749,6 +1901,52 @@ export default function App() {
               element={<RequireAuth>{mustChangePassword ? <Navigate to="/change-password" replace /> : <Library />}</RequireAuth>}
             />
             <Route
+              path="/djs"
+              element={
+                <RequireAuth>
+                  {mustChangePassword
+                    ? <Navigate to="/change-password" replace />
+                    : (canViewDjsDirectory ? <DjsList /> : <Navigate to="/" replace />)}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/dj/:userId/folder/:visibility/:folderId"
+              element={
+                <RequireAuth>
+                  {mustChangePassword
+                    ? <Navigate to="/change-password" replace />
+                    : (canViewDjsDirectory ? <Library /> : <Navigate to="/" replace />)}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/dj/:id"
+              element={
+                <RequireAuth>
+                  {mustChangePassword
+                    ? <Navigate to="/change-password" replace />
+                    : (canViewDjsDirectory ? <DjProfile /> : <Navigate to="/" replace />)}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/people"
+              element={
+                <RequireAuth>
+                  {mustChangePassword ? <Navigate to="/change-password" replace /> : <FollowUsers />}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/people/:id"
+              element={
+                <RequireAuth>
+                  {mustChangePassword ? <Navigate to="/change-password" replace /> : <UserSocialProfile />}
+                </RequireAuth>
+              }
+            />
+            <Route
               path="/admin/users"
               element={
                 <RequireAuth>
@@ -1769,7 +1967,67 @@ export default function App() {
               }
             />
             <Route
+              path="/admin/permissions"
+              element={
+                <RequireAuth>
+                  {mustChangePassword
+                    ? <Navigate to="/change-password" replace />
+                    : (isAdmin ? <PermissionsAdmin /> : <Navigate to="/" replace />)}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/admin/billing-rates"
+              element={
+                <RequireAuth>
+                  {mustChangePassword
+                    ? <Navigate to="/change-password" replace />
+                    : (isAdmin ? <BillingRatesAdmin /> : <Navigate to="/" replace />)}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/admin/bank-accounts"
+              element={
+                <RequireAuth>
+                  {mustChangePassword
+                    ? <Navigate to="/change-password" replace />
+                    : (isAdmin ? <BankAccountsAdmin /> : <Navigate to="/" replace />)}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/admin/currencies"
+              element={
+                <RequireAuth>
+                  {mustChangePassword
+                    ? <Navigate to="/change-password" replace />
+                    : (isAdmin ? <CurrenciesAdmin /> : <Navigate to="/" replace />)}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/admin/banks"
+              element={
+                <RequireAuth>
+                  {mustChangePassword
+                    ? <Navigate to="/change-password" replace />
+                    : (isAdmin ? <BanksAdmin /> : <Navigate to="/" replace />)}
+                </RequireAuth>
+              }
+            />
+            <Route
               path="/dj/promotions"
+              element={
+                <RequireAuth>
+                  {mustChangePassword
+                    ? <Navigate to="/change-password" replace />
+                    : ((isAdmin || isDj) ? <DjPromotions /> : <Navigate to="/" replace />)}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/dj/promotions/:promotionId"
               element={
                 <RequireAuth>
                   {mustChangePassword
@@ -1781,6 +2039,10 @@ export default function App() {
             <Route
               path="/playlist/:id"
               element={<RequireAuth>{mustChangePassword ? <Navigate to="/change-password" replace /> : <PlaylistDetail />}</RequireAuth>}
+            />
+            <Route
+              path="/profile"
+              element={<RequireAuth>{mustChangePassword ? <Navigate to="/change-password" replace /> : <Profile />}</RequireAuth>}
             />
             <Route path="*" element={<Navigate to={isAuthenticated ? '/' : '/login'} replace />} />
           </Routes>
@@ -1859,9 +2121,9 @@ export default function App() {
             willChange: 'transform',
           }}>
           <div className="absolute inset-0">
-            {currentTrack.thumbnail ? (
+            {playerArtwork ? (
               <>
-                <img src={currentTrack.thumbnail} className="w-full h-full object-cover blur-3xl scale-110 opacity-35" />
+                <img src={playerArtwork} className="w-full h-full object-cover blur-3xl scale-110 opacity-35" />
                 <div className="absolute inset-0 player-overlay" />
               </>
             ) : (
@@ -1896,21 +2158,27 @@ export default function App() {
             </button>
           </div>
 
-          <div className="relative flex-1 flex items-center justify-center px-8 min-h-0">
-            <div className="w-full max-w-[340px] aspect-square player-surface-strong rounded-[30px] flex items-center justify-center overflow-hidden">
+          <div className="relative z-[5] flex-1 flex items-center justify-center px-8 min-h-0">
+            <div
+              className="w-full max-w-[340px] aspect-square player-surface-strong rounded-[30px] flex items-center justify-center overflow-hidden"
+              style={{
+                animation: isPlaying ? 'xtmArtFloat 5.5s ease-in-out infinite' : 'none',
+                willChange: 'transform',
+              }}
+            >
               {isRenderedClipTrack ? (
                 <div className="w-full h-full flex items-center justify-center theme-soft">
                   <Icon name="content_cut" className="text-xtreme-green opacity-90" style={{ fontSize: 120 }} />
                 </div>
-              ) : currentTrack.thumbnail ? (
-                <img src={currentTrack.thumbnail} alt={currentTrack.title} className="w-full h-full object-cover" />
+              ) : playerArtwork ? (
+                <img src={playerArtwork} alt={currentTrack.title} className="w-full h-full object-cover" />
               ) : (
                 <Icon name="library_music" className="text-xtreme-green opacity-80" style={{ fontSize: 120 }} />
               )}
             </div>
           </div>
 
-          <div className="relative px-6 pb-16">
+          <div className="relative z-[5] px-6 pb-16">
             <div className="flex items-end justify-between mb-5">
               <div className="min-w-0 flex-1 pr-4">
                 <h2 className="text-2xl font-bold text-white truncate">{currentTrack.title}</h2>
@@ -2005,12 +2273,11 @@ export default function App() {
                   {sortedTrackComments.map((item) => (
                     <div
                       key={item.id}
-                      className={`rounded-xl bg-black/20 p-2.5 transition-all duration-1000 ${
-                        isCommentTimeActive(item.comment, progress) &&
-                        extractTimeRefsFromComment(item.comment).some((sec) => currentTrackDurationSec > 0 && sec <= currentTrackDurationSec)
+                      className={`rounded-xl bg-black/20 p-2.5 transition-all duration-1000 ${isCommentTimeActive(item.comment, progress) &&
+                          extractTimeRefsFromComment(item.comment).some((sec) => currentTrackDurationSec > 0 && sec <= currentTrackDurationSec)
                           ? 'border border-emerald-400/70 shadow-[0_0_14px_rgba(16,185,129,0.24)]'
                           : 'border border-white/10'
-                      }`}
+                        }`}
                     >
                       <p className="text-sm text-white whitespace-pre-wrap break-words">{item.comment}</p>
                       <div className="mt-2 flex items-center justify-between">
@@ -2028,6 +2295,81 @@ export default function App() {
                     </div>
                   ))}
                 </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {categoryManagerOpen && (
+        <div className="fixed inset-0 z-[96] flex flex-col justify-end" onClick={closeCategoryManager}>
+          <div className="absolute inset-0 bg-black/60" />
+          <div
+            className="relative liquid-glass-strong rounded-t-2xl p-5 pb-[calc(max(env(safe-area-inset-bottom),12px)+130px)] max-h-[85vh] overflow-y-auto"
+            style={{
+              transform: `translateY(${categorySheetSwipeY}px)`,
+              transition: categorySheetDragging ? 'none' : 'transform 200ms ease-out',
+            }}
+            onClick={(e) => e.stopPropagation()}
+            onTouchStart={onCategorySheetTouchStart}
+            onTouchMove={onCategorySheetTouchMove}
+            onTouchEnd={onCategorySheetTouchEnd}
+            onTouchCancel={onCategorySheetTouchEnd}
+          >
+            <div className="w-12 h-1 rounded-full bg-white/20 mx-auto mb-4" />
+            <h3 className="font-bold text-lg mb-4">Tus categorías</h3>
+            <div className="flex gap-2 mb-4">
+              <input
+                value={categoryNameInput}
+                onChange={(e) => setCategoryNameInput(e.target.value)}
+                onKeyDown={(e) => e.key === 'Enter' && void submitCategoryInput()}
+                placeholder="Nombre de la nueva categoría..."
+                className="flex-1 min-w-0 bg-[#222] rounded-lg px-4 py-3 border border-gray-700 focus:border-xtreme-green outline-none"
+              />
+              {editingCategoryId && (
+                <button
+                  onClick={cancelEditingCategory}
+                  className="w-12 rounded-xl theme-soft flex items-center justify-center"
+                  aria-label="Cancelar edición"
+                >
+                  <Icon name="close" className="text-xl" />
+                </button>
+              )}
+              <button
+                onClick={() => void submitCategoryInput()}
+                disabled={!categoryNameInput.trim()}
+                className="w-12 rounded-xl bg-xtreme-green text-black flex items-center justify-center disabled:opacity-50"
+                aria-label={editingCategoryId ? 'Guardar nombre' : 'Agregar categoría'}
+              >
+                <Icon name={editingCategoryId ? 'edit' : 'add'} className="text-2xl" />
+              </button>
+            </div>
+            {libraryCategories.length === 0 ? (
+              <p className="text-center text-gray-600 text-sm py-4">No tienes categorías todavía</p>
+            ) : (
+              <div className="flex flex-wrap gap-2">
+                {[...libraryCategories].sort((a, b) => (a.order ?? 0) - (b.order ?? 0)).map((c) => (
+                  <div
+                    key={c.id}
+                    className={`flex items-center gap-1 pl-3 pr-1 py-1 rounded-full theme-soft border ${editingCategoryId === c.id ? 'ring-1 ring-xtreme-green' : ''}`}
+                  >
+                    <span className="text-sm font-semibold max-w-[140px] truncate">{c.name}</span>
+                    <button
+                      onClick={() => startEditingCategory(c.id, c.name)}
+                      className="w-6 h-6 rounded-full flex items-center justify-center text-gray-400 shrink-0"
+                      aria-label="Editar categoría"
+                    >
+                      <Icon name="edit" className="text-sm" />
+                    </button>
+                    <button
+                      onClick={() => void removeCategory(c.id)}
+                      className="w-6 h-6 rounded-full flex items-center justify-center text-red-300 shrink-0"
+                      aria-label="Eliminar categoría"
+                    >
+                      <Icon name="close" className="text-base" />
+                    </button>
+                  </div>
+                ))}
               </div>
             )}
           </div>
@@ -2091,20 +2433,6 @@ export default function App() {
           {playerToast}
         </div>
       )}
-
-      <BpmEditorSheet
-        open={!!playerBpmEditor}
-        title="Editar BPM"
-        subtitle={currentTrack?.title || ''}
-        initialBpm={playerBpmEditor?.bpm || getEffectiveTrackBpm(currentTrack, DEFAULT_BPM)}
-        offsetBottomPx={currentTrack && !isExpanded ? 120 : 70}
-        onClose={() => setPlayerBpmEditor(null)}
-        onSave={(bpm) => {
-          if (!playerBpmEditor) return
-          updateBpm(playerBpmEditor.trackId, bpm)
-          setPlayerBpmEditor(null)
-        }}
-      />
 
       {notifOpen && (
         <div ref={notifPanelRef} className="fixed top-[56px] right-2 left-2 sm:left-auto sm:w-[390px] theme-dropdown-layer liquid-glass-strong rounded-2xl shadow-2xl overflow-hidden">
@@ -2341,6 +2669,17 @@ export default function App() {
                 Editar perfil
               </button>
               <button
+                onClick={() => {
+                  setSettingsOpen(false)
+                  setSettingsView('main')
+                  setCategoryManagerOpen(true)
+                }}
+                className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
+              >
+                <Icon name="label" className="text-base" />
+                Biblioteca Personalizada
+              </button>
+              <button
                 onClick={() => void openMfaSettings()}
                 className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center justify-between"
               >
@@ -2383,6 +2722,71 @@ export default function App() {
                 >
                   <Icon name="groups" className="text-base" />
                   Usuarios
+                </button>
+              )}
+              {isAdmin && (
+                <button
+                  onClick={() => {
+                    setSettingsOpen(false)
+                    setSettingsView('main')
+                    navigate('/admin/permissions')
+                  }}
+                  className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
+                >
+                  <Icon name="key" className="text-base" />
+                  Permisos
+                </button>
+              )}
+              {isAdmin && (
+                <button
+                  onClick={() => {
+                    setSettingsOpen(false)
+                    setSettingsView('main')
+                    navigate('/admin/billing-rates')
+                  }}
+                  className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
+                >
+                  <Icon name="currency_exchange" className="text-base" />
+                  Tasas de cambio
+                </button>
+              )}
+              {isAdmin && (
+                <button
+                  onClick={() => {
+                    setSettingsOpen(false)
+                    setSettingsView('main')
+                    navigate('/admin/bank-accounts')
+                  }}
+                  className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
+                >
+                  <Icon name="account_balance" className="text-base" />
+                  Cuentas bancarias
+                </button>
+              )}
+              {isAdmin && (
+                <button
+                  onClick={() => {
+                    setSettingsOpen(false)
+                    setSettingsView('main')
+                    navigate('/admin/currencies')
+                  }}
+                  className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
+                >
+                  <Icon name="payments" className="text-base" />
+                  Monedas
+                </button>
+              )}
+              {isAdmin && (
+                <button
+                  onClick={() => {
+                    setSettingsOpen(false)
+                    setSettingsView('main')
+                    navigate('/admin/banks')
+                  }}
+                  className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
+                >
+                  <Icon name="account_balance_wallet" className="text-base" />
+                  Bancos
                 </button>
               )}
               {isRoot && (
@@ -2725,11 +3129,10 @@ export default function App() {
                           <button
                             onClick={() => void handleRevokeSession(session.id)}
                             disabled={!!revokingSessionId || session.current}
-                            className={`mt-3 w-full rounded-xl py-2 text-xs font-bold border transition-colors disabled:opacity-60 ${
-                              session.current
+                            className={`mt-3 w-full rounded-xl py-2 text-xs font-bold border transition-colors disabled:opacity-60 ${session.current
                                 ? 'text-xtreme-green bg-xtreme-green/10 border-xtreme-green/20 cursor-not-allowed'
                                 : 'text-gray-200 bg-white/5 border-white/10'
-                            }`}
+                              }`}
                           >
                             {revokingSessionId === session.id
                               ? 'Cerrando...'
@@ -2758,42 +3161,6 @@ export default function App() {
           )}
         </aside>
       </div>
-
-      {showProfileEdit && (
-        <div className="fixed inset-0 z-[41] flex flex-col justify-end pointer-events-none">
-          <div
-            ref={profileSheetRef}
-            className={`relative pointer-events-auto liquid-glass-strong rounded-t-2xl p-5 max-h-[calc(100dvh-140px)] overflow-y-auto no-scrollbar overscroll-contain ${hasMiniPlayer ? 'pb-[calc(max(env(safe-area-inset-bottom),110px)+34px)]' : 'pb-[calc(max(env(safe-area-inset-bottom),60px)+14px)]'}`}
-            style={{ marginBottom: 'max(env(safe-area-inset-bottom), 0px)' }}
-          >
-            <button
-              onClick={() => setShowProfileEdit(false)}
-              className="absolute top-3 right-3 w-8 h-8 rounded-full theme-soft flex items-center justify-center"
-              aria-label="Cerrar editar perfil"
-            >
-              <Icon name="close" className="text-[18px]" />
-            </button>
-            <h3 className="font-bold text-lg mb-1">Editar perfil</h3>
-            <p className="text-xs text-gray-400 mb-4">Usuario: {authUser?.name} {authUser?.lastName}</p>
-            <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Rol</label>
-            <input
-              value={profileRoleLabel}
-              readOnly
-              className="w-full mt-1 mb-4 theme-soft text-gray-300 rounded-lg px-4 py-3 border border-gray-700 outline-none cursor-not-allowed"
-            />
-            <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Username</label>
-            <input
-              value={profileUsername}
-              onChange={(e) => setProfileUsername(e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 24))}
-              placeholder="username"
-              className="w-full mt-1 mb-4 bg-[#222] rounded-lg px-4 py-3 border border-gray-700 focus:border-xtreme-green outline-none"
-            />
-            <button onClick={() => void saveProfileUsername()} className="w-full bg-xtreme-green text-black font-bold py-3 rounded-xl">
-              Actualizar
-            </button>
-          </div>
-        </div>
-      )}
 
       {sessionExpiredOpen && (
         <div
@@ -2830,29 +3197,32 @@ export default function App() {
       {/* Bottom Navigation */}
       {!isAuthPage && isAuthenticated && (
         <nav
-          className="fixed left-0 right-0 z-[60] px-3 pb-0 pt-1 liquid-nav bottom-[max(env(safe-area-inset-bottom),8px)]"
+          className={`fixed left-0 right-0 z-[60] px-3 pb-0 pt-1 liquid-nav bottom-[max(env(safe-area-inset-bottom),8px)] transition-opacity ${downloadBusy ? 'opacity-50 pointer-events-none' : ''}`}
+          aria-disabled={downloadBusy}
           onContextMenu={(e) => e.preventDefault()}
         >
           <div className="h-[62px] rounded-[24px] theme-nav-panel flex items-center">
-            {NAV.map(item => (
-              <NavLink key={item.to} to={item.to} end={item.to === '/'}
-                draggable={false}
-                onContextMenu={(e) => e.preventDefault()}
-                onMouseUp={(e) => (e.currentTarget as HTMLAnchorElement).blur()}
-                onTouchEnd={(e) => {
-                  const target = e.currentTarget as HTMLAnchorElement
-                  window.setTimeout(() => target.blur(), 0)
-                }}
-                className={({ isActive }) =>
-                  `mx-1 flex-1 flex flex-col items-center justify-center rounded-xl h-[52px] transition-all duration-250 ease-out active:scale-[0.97]
-                   ${isActive
-                    ? 'theme-nav-active'
-                    : 'text-gray-500 hover:text-gray-200 hover:bg-white/[0.04] hover:-translate-y-[1px] hover:shadow-[inset_0_1px_0_rgba(255,255,255,0.05),0_8px_14px_rgba(0,0,0,0.22)]'}`
-                }>
-                <Icon name={item.icon} className="text-[22px]" />
-                <span className="text-[10px] font-semibold">{item.label}</span>
-              </NavLink>
-            ))}
+            {NAV.map(item => {
+              const isNavActive = item.to === '/' ? activeNavPath === '/' : activeNavPath.startsWith(item.to)
+              return (
+                <Link key={item.to} to={item.to}
+                  draggable={false}
+                  onContextMenu={(e) => e.preventDefault()}
+                  onMouseUp={(e) => (e.currentTarget as HTMLAnchorElement).blur()}
+                  onTouchEnd={(e) => {
+                    const target = e.currentTarget as HTMLAnchorElement
+                    window.setTimeout(() => target.blur(), 0)
+                  }}
+                  className={`mx-1 flex-1 flex flex-col items-center justify-center rounded-xl h-[52px] transition-all duration-250 ease-out active:scale-[0.97]
+                   ${isNavActive
+                      ? 'theme-nav-active'
+                      : 'text-gray-500 hover:text-gray-200 hover:bg-white/[0.04] hover:-translate-y-[1px] hover:shadow-[inset_0_1px_0_rgba(255,255,255,0.05),0_8px_14px_rgba(0,0,0,0.22)]'}`
+                  }>
+                  <Icon name={item.icon} className="text-[22px]" />
+                  <span className="text-[10px] font-semibold">{item.label}</span>
+                </Link>
+              )
+            })}
           </div>
         </nav>
       )}

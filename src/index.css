@@ -280,6 +280,16 @@ label {
   }
 }
 
+@keyframes skeletonShimmer {
+  0% {
+    background-position: -200% 0;
+  }
+
+  100% {
+    background-position: 200% 0;
+  }
+}
+
 @keyframes loadingSlide {
   0% {
     transform: translateX(-120%);
@@ -360,6 +370,13 @@ label {
 
 .promotion-sheet-in {
   animation: promotionSheetIn 0.24s ease-out forwards;
+}
+
+/* Folder/promotion card — uniform height so all cards align regardless of text or image */
+.card-folder {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
 }
 
 /* Keep last list item away from mini-player/nav overlap */
@@ -476,6 +493,12 @@ button:focus-visible,
   outline-offset: 2px;
 }
 
+input:focus,
+textarea:focus,
+select:focus {
+  outline: none;
+}
+
 .btn-base {
   min-height: 40px;
   border-radius: 12px;
@@ -566,6 +589,17 @@ button:focus-visible,
   background: var(--bg-soft);
   border-color: var(--border-soft);
   color: var(--text-primary);
+}
+
+.theme-skeleton {
+  background-image: linear-gradient(
+    100deg,
+    var(--bg-soft) 35%,
+    var(--bg-elevated) 50%,
+    var(--bg-soft) 65%
+  );
+  background-size: 250% 100%;
+  animation: skeletonShimmer 1.6s ease-in-out infinite;
 }
 
 .theme-text-secondary {
@@ -747,6 +781,14 @@ button:focus-visible,
   background: var(--surface-gradient-strong);
   border: 1px solid var(--border-soft);
   box-shadow: var(--shadow-strong);
+}
+
+/* Soft, minimal float for the maximized-player artwork — a slow gentle breathe +
+   tiny drift, not synced to the beat. Just enough to feel alive. */
+@keyframes xtmArtFloat {
+  0%   { transform: translateY(0) scale(1); }
+  50%  { transform: translateY(-5px) scale(1.012); }
+  100% { transform: translateY(0) scale(1); }
 }
 
 .player-control {

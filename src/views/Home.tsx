@@ -6,6 +6,8 @@ import { useNavigate } from 'react-router-dom'
 import { formatTrackMeta } from '../utils/trackMeta'
 import { usePlayerStore } from '../stores/playerStore'
 import type { Track, TrackPromotionItem } from '../stores/libraryStore'
+import { Skeleton } from '../components/Skeleton'
+import PurchasePromotionSheet from '../components/PurchasePromotionSheet'
 
 const Icon = ({ name, className = '' }: { name: string; className?: string }) => (
   <span className={`material-icons ${className}`}>{name}</span>
@@ -28,11 +30,14 @@ export default function Home() {
   const fetchActivePromotions = useLibraryStore(s => s.fetchActivePromotions)
   const fetchMyPromotions = useLibraryStore(s => s.fetchMyPromotions)
   const fetchDjSharedPlaylists = useLibraryStore(s => s.fetchDjSharedPlaylists)
+  const buyPromotionTrack = useLibraryStore(s => s.buyPromotionTrack)
   const authUser = useAuthStore(s => s.user)
   const [activePromotionIndex, setActivePromotionIndex] = useState(0)
   const [promotionsSheetOpen, setPromotionsSheetOpen] = useState(false)
   const [detailPromotion, setDetailPromotion] = useState<TrackPromotionItem | null>(null)
   const [homeToast, setHomeToast] = useState('')
+  const [buyingPromotionId, setBuyingPromotionId] = useState<string | null>(null)
+  const [purchaseSheetPromotion, setPurchaseSheetPromotion] = useState<TrackPromotionItem | null>(null)
   const [topTracks, setTopTracks] = useState<Array<{
     trackId: string
     title: string
@@ -44,17 +49,44 @@ export default function Home() {
     playCount: number
   }>>([])
   const [visibleTopTracksCount, setVisibleTopTracksCount] = useState(4)
+  const [topTracksLoading, setTopTracksLoading] = useState(topTracks.length === 0)
+  const [promotionsLoading, setPromotionsLoading] = useState(true)
   const topTracksDaily = topTracks.filter((track) => Number(track.playCount || 0) >= 4)
   const visibleTopTracks = topTracksDaily.slice(0, visibleTopTracksCount)
   const isAdmin = authUser?.role === 'ADMINISTRADOR' || authUser?.role === 'ROOT'
-  const promotionsView = (isAdmin && activePromotions.length === 0) ? myPromotions : activePromotions
+  const isInstructor = authUser?.role === 'INSTRUCTOR'
+  const permissions = authUser?.permissions ?? []
+  // Admin/Root ven el detalle completo de cualquier promoción, igual que un DJ master.
+  const isMasterDj = isAdmin || permissions.includes('dj_master_access') || permissions.includes('sold_track_promotion_master')
+  const isMyPromotionsView = isAdmin && activePromotions.length === 0
+  const promotionsView = isMyPromotionsView ? myPromotions : activePromotions
   const activePromotion = promotionsView.length
     ? promotionsView[activePromotionIndex % promotionsView.length]
     : null
 
+  // id usuario === djUserId de la promoción, comparado contra el objeto ya cargado
+  // (su djUser.id siempre viene poblado desde el backend, sea /mine o /active).
+  const isOwnPromotion = (promotion: TrackPromotionItem) =>
+    String(promotion.djUser?.id || '') === String(authUser?.id || '')
+  const canSeeFullDetails = (promotion: TrackPromotionItem) => isOwnPromotion(promotion) || isMasterDj
+
   const showHomeToast = (message: string) => {
     setHomeToast(message)
     window.setTimeout(() => setHomeToast(''), 2200)
+  }
+
+  const handleBuyPromotion = async (promotion: TrackPromotionItem) => {
+    if (buyingPromotionId) return
+    setBuyingPromotionId(promotion.id)
+    try {
+      await buyPromotionTrack(promotion.id)
+      showHomeToast('Compra enviada, espera la aprobación del DJ')
+      await fetchActivePromotions()
+    } catch (e: any) {
+      showHomeToast(e?.message || 'No se pudo comprar la pista')
+    } finally {
+      setBuyingPromotionId(null)
+    }
   }
 
   // ─── Hero promotions: invisible swipe / edge navigation ──────────────
@@ -79,6 +111,48 @@ export default function Home() {
     if (!promotion) return
     setPromotionsSheetOpen(false)
     setDetailPromotion(promotion)
+  }
+
+  // Buy/status action for a promotion row. Only the instructor's own view
+  // (activePromotions) carries `purchase` (their own purchase state) — the
+  // DJ's management view (myPromotions) has no buy action for itself.
+  const renderPurchaseAction = (promotion: TrackPromotionItem) => {
+    // Comprar es exclusivo del instructor; DJ/admin/root solo ven/gestionan, no compran.
+    if (!isInstructor) return null
+    if (isMyPromotionsView) return null
+    const status = promotion.purchase?.status
+    if (status === 'RELEASED') {
+      return (
+        <span className="text-xs font-bold text-xtreme-green flex items-center gap-1">
+          <Icon name="check_circle" className="text-[14px]" />
+          Disponible en Pistas de DJ
+        </span>
+      )
+    }
+    if (status === 'PENDING') {
+      return (
+        <span className="text-xs font-bold text-yellow-400 flex items-center gap-1">
+          <Icon name="hourglass_top" className="text-[14px]" />
+          Pendiente de aprobación
+        </span>
+      )
+    }
+    return (
+      <button
+        onClick={(e) => {
+          e.stopPropagation()
+          if (Number(promotion.priceNow || 0) > 0) {
+            setPurchaseSheetPromotion(promotion)
+          } else {
+            void handleBuyPromotion(promotion)
+          }
+        }}
+        disabled={buyingPromotionId === promotion.id}
+        className="btn-base btn-primary px-3 py-1.5 rounded-lg text-xs font-bold disabled:opacity-60"
+      >
+        {buyingPromotionId === promotion.id ? 'Enviando...' : `Comprar · $${Number(promotion.priceNow || 0).toFixed(2)}`}
+      </button>
+    )
   }
 
   // ─── Bottom-sheet swipe-down to close (shared by both promo modals) ──
@@ -180,7 +254,10 @@ export default function Home() {
       const raw = localStorage.getItem(HOME_TOP_TRACKS_CACHE_KEY)
       if (!raw) return
       const parsed = JSON.parse(raw)
-      if (Array.isArray(parsed)) setTopTracks(parsed)
+      if (Array.isArray(parsed)) {
+        setTopTracks(parsed)
+        setTopTracksLoading(false)
+      }
     } catch {}
   }, [])
 
@@ -205,6 +282,8 @@ export default function Home() {
         } catch {}
       } catch {
         // keep cached snapshot when offline/network fails
+      } finally {
+        if (!cancelled) setTopTracksLoading(false)
       }
     })()
     return () => {
@@ -215,7 +294,7 @@ export default function Home() {
   }, [getHeaders])
 
   useEffect(() => {
-    void fetchActivePromotions()
+    void fetchActivePromotions().finally(() => setPromotionsLoading(false))
   }, [fetchActivePromotions])
 
   useEffect(() => {
@@ -239,6 +318,13 @@ export default function Home() {
   return (
     <div className="theme-app-bg min-h-screen pb-28">
       <div className="px-4 pt-5">
+        {promotionsLoading && !activePromotion ? (
+          <div className="rounded-[28px] p-4 theme-hero relative overflow-hidden h-[148px] flex flex-col gap-3 justify-center">
+            <Skeleton className="h-3 w-24" />
+            <Skeleton className="h-7 w-40" />
+            <Skeleton className="h-9 w-32 rounded-full" />
+          </div>
+        ) : (
         <div
           className="group rounded-[28px] p-4 theme-hero relative overflow-hidden"
           onTouchStart={promoCount > 1 ? onPromoTouchStart : undefined}
@@ -323,6 +409,7 @@ export default function Home() {
             </>
           )}
         </div>
+        )}
       </div>
 
       {/* Quick shortcuts */}
@@ -345,7 +432,13 @@ export default function Home() {
 
       <div className="mt-7 px-4">
         <h2 className="text-lg font-bold mb-3">Las mas escuchadas</h2>
-        {topTracksDaily.length === 0 ? (
+        {topTracksLoading && topTracksDaily.length === 0 ? (
+          <div className="grid grid-cols-2 gap-2">
+            {Array.from({ length: 4 }).map((_, i) => (
+              <Skeleton key={i} className="h-[82px]" />
+            ))}
+          </div>
+        ) : topTracksDaily.length === 0 ? (
           <p className="text-sm text-gray-500">Aún no hay canciones con 4+ reproducciones.</p>
         ) : (
           <>
@@ -520,10 +613,11 @@ export default function Home() {
                     <div className="mt-3 flex items-center gap-2">
                       <button
                         onClick={() => openPromotionDetail(promotion)}
-                        className="btn-base btn-primary px-3 py-1.5 rounded-lg text-xs font-bold"
+                        className="btn-base btn-secondary px-3 py-1.5 rounded-lg text-xs font-bold"
                       >
                         Ver
                       </button>
+                      {renderPurchaseAction(promotion)}
                     </div>
                   </div>
                 ))}
@@ -578,6 +672,35 @@ export default function Home() {
               </p>
             </div>
 
+            {/* Datos completos: solo si es mi promoción o tengo permiso master.
+                Promoción de otro DJ sin master → únicamente lo de arriba y las pistas. */}
+            {canSeeFullDetails(detailPromotion) && (
+              <div className="mt-3 rounded-xl theme-surface border border-white/10 p-3 space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs text-gray-400">Precio</span>
+                  <span className="text-sm font-semibold text-xtreme-green">
+                    ${Number(detailPromotion.priceNow || 0).toFixed(2)}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-xs text-gray-400">Fecha de finalización</span>
+                  <span className="text-sm font-semibold">
+                    {detailPromotion.endDate ? new Date(detailPromotion.endDate).toLocaleDateString() : 'Sin fecha'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-xs text-gray-400">Propagada</span>
+                  <span className={`text-sm font-semibold ${detailPromotion.propagate ? 'text-xtreme-green' : 'text-amber-300'}`}>
+                    {detailPromotion.propagate ? 'Sí' : 'No'}
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {!isMyPromotionsView && (
+              <div className="mt-3">{renderPurchaseAction(detailPromotion)}</div>
+            )}
+
             {!!(detailPromotion.tracks?.length || detailPromotion.track) && (
               <div className="mt-4 space-y-2">
                 {(detailPromotion.tracks?.length ? detailPromotion.tracks : [detailPromotion.track]).map((t) => (
@@ -606,6 +729,19 @@ export default function Home() {
         <div className="fixed bottom-36 left-1/2 -translate-x-1/2 bg-[#282828] text-white text-sm font-semibold px-5 py-2.5 rounded-full shadow-xl z-[230] fade-in-up">
           {homeToast}
         </div>
+      )}
+
+      {purchaseSheetPromotion && (
+        <PurchasePromotionSheet
+          promotion={purchaseSheetPromotion}
+          hasMiniPlayer={hasMiniPlayer}
+          onClose={() => setPurchaseSheetPromotion(null)}
+          onPurchased={() => {
+            showHomeToast('Compra enviada, espera la aprobación del DJ')
+            void fetchActivePromotions()
+          }}
+          onToast={showHomeToast}
+        />
       )}
     </div>
   )

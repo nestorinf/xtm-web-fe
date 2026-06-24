@@ -65,6 +65,16 @@ export default function AdminUsers() {
   const [reviewingRequestId, setReviewingRequestId] = useState<number | null>(null)
   const [confirmSubscriptionAction, setConfirmSubscriptionAction] = useState<{ user: AdminUser; active: boolean } | null>(null)
   const [confirmDjAction, setConfirmDjAction] = useState<{ user: AdminUser; approved: boolean } | null>(null)
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set())
+
+  const toggleExpanded = (id: string) => {
+    setExpandedIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
 
   const fetchUsers = async () => {
     if (!isAdmin) return
@@ -104,6 +114,44 @@ export default function AdminUsers() {
     const inactive = nonAdminUsers.filter((u) => !u.subscriptionActive).length
     return { total, djs, active, inactive }
   }, [users])
+
+  type RoleFilter = 'all' | 'instructor' | 'dj_active' | 'instructor_subscribed'
+  const [roleFilter, setRoleFilter] = useState<RoleFilter>('all')
+  const [searchQuery, setSearchQuery] = useState('')
+  const [page, setPage] = useState(1)
+  const PAGE_SIZE = 3
+
+  const filteredUsers = useMemo(() => {
+    let list = users
+    if (roleFilter === 'instructor') list = list.filter((u) => u.role === 'INSTRUCTOR')
+    else if (roleFilter === 'dj_active') list = list.filter((u) => u.role === 'DJ' && u.djApproved)
+    else if (roleFilter === 'instructor_subscribed') list = list.filter((u) => u.role === 'INSTRUCTOR' && u.subscriptionStartedAt != null)
+
+    const q = searchQuery.trim().toLowerCase()
+    if (q) {
+      list = list.filter((u) =>
+        u.email.toLowerCase().includes(q) ||
+        u.cedula.toLowerCase().includes(q) ||
+        (u.username || '').toLowerCase().includes(q)
+      )
+    }
+    return list
+  }, [users, roleFilter, searchQuery])
+
+  useEffect(() => {
+    setPage(1)
+  }, [roleFilter, searchQuery])
+
+  const totalPages = Math.max(1, Math.ceil(filteredUsers.length / PAGE_SIZE))
+  const safePage = Math.min(page, totalPages)
+  const pagedUsers = filteredUsers.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE)
+
+  const roleFilterOptions: { key: RoleFilter; label: string }[] = [
+    { key: 'all', label: 'Todos' },
+    { key: 'instructor', label: 'Instructores' },
+    { key: 'dj_active', label: 'DJ activos' },
+    { key: 'instructor_subscribed', label: 'Instructores con suscripción' },
+  ]
 
   const updateDraft = (userId: string, patch: Partial<{ paymentDate: string; referenceNo: string; bankName: string }>) => {
     setDrafts((prev) => ({ ...prev, [userId]: { ...(prev[userId] || { paymentDate: '', referenceNo: '', bankName: '' }), ...patch } }))
@@ -268,30 +316,75 @@ export default function AdminUsers() {
         </div>
       </div>
 
+      <div className="theme-surface rounded-2xl p-3 border border-white/10 space-y-3">
+        <div className="relative">
+          <Icon name="search" className="absolute left-3 top-1/2 -translate-y-1/2 text-base theme-text-secondary" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Buscar por correo, cédula o usuario..."
+            className="w-full theme-soft border border-white/10 rounded-lg pl-9 pr-3 py-2 text-sm"
+          />
+        </div>
+        <div className="flex gap-2 overflow-x-auto no-scrollbar">
+          {roleFilterOptions.map((opt) => (
+            <button
+              key={opt.key}
+              onClick={() => setRoleFilter(opt.key)}
+              className={`shrink-0 px-3 py-1.5 rounded-full text-xs font-semibold transition-colors ${
+                roleFilter === opt.key ? 'btn-primary' : 'btn-secondary'
+              }`}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
       {error && <p className="text-sm text-red-300">{error}</p>}
       {loading && <p className="text-sm theme-text-secondary">Cargando usuarios...</p>}
+      {!loading && filteredUsers.length === 0 && (
+        <p className="text-sm theme-text-secondary text-center py-6">No se encontraron usuarios con ese filtro.</p>
+      )}
 
       <div className="space-y-3">
-        {users.map((u) => (
+        {pagedUsers.map((u) => {
+          const isExpanded = expandedIds.has(u.id)
+          const hasPendingRequests = !!u.paymentRequests?.length
+          return (
           <div key={u.id} className="theme-surface rounded-2xl p-3 border border-white/10">
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <p className="font-bold">{u.name} {u.lastName}</p>
-                <p className="text-xs theme-text-secondary">{u.email}</p>
-                <p className="text-xs theme-text-secondary">Rol: {u.role || 'SIN ROL'} · Cédula: {u.cedula}</p>
-                <p className="text-xs theme-text-secondary">
-                  DJ aprobado: {u.djApproved ? 'Sí' : 'No'} · Suscripción:{' '}
-                  {u.role === 'ADMINISTRADOR' || u.role === 'ROOT'
-                    ? <span className="font-semibold">No aplica</span>
-                    : u.subscriptionActive
-                      ? <span className="text-emerald-400 font-semibold">Activa</span>
-                      : <span className="text-red-400 font-semibold">Inactiva</span>}
+            <button
+              type="button"
+              onClick={() => toggleExpanded(u.id)}
+              className="w-full flex items-start justify-between gap-3 text-left"
+            >
+              <div className="min-w-0">
+                <p className="font-bold flex items-center gap-2">
+                  {u.name} {u.lastName}
+                  {hasPendingRequests && (
+                    <span className="w-2 h-2 rounded-full bg-amber-400 shrink-0" title="Pagos pendientes por validar" />
+                  )}
                 </p>
+                {isExpanded && (
+                  <>
+                    <p className="text-xs theme-text-secondary truncate">{u.email}</p>
+                    <p className="text-xs theme-text-secondary">Rol: {u.role || 'SIN ROL'} · Cédula: {u.cedula}</p>
+                    <p className="text-xs theme-text-secondary">
+                      DJ aprobado: {u.djApproved ? 'Sí' : 'No'} · Suscripción:{' '}
+                      {u.role === 'ADMINISTRADOR' || u.role === 'ROOT'
+                        ? <span className="font-semibold">No aplica</span>
+                        : u.subscriptionActive
+                          ? <span className="text-emerald-400 font-semibold">Activa</span>
+                          : <span className="text-red-400 font-semibold">Inactiva</span>}
+                    </p>
+                  </>
+                )}
               </div>
-              <Icon name="person" className="text-2xl theme-text-secondary" />
-            </div>
+              <Icon name={isExpanded ? 'expand_less' : 'expand_more'} className="text-2xl theme-text-secondary shrink-0" />
+            </button>
 
-            {u.role !== 'ADMINISTRADOR' && u.role !== 'ROOT' ? (
+            {isExpanded && (u.role !== 'ADMINISTRADOR' && u.role !== 'ROOT' ? (
               <>
                 <div className="mt-3 grid grid-cols-1 md:grid-cols-3 gap-2">
                   <input
@@ -400,10 +493,31 @@ export default function AdminUsers() {
               <div className="mt-3 pt-2 border-t border-white/10">
                 <p className="text-xs theme-text-secondary">Suscripción e historial de pagos: No aplica para ADMINISTRADOR.</p>
               </div>
-            )}
+            ))}
           </div>
-        ))}
+          )
+        })}
       </div>
+
+      {filteredUsers.length > PAGE_SIZE && (
+        <div className="flex items-center justify-between gap-2 pt-1">
+          <button
+            onClick={() => setPage((p) => Math.max(1, p - 1))}
+            disabled={safePage <= 1}
+            className="btn-base btn-secondary rounded-full px-3 py-1.5 text-xs font-bold disabled:opacity-40"
+          >
+            <Icon name="chevron_left" className="text-base" />
+          </button>
+          <p className="text-xs theme-text-secondary">Página {safePage} de {totalPages}</p>
+          <button
+            onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+            disabled={safePage >= totalPages}
+            className="btn-base btn-secondary rounded-full px-3 py-1.5 text-xs font-bold disabled:opacity-40"
+          >
+            <Icon name="chevron_right" className="text-base" />
+          </button>
+        </div>
+      )}
 
       {confirmSubscriptionAction && (
         <div className="fixed inset-0 z-[1200] bg-black/60 backdrop-blur-[2px] px-4 py-6 flex items-center justify-center">

@@ -182,3 +182,13 @@ export const isOfflineTrackStored = async (track: Track, src: string) => {
   const blob = await getOfflineTrackBlob(track, src)
   return !!blob
 }
+
+export const deleteOfflineTrackBlob = async (track: Track) => {
+  const id = toTrackKey(track)
+  if (!hasIndexedDb()) {
+    setManifestFlag(id, false)
+    return
+  }
+  await withStore<void>('readwrite', (store) => store.delete(id))
+  setManifestFlag(id, false)
+}
