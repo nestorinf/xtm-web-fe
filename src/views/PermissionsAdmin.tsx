@@ -38,6 +38,88 @@ type UserPermissionOverride = {
   permission: Permission
 }
 
+// ─── Categorías (solo presentación, no afecta el prefijo gen_/dj_/user_) ────
+
+const CATEGORY_ORDER = [
+  'Inicio', 'Buscar', 'Biblioteca', 'Djs', 'DJ — Gestión', 'Usuario', 'Administración', 'Otros',
+] as const
+
+const PERMISSION_CATEGORY: Record<string, string> = {
+  gen_home_view: 'Inicio',
+
+  gen_search: 'Buscar',
+  gen_xtm: 'Buscar',
+
+  gen_playlist_create: 'Biblioteca',
+  gen_playlist_edit: 'Biblioteca',
+  gen_playlist_delete: 'Biblioteca',
+  gen_playlist_pin: 'Biblioteca',
+  gen_playlist_visibility: 'Biblioteca',
+  gen_playlist_share: 'Biblioteca',
+  gen_track_like: 'Biblioteca',
+  gen_track_upload: 'Biblioteca',
+  gen_bpm_edit: 'Biblioteca',
+  gen_playlist_detail_view: 'Biblioteca',
+
+  gen_djs_directory_view: 'Djs',
+  gen_mixer_access: 'Djs',
+  gen_promotion_purchase: 'Djs',
+  dj_promotion_view: 'Djs',
+  gen_people_view: 'Djs',
+
+  dj_folder_create: 'DJ — Gestión',
+  dj_folder_edit: 'DJ — Gestión',
+  dj_folder_delete: 'DJ — Gestión',
+  dj_folder_share_private: 'DJ — Gestión',
+  dj_album_create: 'DJ — Gestión',
+  dj_promotion_create: 'DJ — Gestión',
+  dj_promotion_manage: 'DJ — Gestión',
+  dj_promotion_share: 'DJ — Gestión',
+  dj_promotion_approve: 'DJ — Gestión',
+  dj_master_access: 'DJ — Gestión',
+
+  user_edit_profile: 'Usuario',
+  user_change_password: 'Usuario',
+  user_manage_sessions: 'Usuario',
+  user_mfa: 'Usuario',
+  user_change_theme: 'Usuario',
+  user_membership: 'Usuario',
+  user_library_custom: 'Usuario',
+
+  gen_users_list: 'Administración',
+  gen_users_create: 'Administración',
+  gen_users_edit: 'Administración',
+  gen_permissions_admin: 'Administración',
+  gen_app_versions_view: 'Administración',
+  gen_app_versions_publish: 'Administración',
+  gen_currency_list: 'Administración',
+  gen_currency_create: 'Administración',
+  gen_currency_edit: 'Administración',
+  gen_bank_list: 'Administración',
+  gen_bank_create: 'Administración',
+  gen_bank_edit: 'Administración',
+  gen_bank_account_list: 'Administración',
+  gen_bank_account_create: 'Administración',
+  gen_bank_account_edit: 'Administración',
+  gen_billing_rate_list: 'Administración',
+  gen_billing_rate_create: 'Administración',
+  gen_billing_rate_edit: 'Administración',
+}
+
+const categoryOf = (name: string) => PERMISSION_CATEGORY[name] ?? 'Otros'
+
+function groupByCategory<T extends { name: string }>(items: T[]): { category: string; items: T[] }[] {
+  const buckets = new Map<string, T[]>()
+  for (const item of items) {
+    const category = categoryOf(item.name)
+    if (!buckets.has(category)) buckets.set(category, [])
+    buckets.get(category)!.push(item)
+  }
+  return CATEGORY_ORDER
+    .filter((category) => buckets.has(category))
+    .map((category) => ({ category, items: buckets.get(category)! }))
+}
+
 // ─── Tab: Permisos ──────────────────────────────────────────────────────────
 
 function TabPermisos() {
@@ -308,32 +390,37 @@ function TabPorRol() {
               <Icon name={isExpanded ? 'expand_less' : 'expand_more'} className="text-xl text-gray-400 shrink-0" />
             </button>
             {isExpanded && (
-              <div className="space-y-1.5 pt-1">
-                {permissions.map((perm) => {
-                  const key = `${role.id}:${perm.id}`
-                  const isAssigned = assigned.has(key)
-                  const isBusy = busy === key
-                  return (
-                    <button
-                      key={perm.id}
-                      onClick={() => void toggle(role.code, role.id, perm.id, isAssigned)}
-                      disabled={isBusy}
-                      className={`w-full flex items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-all ${
-                        isAssigned
-                          ? 'bg-xtreme-green/15 border border-xtreme-green/40'
-                          : 'bg-white/5 border border-white/10'
-                      } ${isBusy ? 'opacity-50' : ''}`}
-                    >
-                      <Icon
-                        name={isBusy ? 'autorenew' : isAssigned ? 'check_circle' : 'radio_button_unchecked'}
-                        className={`text-lg shrink-0 ${isBusy ? 'animate-spin' : isAssigned ? 'text-xtreme-green' : 'text-gray-500'}`}
-                      />
-                      <span className={`text-sm ${isAssigned ? 'text-white font-semibold' : 'text-gray-400'}`}>
-                        {perm.description || perm.name}
-                      </span>
-                    </button>
-                  )
-                })}
+              <div className="space-y-3 pt-1">
+                {groupByCategory(permissions).map(({ category, items }) => (
+                  <div key={category} className="space-y-1.5">
+                    <p className="text-xs font-bold text-gray-500 uppercase tracking-wide px-1">{category}</p>
+                    {items.map((perm) => {
+                      const key = `${role.id}:${perm.id}`
+                      const isAssigned = assigned.has(key)
+                      const isBusy = busy === key
+                      return (
+                        <button
+                          key={perm.id}
+                          onClick={() => void toggle(role.code, role.id, perm.id, isAssigned)}
+                          disabled={isBusy}
+                          className={`w-full flex items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-all ${
+                            isAssigned
+                              ? 'bg-xtreme-green/15 border border-xtreme-green/40'
+                              : 'bg-white/5 border border-white/10'
+                          } ${isBusy ? 'opacity-50' : ''}`}
+                        >
+                          <Icon
+                            name={isBusy ? 'autorenew' : isAssigned ? 'check_circle' : 'radio_button_unchecked'}
+                            className={`text-lg shrink-0 ${isBusy ? 'animate-spin' : isAssigned ? 'text-xtreme-green' : 'text-gray-500'}`}
+                          />
+                          <span className={`text-sm ${isAssigned ? 'text-white font-semibold' : 'text-gray-400'}`}>
+                            {perm.description || perm.name}
+                          </span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                ))}
               </div>
             )}
           </div>
@@ -502,32 +589,37 @@ function TabPorUsuario() {
                   ? 'Permisos individuales activos. Reemplazan los del rol.'
                   : 'Sin overrides: hereda los permisos de su rol. Marca uno para personalizar.'}
               </p>
-              <div className="space-y-1.5">
-                {allPermissions.map((perm) => {
-                  const override = overrides.find((o) => o.permissionId === perm.id)
-                  const hasThisOverride = !!override && override.active
-                  const isBusy = busy === perm.id
-                  return (
-                    <button
-                      key={perm.id}
-                      onClick={() => void toggleOverride(perm.id, !!override, override?.active ?? false)}
-                      disabled={isBusy}
-                      className={`w-full flex items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-all ${
-                        hasThisOverride
-                          ? 'bg-xtreme-green/15 border border-xtreme-green/40'
-                          : 'bg-white/5 border border-white/10'
-                      } ${isBusy ? 'opacity-50' : ''}`}
-                    >
-                      <Icon
-                        name={isBusy ? 'autorenew' : hasThisOverride ? 'check_circle' : 'radio_button_unchecked'}
-                        className={`text-lg shrink-0 ${isBusy ? 'animate-spin' : hasThisOverride ? 'text-xtreme-green' : 'text-gray-500'}`}
-                      />
-                      <span className={`text-sm ${hasThisOverride ? 'text-white font-semibold' : 'text-gray-400'}`}>
-                        {perm.description || perm.name}
-                      </span>
-                    </button>
-                  )
-                })}
+              <div className="space-y-3">
+                {groupByCategory(allPermissions).map(({ category, items }) => (
+                  <div key={category} className="space-y-1.5">
+                    <p className="text-xs font-bold text-gray-500 uppercase tracking-wide px-1">{category}</p>
+                    {items.map((perm) => {
+                      const override = overrides.find((o) => o.permissionId === perm.id)
+                      const hasThisOverride = !!override && override.active
+                      const isBusy = busy === perm.id
+                      return (
+                        <button
+                          key={perm.id}
+                          onClick={() => void toggleOverride(perm.id, !!override, override?.active ?? false)}
+                          disabled={isBusy}
+                          className={`w-full flex items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-all ${
+                            hasThisOverride
+                              ? 'bg-xtreme-green/15 border border-xtreme-green/40'
+                              : 'bg-white/5 border border-white/10'
+                          } ${isBusy ? 'opacity-50' : ''}`}
+                        >
+                          <Icon
+                            name={isBusy ? 'autorenew' : hasThisOverride ? 'check_circle' : 'radio_button_unchecked'}
+                            className={`text-lg shrink-0 ${isBusy ? 'animate-spin' : hasThisOverride ? 'text-xtreme-green' : 'text-gray-500'}`}
+                          />
+                          <span className={`text-sm ${hasThisOverride ? 'text-white font-semibold' : 'text-gray-400'}`}>
+                            {perm.description || perm.name}
+                          </span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                ))}
               </div>
             </>
           ))}

@@ -46,13 +46,11 @@ export default function DjPromotions() {
   const [detailTab, setDetailTab] = useState<DetailTab>('tracks')
   const selectedPromotionId = promotionId ? String(promotionId) : null
 
-  const isAdminOrRoot = authUser?.role === 'ADMINISTRADOR' || authUser?.role === 'ROOT'
-  const canAccess = authUser?.role === 'DJ' || isAdminOrRoot
-  // Admin/Root actúan como DJ master sin importar permisos asignados.
-  const isMasterDj =
-    isAdminOrRoot ||
-    (authUser?.permissions ?? []).includes('dj_master_access') ||
-    (authUser?.permissions ?? []).includes('sold_track_promotion_master')
+  const permissions = authUser?.permissions ?? []
+  const canAccess = permissions.includes('dj_promotion_view')
+  // Sin bypass por rol: solo quien tiene dj_master_access ve/gestiona promociones de otros DJs.
+  const isMasterDj = permissions.includes('dj_master_access')
+  const canApprove = permissions.includes('dj_promotion_approve')
 
   const showToast = (message: string) => {
     setToast(message)
@@ -293,6 +291,7 @@ export default function DjPromotions() {
                     {sale.instructorUser.username ? ` · @${sale.instructorUser.username}` : ''}
                   </p>
                   <p className="text-[11px] text-gray-400 mt-0.5">{new Date(sale.createdAt).toLocaleDateString()}</p>
+                  {canApprove && (
                   <div className="mt-2 flex gap-2">
                     <button
                       disabled={workingPurchaseId === sale.id}
@@ -309,6 +308,7 @@ export default function DjPromotions() {
                       Rechazar
                     </button>
                   </div>
+                  )}
                 </div>
               ))
           )}

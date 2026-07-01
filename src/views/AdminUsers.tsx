@@ -50,7 +50,10 @@ type CreateUserForm = {
 }
 
 export default function AdminUsers() {
-  const isAdmin = useAuthStore((s) => s.isAdmin())
+  const hasPermission = useAuthStore((s) => s.hasPermission)
+  const canViewUsers = hasPermission('gen_users_list')
+  const canCreateUsers = hasPermission('gen_users_create')
+  const canEditUsers = hasPermission('gen_users_edit')
   const getHeaders = useAuthStore((s) => s.getHeaders)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
@@ -77,7 +80,7 @@ export default function AdminUsers() {
   }
 
   const fetchUsers = async () => {
-    if (!isAdmin) return
+    if (!canViewUsers) return
     setLoading(true)
     setError('')
     try {
@@ -104,7 +107,7 @@ export default function AdminUsers() {
 
   useEffect(() => {
     void fetchUsers()
-  }, [isAdmin])
+  }, [canViewUsers])
 
   const totals = useMemo(() => {
     const nonAdminUsers = users.filter((u) => u.role !== 'ADMINISTRADOR' && u.role !== 'ROOT')
@@ -280,7 +283,7 @@ export default function AdminUsers() {
     }
   }
 
-  if (!isAdmin) {
+  if (!canViewUsers) {
     return (
       <div className="px-4 py-8">
         <p className="text-sm theme-text-secondary">No tienes acceso a esta sección.</p>
@@ -296,17 +299,19 @@ export default function AdminUsers() {
             <h1 className="text-xl font-black">Administrar Usuarios</h1>
             <p className="text-sm theme-text-secondary mt-1">Alta, aprobación DJ y membresías</p>
           </div>
-          <button
-            onClick={() => {
-              setCreateErrors({})
-              setCreateServerError('')
-              setCreateOpen(true)
-            }}
-            className="btn-base btn-primary rounded-full px-3 py-2 text-xs font-bold inline-flex items-center gap-1"
-          >
-            <Icon name="group_add" className="text-base" />
-            Usuario
-          </button>
+          {canCreateUsers && (
+            <button
+              onClick={() => {
+                setCreateErrors({})
+                setCreateServerError('')
+                setCreateOpen(true)
+              }}
+              className="btn-base btn-primary rounded-full px-3 py-2 text-xs font-bold inline-flex items-center gap-1"
+            >
+              <Icon name="group_add" className="text-base" />
+              Usuario
+            </button>
+          )}
         </div>
         <div className="flex gap-2 mt-3 text-xs">
           <span className="px-2 py-1 rounded-lg theme-soft">Total de usuarios: {totals.total}</span>
@@ -417,6 +422,7 @@ export default function AdminUsers() {
                     className="theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
                   />
                 </div>
+                {canEditUsers && (
                 <div className="mt-3 flex flex-wrap gap-2">
                   {u.role === 'DJ' && (
                     <button
@@ -445,6 +451,7 @@ export default function AdminUsers() {
                     {u.subscriptionActive ? 'Marcar Inactiva' : 'Activar suscripción'}
                   </button>
                 </div>
+                )}
                 {!!u.paymentHistory?.length && (
                   <div className="mt-3 pt-2 border-t border-white/10">
                     <p className="text-xs font-bold uppercase tracking-wide theme-text-secondary mb-1">Histórico de pagos</p>
@@ -467,6 +474,7 @@ export default function AdminUsers() {
                           <p className="text-xs theme-text-secondary">
                             {new Date(request.paymentDate).toLocaleDateString()} · {request.bankName} · Ref: {request.referenceNo} · ${Number(request.amount).toFixed(2)}
                           </p>
+                          {canEditUsers && (
                           <div className="mt-2 flex gap-2">
                             <button
                               onClick={() => void reviewPaymentRequest(request.id, 'APPROVE')}
@@ -483,6 +491,7 @@ export default function AdminUsers() {
                               Rechazar
                             </button>
                           </div>
+                          )}
                         </div>
                       ))}
                     </div>

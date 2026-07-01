@@ -18,7 +18,9 @@ type AppVersionRow = {
 export default function AppVersions() {
   const user = useAuthStore((s) => s.user)
   const getHeaders = useAuthStore((s) => s.getHeaders)
-  const isRoot = String(user?.role || '') === 'ROOT'
+  const hasPermission = useAuthStore((s) => s.hasPermission)
+  const canView = hasPermission('gen_app_versions_view')
+  const canPublish = hasPermission('gen_app_versions_publish')
   const [rows, setRows] = useState<AppVersionRow[]>([])
   const [loading, setLoading] = useState(false)
   const [publishing, setPublishing] = useState(false)
@@ -32,7 +34,7 @@ export default function AppVersions() {
   }
 
   const fetchRows = useCallback(async () => {
-    if (!isRoot) return
+    if (!canView) return
     setLoading(true)
     try {
       const res = await fetch(getApiUrl('/auth/admin/app-version/list'), { headers: getHeaders() })
@@ -44,7 +46,7 @@ export default function AppVersions() {
     } finally {
       setLoading(false)
     }
-  }, [getHeaders, isRoot])
+  }, [getHeaders, canView])
 
   useEffect(() => {
     void fetchRows()
@@ -74,7 +76,7 @@ export default function AppVersions() {
     }
   }
 
-  if (!isRoot) {
+  if (!canView) {
     return (
       <div className="p-4">
         <div className="theme-surface rounded-2xl p-4 border border-white/10">
@@ -91,6 +93,7 @@ export default function AppVersions() {
         <h1 className="text-xl font-black">Versiones de App</h1>
         <p className="text-sm theme-text-secondary mt-1">Solo ROOT puede publicar y notificar versiones.</p>
 
+        {canPublish && (
         <div className="mt-4 rounded-xl border border-white/10 p-3 theme-soft">
           <p className="text-xs theme-text-secondary uppercase tracking-wide mb-2">Publicar nueva versión</p>
           <input
@@ -116,6 +119,7 @@ export default function AppVersions() {
             {publishing ? 'Publicando...' : 'Publicar y notificar'}
           </button>
         </div>
+        )}
 
         <div className="mt-4 flex items-center justify-between">
           <p className="text-xs theme-text-secondary">

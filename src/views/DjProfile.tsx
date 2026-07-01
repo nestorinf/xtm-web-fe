@@ -17,6 +17,23 @@ const Icon = ({ name, className = '' }: { name: string; className?: string }) =>
   <span className={`material-icons ${className}`}>{name}</span>
 )
 
+// El feed combinado de "compartidas" (shares + carpetas públicas + compras liberadas)
+// puede listar la misma carpeta más de una vez con un id distinto por fila
+// (share.id, "public_X", "promotion_purchase_X"). El id real de la carpeta
+// siempre viaja en `playlistId` cuando viene de ese feed — se usa para
+// deduplicar antes de ofrecerlas como opciones al crear una promoción.
+function dedupeFoldersByRealId<T extends { id: string; playlistId?: string }>(folders: T[]): T[] {
+  const seen = new Set<string>()
+  const result: T[] = []
+  for (const folder of folders) {
+    const realId = String(folder.playlistId ?? folder.id)
+    if (seen.has(realId)) continue
+    seen.add(realId)
+    result.push({ ...folder, id: realId })
+  }
+  return result
+}
+
 const PAGE_SIZE = 4
 
 type Tab = 'public' | 'private' | 'promotions' | 'purchased' | 'release'
@@ -67,16 +84,15 @@ export default function DjProfile() {
   // check por rol más abajo).
   const isPermActive = (name: string) => activePermissionNames.includes(name)
   const isAdminOrRoot = authUser?.role === 'ADMINISTRADOR' || authUser?.role === 'ROOT'
-  // Admin/Root pueden hacer todo lo que un DJ master, sin importar los
-  // permisos asignados (los permisos solo restringen a un DJ normal).
-  const canCreateCarpeta = isPermActive('create_folder') && (isAdminOrRoot || permissions.includes('create_folder'))
-  const canCreatePromotion = isPermActive('sold_track_promotion') && (isAdminOrRoot || permissions.includes('sold_track_promotion'))
-  const canSharePrivate = isPermActive('shared_private_folder') && (isAdminOrRoot || permissions.includes('shared_private_folder'))
-  const canCreateAlbum = isPermActive('create_album') && (isAdminOrRoot || permissions.includes('create_album'))
-  const isMasterDj = isAdminOrRoot || permissions.includes('dj_master_access')
-  // DJ viendo su propio perfil, o Admin/Root/master gestionando el de cualquier DJ:
-  // pueden ver y resolver compras pendientes de liberación.
-  const canSeeReleaseTab = isOwnProfile || isAdminOrRoot || isMasterDj
+  // Sin bypass por rol: Admin/Root necesitan el permiso explícito igual que un DJ.
+  const canCreateCarpeta = isPermActive('dj_folder_create') && permissions.includes('dj_folder_create')
+  const canCreatePromotion = isPermActive('dj_promotion_create') && permissions.includes('dj_promotion_create')
+  const canSharePrivate = isPermActive('dj_folder_share_private') && permissions.includes('dj_folder_share_private')
+  const canCreateAlbum = isPermActive('dj_album_create') && permissions.includes('dj_album_create')
+  const isMasterDj = permissions.includes('dj_master_access')
+  // DJ viendo su propio perfil, o quien tenga dj_master_access gestionando el
+  // de cualquier DJ: pueden ver y resolver compras pendientes de liberación.
+  const canSeeReleaseTab = isOwnProfile || isMasterDj
 
   const currentTrack = usePlayerStore((s) => s.currentTrack)
   const isExpanded = usePlayerStore((s) => s.isExpanded)
@@ -254,7 +270,7 @@ export default function DjProfile() {
     setAvatarVersion(0)
   }, [id])
 
-  const canEditAvatar = !isOwnProfile && !!djUser?.id && (isAdminOrRoot || isMasterDj)
+  const canEditAvatar = !isOwnProfile && !!djUser?.id && (permissions.includes('gen_users_edit') || isMasterDj)
 
   const handleAvatarPick = async (file: File | null) => {
     if (!file || !djUser?.id) return
@@ -375,51 +391,40 @@ export default function DjProfile() {
     }
   }
 
-  // Para el master, la promoción de una carpeta ajena queda con djUserId = dueño de
-  // la carpeta (no el creador), así que no aparece en myPromotions sino en
-  // masterPromotions (que ya incluye activePromotions de otros DJs).
-  const myPromotionByPlaylistId = useMemo(() => {
-    const map = new Map<string, TrackPromotionItem>()
-    masterPromotions.forEach((p) => {
-      const key = String(p.track?.djSoldPlaylistId || '').trim()
-      if (!key) return
-      const prev = map.get(key)
-      if (!prev) { map.set(key, p); return }
-      const prevTime = new Date(prev.updatedAt || prev.createdAt || 0).getTime()
-      const nextTime = new Date(p.updatedAt || p.createdAt || 0).getTime()
-      if (nextTime >= prevTime) map.set(key, p)
-    })
-    return map
-  }, [masterPromotions])
-
+  // "Crear promoción" siempre abre un formulario en blanco, aunque la carpeta ya
+  // tenga una promoción previa (activa o detenida) — decisión explícita: si se
+  // guarda, se crea una promoción nueva en vez de reutilizar/editar la anterior.
   const openPromotionForFolder = (folder: DjSoldPlaylist) => {
     setPromotionPickerOpen(false)
     setPromotionEditorErrors({})
-    const playlistId = String(folder.id).trim()
+    // Carpetas propias (DjSoldPlaylist) usan `id` como el id real de la carpeta.
+    // Carpetas de otros DJs (DjSharedPlaylist, vistas por master/admin) traen `id`
+    // del share/promotion-purchase (ej. "public_45") y el id real de la carpeta
+    // va en `playlistId` — hay que preferir ese campo cuando esté presente.
+    const playlistId = String((folder as any).playlistId ?? folder.id).trim()
     const djTrackId = String(folder.tracks[0]?.trackId || '').trim()
-    const existing = myPromotionByPlaylistId.get(playlistId)
     const today = new Date().toISOString().slice(0, 10)
     const isPublicFolder = !!folder.isPublic
     setPromotionEditor({
-      mode: existing ? 'edit' : 'create',
-      promotionId: existing?.id,
+      mode: 'create',
+      promotionId: undefined,
       djSoldPlaylistId: playlistId,
       djSoldTrackId: djTrackId || undefined,
       isPublicFolder,
-      title: existing?.title || '',
-      releaseDate: toDateInputValue(existing?.releaseDate) || today,
-      endDate: existing?.endDate ? toDateInputValue(existing.endDate) : '',
+      title: '',
+      releaseDate: today,
+      endDate: '',
       // Carpeta pública: se propaga a todos por defecto (la promoción es gratuita).
-      propagate: existing ? !!existing.propagate : isPublicFolder,
-      active: existing?.active !== false,
-      priceNow: isPublicFolder ? '0.00' : Number(existing?.priceNow || 0).toFixed(2),
-      currencyId: isPublicFolder ? '' : (existing?.currency?.id || ''),
+      propagate: isPublicFolder,
+      active: true,
+      priceNow: '0.00',
+      currencyId: '',
       coverFile: null,
-      coverPreview: existing?.coverUrl || folder.coverUrl || '',
-      originalTitle: existing?.title || '',
-      originalReleaseDate: toDateInputValue(existing?.releaseDate) || today,
-      originalEndDate: existing?.endDate ? toDateInputValue(existing.endDate) : '',
-      originalPriceNow: Number(existing?.priceNow || 0),
+      coverPreview: folder.coverUrl || '',
+      originalTitle: '',
+      originalReleaseDate: today,
+      originalEndDate: '',
+      originalPriceNow: 0,
     })
   }
 
@@ -490,16 +495,23 @@ export default function DjProfile() {
     }
   }
 
-  // Carpetas propias disponibles para promover (con o sin pistas)
+  // Carpetas disponibles para promover (con o sin pistas).
   const foldersForPromotion = useMemo(() => {
+    // Viendo el perfil de un DJ específico (incluye a Admin/Root, que nunca
+    // tienen isOwnProfile=true): solo las carpetas públicas y privadas de ESE DJ,
+    // deduplicadas (el feed combinado puede repetir la misma carpeta con ids distintos).
+    if (!isOwnProfile) {
+      return dedupeFoldersByRealId([...publicFolders, ...privateFolders]) as unknown as DjSoldPlaylist[]
+    }
     const own = djSoldPlaylists
     if (!isMasterDj) return own
-    // Master DJ: también ve carpetas de otros DJs (públicas y privadas compartidas)
-    const others = djSharedPlaylists.filter(
-      (pl) => String(pl.djUser.id) !== String(authUser?.id)
-    ) as unknown as DjSoldPlaylist[]
+    // Master DJ en su propio perfil: también ve carpetas de otros DJs (públicas y privadas).
+    const ownIds = new Set(own.map((f) => String(f.id)))
+    const others = dedupeFoldersByRealId(
+      djSharedPlaylists.filter((pl) => String(pl.djUser.id) !== String(authUser?.id))
+    ).filter((f) => !ownIds.has(String(f.id))) as unknown as DjSoldPlaylist[]
     return [...own, ...others]
-  }, [djSoldPlaylists, djSharedPlaylists, isMasterDj, authUser?.id])
+  }, [isOwnProfile, publicFolders, privateFolders, djSoldPlaylists, djSharedPlaylists, isMasterDj, authUser?.id])
 
   const openFolder = (folder: DjSharedPlaylist | DjSoldPlaylist) => {
     const isOwnFolder = djSoldPlaylists.some((pl) => String(pl.id) === String(folder.id))
@@ -602,7 +614,7 @@ export default function DjProfile() {
         </span>
       )
     }
-    if (authUser?.role === 'INSTRUCTOR') {
+    if (authUser?.role === 'INSTRUCTOR' && permissions.includes('gen_promotion_purchase')) {
       return (
         <button
           onClick={(e) => {
@@ -700,6 +712,7 @@ export default function DjProfile() {
                   {sale.instructorUser.username ? ` · @${sale.instructorUser.username}` : ''}
                 </p>
                 <p className="text-[11px] text-gray-400 mt-0.5">{new Date(sale.createdAt).toLocaleDateString()}</p>
+                {permissions.includes('dj_promotion_approve') && (
                 <div className="mt-2 flex gap-2">
                   <button
                     disabled={workingPurchaseId === sale.id}
@@ -716,6 +729,7 @@ export default function DjProfile() {
                     Rechazar
                   </button>
                 </div>
+                )}
               </div>
             ))}
           </div>

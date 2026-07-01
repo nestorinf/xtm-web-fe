@@ -56,8 +56,9 @@ export default function Home() {
   const isAdmin = authUser?.role === 'ADMINISTRADOR' || authUser?.role === 'ROOT'
   const isInstructor = authUser?.role === 'INSTRUCTOR'
   const permissions = authUser?.permissions ?? []
-  // Admin/Root ven el detalle completo de cualquier promoción, igual que un DJ master.
-  const isMasterDj = isAdmin || permissions.includes('dj_master_access') || permissions.includes('sold_track_promotion_master')
+  // Solo quien tiene dj_master_access explícito ve el detalle completo de
+  // cualquier promoción — ya no hay bypass automático por rol.
+  const isMasterDj = permissions.includes('dj_master_access')
   const isMyPromotionsView = isAdmin && activePromotions.length === 0
   const promotionsView = isMyPromotionsView ? myPromotions : activePromotions
   const activePromotion = promotionsView.length
@@ -119,6 +120,7 @@ export default function Home() {
   const renderPurchaseAction = (promotion: TrackPromotionItem) => {
     // Comprar es exclusivo del instructor; DJ/admin/root solo ven/gestionan, no compran.
     if (!isInstructor) return null
+    if (!permissions.includes('gen_promotion_purchase')) return null
     if (isMyPromotionsView) return null
     const status = promotion.purchase?.status
     if (status === 'RELEASED') {
@@ -697,9 +699,33 @@ export default function Home() {
               </div>
             )}
 
-            {!isMyPromotionsView && (
-              <div className="mt-3">{renderPurchaseAction(detailPromotion)}</div>
-            )}
+            {!isMyPromotionsView && (() => {
+              const average = detailPromotion.billingRate?.average || null
+              const convertedAmount = average ? detailPromotion.priceNow * average : null
+              return (
+                <div className="mt-3 rounded-xl theme-surface border border-white/10 p-3 space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs text-gray-400">Precio</span>
+                    <span className="text-sm font-semibold text-xtreme-green">
+                      ${Number(detailPromotion.priceNow || 0).toFixed(2)}
+                    </span>
+                  </div>
+                  {average && (
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs text-gray-400">Monto en Bs (tasa {average})</span>
+                      <span className="text-sm font-semibold">{convertedAmount?.toFixed(2)}</span>
+                    </div>
+                  )}
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs text-gray-400">Fecha de lanzamiento</span>
+                    <span className="text-sm font-semibold">
+                      {new Date(detailPromotion.releaseDate).toLocaleDateString()}
+                    </span>
+                  </div>
+                  <div className="pt-1.5">{renderPurchaseAction(detailPromotion)}</div>
+                </div>
+              )
+            })()}
 
             {!!(detailPromotion.tracks?.length || detailPromotion.track) && (
               <div className="mt-4 space-y-2">

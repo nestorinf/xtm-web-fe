@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { useLibraryStore, type BankAccountItem } from '../stores/libraryStore'
+import { useLibraryStore, type BankAccountItem, formatCurrencySelectorLabel } from '../stores/libraryStore'
+import { useAuthStore } from '../stores/authStore'
 
 const Icon = ({ name, className = '' }: { name: string; className?: string }) => (
   <span className={`material-icons ${className}`}>{name}</span>
@@ -13,6 +14,11 @@ type AccountForm = {
   companyName: string
   accountDocument: string
   active: boolean
+  isDigital: boolean
+  email: string
+  isForeign: boolean
+  providerName: string
+  currencyId: string
 }
 
 const ACCOUNT_TYPES = ['Corriente', 'Ahorro', 'Digital']
@@ -25,16 +31,26 @@ const EMPTY_FORM: AccountForm = {
   companyName: '',
   accountDocument: '',
   active: true,
+  isDigital: false,
+  email: '',
+  isForeign: false,
+  providerName: '',
+  currencyId: '',
 }
 
 export default function BankAccountsAdmin() {
   const navigate = useNavigate()
   const banks = useLibraryStore((s) => s.banks)
+  const currencies = useLibraryStore((s) => s.currencies)
   const bankAccounts = useLibraryStore((s) => s.bankAccounts)
   const fetchBanks = useLibraryStore((s) => s.fetchBanks)
+  const fetchCurrencies = useLibraryStore((s) => s.fetchCurrencies)
   const fetchBankAccounts = useLibraryStore((s) => s.fetchBankAccounts)
   const createBankAccount = useLibraryStore((s) => s.createBankAccount)
   const updateBankAccount = useLibraryStore((s) => s.updateBankAccount)
+  const hasPermission = useAuthStore((s) => s.hasPermission)
+  const canCreate = hasPermission('gen_bank_account_create')
+  const canEdit = hasPermission('gen_bank_account_edit')
 
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -51,11 +67,19 @@ export default function BankAccountsAdmin() {
     setTimeout(() => setToast(''), 2500)
   }
 
+  const isForeignDigital = form.isDigital && form.isForeign
+
+  useEffect(() => {
+    if (!isForeignDigital || form.currencyId) return
+    const usd = currencies.find((c) => c.iso4217 === 'USD')
+    if (usd) setForm((prev) => ({ ...prev, currencyId: usd.id }))
+  }, [isForeignDigital, form.currencyId, currencies])
+
   useEffect(() => {
     void (async () => {
       setLoading(true)
       try {
-        await Promise.all([fetchBanks(), fetchBankAccounts()])
+        await Promise.all([fetchBanks(), fetchCurrencies(), fetchBankAccounts()])
       } catch (e: any) {
         setError(e?.message || 'No se pudo cargar las cuentas bancarias')
       } finally {
@@ -73,6 +97,7 @@ export default function BankAccountsAdmin() {
   }
 
   const openEdit = (account: BankAccountItem) => {
+    if (!canEdit) return
     setEditing(account)
     setForm({
       bankId: account.bankId,
@@ -81,6 +106,11 @@ export default function BankAccountsAdmin() {
       companyName: account.companyName,
       accountDocument: account.accountDocument,
       active: account.active,
+      isDigital: account.isDigital,
+      email: account.email || '',
+      isForeign: account.isForeign,
+      providerName: account.providerName || '',
+      currencyId: account.currencyId || '',
     })
     setPhonePrefix(account.phone?.slice(0, 4) || PHONE_PREFIXES[0])
     setPhoneNumber(account.phone?.slice(4) || '')
@@ -90,22 +120,34 @@ export default function BankAccountsAdmin() {
 
   const handleSubmit = async () => {
     setFormError('')
-    if (!form.bankId) return setFormError('Selecciona un banco')
-    if (!form.accountType.trim()) return setFormError('El tipo de cuenta es requerido')
-    if (!form.accountNumber.trim()) return setFormError('El número de cuenta es requerido')
     if (!form.companyName.trim()) return setFormError('La razón social es requerida')
-    if (!form.accountDocument.trim()) return setFormError('El número de documento es requerido')
     if (phoneNumber.length !== 7) return setFormError('El número de teléfono debe tener 7 dígitos')
+    if (!isForeignDigital) {
+      if (!form.accountType.trim()) return setFormError('El tipo de cuenta es requerido')
+      if (!form.accountDocument.trim()) return setFormError('El número de documento es requerido')
+    }
+    if (form.isDigital) {
+      if (!form.providerName.trim()) return setFormError('El nombre de la cuenta (ej. Binance, Zelle) es requerido')
+      if (!isForeignDigital && !form.email.trim()) return setFormError('El email es requerido para una cuenta digital')
+    } else {
+      if (!form.bankId) return setFormError('Selecciona un banco')
+      if (!form.accountNumber.trim()) return setFormError('El número de cuenta es requerido')
+    }
     setSubmitting(true)
     try {
       const payload = {
-        bankId: form.bankId,
-        accountType: form.accountType.trim(),
-        accountNumber: form.accountNumber.trim(),
+        bankId: form.isDigital ? '' : form.bankId,
+        accountType: isForeignDigital ? 'Digital' : form.accountType.trim(),
+        accountNumber: form.isDigital ? '' : form.accountNumber.trim(),
         companyName: form.companyName.trim(),
-        accountDocument: form.accountDocument.trim(),
+        accountDocument: isForeignDigital ? '' : form.accountDocument.trim(),
         phone: phonePrefix + phoneNumber,
         active: form.active,
+        isDigital: form.isDigital,
+        email: form.isDigital && !isForeignDigital ? form.email.trim() : '',
+        isForeign: form.isForeign,
+        providerName: form.isDigital ? form.providerName.trim() : '',
+        currencyId: form.currencyId,
       }
       if (editing) {
         await updateBankAccount(editing.id, payload)
@@ -137,48 +179,115 @@ export default function BankAccountsAdmin() {
       </div>
 
       <div className="px-4 mt-4 space-y-4">
+        {(editing ? canEdit : canCreate) && (
         <div className="theme-surface border border-white/10 rounded-2xl p-4 space-y-2">
           <p className="text-sm font-bold">{editing ? 'Editar cuenta' : 'Nueva cuenta'}</p>
           {formError && <p className="text-xs text-red-400">{formError}</p>}
 
+          <div className="flex items-center gap-4 py-1">
+            <label className="flex items-center gap-1.5 text-sm">
+              <input
+                type="radio"
+                name="isForeign"
+                checked={!form.isForeign}
+                onChange={() => setForm((prev) => ({ ...prev, isForeign: false }))}
+              />
+              Nacional
+            </label>
+            <label className="flex items-center gap-1.5 text-sm">
+              <input
+                type="radio"
+                name="isForeign"
+                checked={form.isForeign}
+                onChange={() => setForm((prev) => ({ ...prev, isForeign: true }))}
+              />
+              Extranjera
+            </label>
+          </div>
+
+          <label className="flex items-center gap-2 py-1">
+            <input
+              type="checkbox"
+              checked={form.isDigital}
+              onChange={(e) => setForm((prev) => ({ ...prev, isDigital: e.target.checked }))}
+            />
+            <span className="text-sm">Cuenta digital (ej. Binance, sin banco ni número de cuenta)</span>
+          </label>
+
+          {form.isDigital ? (
+            <>
+              <input
+                className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
+                placeholder="Nombre de la cuenta (ej. Binance, Zelle)"
+                value={form.providerName}
+                onChange={(e) => setForm((prev) => ({ ...prev, providerName: e.target.value }))}
+              />
+              {!isForeignDigital && (
+                <input
+                  className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
+                  placeholder="Email"
+                  type="email"
+                  value={form.email}
+                  onChange={(e) => setForm((prev) => ({ ...prev, email: e.target.value }))}
+                />
+              )}
+            </>
+          ) : (
+            <>
+              <select
+                className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
+                value={form.bankId}
+                onChange={(e) => setForm((prev) => ({ ...prev, bankId: e.target.value }))}
+              >
+                <option value="">Selecciona un banco</option>
+                {banks.map((b) => (
+                  <option key={b.id} value={b.id}>{b.bankName} ({b.bankCode})</option>
+                ))}
+              </select>
+              <input
+                className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
+                placeholder="Número de cuenta"
+                value={form.accountNumber}
+                onChange={(e) => setForm((prev) => ({ ...prev, accountNumber: e.target.value }))}
+              />
+            </>
+          )}
+          {!isForeignDigital && (
+            <select
+              className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
+              value={form.accountType}
+              onChange={(e) => setForm((prev) => ({ ...prev, accountType: e.target.value }))}
+            >
+              <option value="">Selecciona tipo de cuenta</option>
+              {ACCOUNT_TYPES.map((type) => (
+                <option key={type} value={type}>{type}</option>
+              ))}
+            </select>
+          )}
           <select
             className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
-            value={form.bankId}
-            onChange={(e) => setForm((prev) => ({ ...prev, bankId: e.target.value }))}
+            value={form.currencyId}
+            onChange={(e) => setForm((prev) => ({ ...prev, currencyId: e.target.value }))}
           >
-            <option value="">Selecciona un banco</option>
-            {banks.map((b) => (
-              <option key={b.id} value={b.id}>{b.bankName}</option>
+            <option value="">Selecciona la moneda</option>
+            {currencies.map((c) => (
+              <option key={c.id} value={c.id}>{isForeignDigital ? c.iso4217 : formatCurrencySelectorLabel(c)}</option>
             ))}
           </select>
-          <select
-            className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
-            value={form.accountType}
-            onChange={(e) => setForm((prev) => ({ ...prev, accountType: e.target.value }))}
-          >
-            <option value="">Selecciona tipo de cuenta</option>
-            {ACCOUNT_TYPES.map((type) => (
-              <option key={type} value={type}>{type}</option>
-            ))}
-          </select>
-          <input
-            className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
-            placeholder="Número de cuenta"
-            value={form.accountNumber}
-            onChange={(e) => setForm((prev) => ({ ...prev, accountNumber: e.target.value }))}
-          />
           <input
             className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
             placeholder="Razón social"
             value={form.companyName}
             onChange={(e) => setForm((prev) => ({ ...prev, companyName: e.target.value }))}
           />
-          <input
-            className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
-            placeholder="Número de documento"
-            value={form.accountDocument}
-            onChange={(e) => setForm((prev) => ({ ...prev, accountDocument: e.target.value }))}
-          />
+          {!isForeignDigital && (
+            <input
+              className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
+              placeholder="Número de documento"
+              value={form.accountDocument}
+              onChange={(e) => setForm((prev) => ({ ...prev, accountDocument: e.target.value }))}
+            />
+          )}
           <div className="flex items-center gap-2">
             <select
               value={phonePrefix}
@@ -228,6 +337,7 @@ export default function BankAccountsAdmin() {
             </button>
           </div>
         </div>
+        )}
 
         {error && <p className="text-sm text-red-300">{error}</p>}
         {loading && (
@@ -246,11 +356,14 @@ export default function BankAccountsAdmin() {
             <button
               key={account.id}
               onClick={() => openEdit(account)}
-              className={`w-full text-left theme-surface rounded-2xl p-3 border flex items-center justify-between gap-3 ${editing?.id === account.id ? 'border-xtreme-green/50' : 'border-white/10'}`}
+              disabled={!canEdit}
+              className={`w-full text-left theme-surface rounded-2xl p-3 border flex items-center justify-between gap-3 disabled:opacity-60 ${editing?.id === account.id ? 'border-xtreme-green/50' : 'border-white/10'}`}
             >
               <div className="min-w-0">
                 <p className="font-bold flex items-center gap-2">
-                  {account.bank?.bankName || 'Banco'}
+                  {account.isDigital
+                    ? (account.providerName || 'Cuenta digital')
+                    : `${account.bank?.bankName || 'Banco'}${account.bank?.bankCode ? ` (${account.bank.bankCode})` : ''}`}
                   {account.active ? (
                     <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 border border-emerald-400/30 text-emerald-300">
                       Activa
@@ -260,10 +373,18 @@ export default function BankAccountsAdmin() {
                       Inactiva
                     </span>
                   )}
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-white/10 border border-white/15 text-gray-300">
+                    {account.isForeign ? 'Extranjera' : 'Nacional'}
+                  </span>
                 </p>
-                <p className="text-xs theme-text-secondary">{account.accountType} · {account.accountNumber}</p>
+                <p className="text-xs theme-text-secondary">
+                  {account.isDigital ? `${account.accountType} · ${account.email}` : `${account.accountType} · ${account.accountNumber}`}
+                </p>
                 <p className="text-xs theme-text-secondary">{account.companyName} · {account.accountDocument}</p>
                 <p className="text-xs theme-text-secondary">{account.phone?.slice(0, 4)}-{account.phone?.slice(4)}</p>
+                {account.currency && (
+                  <p className="text-xs theme-text-secondary">Moneda: {account.currency.iso4217}</p>
+                )}
               </div>
               <Icon name="chevron_right" className="text-xl theme-text-secondary shrink-0" />
             </button>

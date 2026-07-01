@@ -17,6 +17,11 @@ export default function Login() {
   const [mfaChallenge, setMfaChallenge] = useState<{ id: string; expiresAt?: string } | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
+  const [sessionConflict, setSessionConflict] = useState<{
+    userAgent?: string | null
+    ipAddress?: string | null
+    lastSeenAt?: string
+  } | null>(null)
   const login = useAuthStore(s => s.login)
   const verifyLoginMfa = useAuthStore(s => s.verifyLoginMfa)
   const fetchLibrary = useLibraryStore(s => s.fetchLibrary)
@@ -41,6 +46,10 @@ export default function Login() {
     setError('')
     try {
       const result = await login(normalizedEmail, password)
+      if ('sessionConflict' in result) {
+        setSessionConflict(result.deviceInfo)
+        return
+      }
       if ('mfaRequired' in result) {
         if (!result.challengeId) throw new Error('No se pudo iniciar la validación MFA')
         setMfaChallenge({ id: result.challengeId, expiresAt: result.expiresAt })
@@ -50,6 +59,31 @@ export default function Login() {
       await fetchLibrary()
       if (result.mustChangePassword) navigate('/change-password')
       else navigate('/')
+    } catch (err: any) {
+      setError(err.message)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const handleForceLogin = async () => {
+    const normalizedEmail = email.trim().toLowerCase()
+    setLoading(true)
+    setError('')
+    try {
+      const result = await login(normalizedEmail, password, true)
+      if ('mfaRequired' in result) {
+        if (!result.challengeId) throw new Error('No se pudo iniciar la validación MFA')
+        setMfaChallenge({ id: result.challengeId, expiresAt: result.expiresAt })
+        setSessionConflict(null)
+        setMfaCode('')
+        return
+      }
+      if ('mustChangePassword' in result) {
+        await fetchLibrary()
+        if (result.mustChangePassword) navigate('/change-password')
+        else navigate('/')
+      }
     } catch (err: any) {
       setError(err.message)
     } finally {
@@ -101,9 +135,68 @@ export default function Login() {
 
       {/* Card */}
       <div className="w-full max-w-sm rounded-3xl p-7 relative z-10 fade-in-up liquid-glass-strong">
-        <h2 className="text-xl font-bold mb-6">{mfaChallenge ? 'Verificación MFA' : 'Iniciar sesión'}</h2>
+        <h2 className="text-xl font-bold mb-6">
+          {sessionConflict ? 'Sesión activa detectada' : mfaChallenge ? 'Verificación MFA' : 'Iniciar sesión'}
+        </h2>
 
-        {mfaChallenge ? (
+        {sessionConflict ? (
+          <div className="space-y-4">
+            <p className="text-sm theme-text-muted">
+              Ya tienes una sesión activa en otro dispositivo. Si continúas, esa sesión se cerrará automáticamente.
+            </p>
+
+            <div className="rounded-xl theme-surface border border-white/10 p-3 space-y-2 text-sm">
+              {sessionConflict.userAgent && (
+                <div className="flex gap-2">
+                  <Icon name="devices" className="text-base theme-text-muted shrink-0 mt-0.5" />
+                  <span className="break-all theme-text-muted">{sessionConflict.userAgent.slice(0, 80)}</span>
+                </div>
+              )}
+              {sessionConflict.ipAddress && (
+                <div className="flex gap-2">
+                  <Icon name="location_on" className="text-base theme-text-muted shrink-0 mt-0.5" />
+                  <span className="theme-text-muted">{sessionConflict.ipAddress}</span>
+                </div>
+              )}
+              {sessionConflict.lastSeenAt && (
+                <div className="flex gap-2">
+                  <Icon name="schedule" className="text-base theme-text-muted shrink-0 mt-0.5" />
+                  <span className="theme-text-muted">
+                    {new Date(sessionConflict.lastSeenAt).toLocaleString('es-VE', {
+                      day: '2-digit', month: 'short', year: 'numeric',
+                      hour: '2-digit', minute: '2-digit',
+                    })}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {error && <p className="text-red-400 text-sm">{error}</p>}
+
+            <button
+              type="button"
+              onClick={handleForceLogin}
+              disabled={loading}
+              className="w-full btn-base btn-primary py-3.5 rounded-xl flex items-center justify-center space-x-2 disabled:opacity-50 transition-opacity shadow-[0_10px_20px_rgba(164,212,108,0.28)]"
+            >
+              {loading ? (
+                <div className="flex items-center gap-2">
+                  <div className="w-5 h-5 border-2 border-black border-t-transparent rounded-full animate-spin" />
+                  <span className="text-sm">Cerrando sesión anterior...</span>
+                </div>
+              ) : (
+                <span>Cerrar sesión anterior y continuar</span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => { setSessionConflict(null); setError('') }}
+              className="w-full text-xs theme-text-muted hover:text-xtreme-green transition-colors"
+            >
+              Cancelar
+            </button>
+          </div>
+        ) : mfaChallenge ? (
           <form onSubmit={handleMfaSubmit} className="space-y-4">
             <p className="text-sm theme-text-muted">
               Ingresa el código de Google Authenticator para completar el inicio de sesión.

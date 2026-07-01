@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useLibraryStore, type BankItem } from '../stores/libraryStore'
+import { useAuthStore } from '../stores/authStore'
 
 const Icon = ({ name, className = '' }: { name: string; className?: string }) => (
   <span className={`material-icons ${className}`}>{name}</span>
@@ -8,10 +9,11 @@ const Icon = ({ name, className = '' }: { name: string; className?: string }) =>
 
 type BankForm = {
   bankName: string
+  bankCode: string
   active: boolean
 }
 
-const EMPTY_FORM: BankForm = { bankName: '', active: true }
+const EMPTY_FORM: BankForm = { bankName: '', bankCode: '', active: true }
 
 export default function BanksAdmin() {
   const navigate = useNavigate()
@@ -19,6 +21,9 @@ export default function BanksAdmin() {
   const fetchBanks = useLibraryStore((s) => s.fetchBanks)
   const createBank = useLibraryStore((s) => s.createBank)
   const updateBank = useLibraryStore((s) => s.updateBank)
+  const hasPermission = useAuthStore((s) => s.hasPermission)
+  const canCreate = hasPermission('gen_bank_create')
+  const canEdit = hasPermission('gen_bank_edit')
 
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -53,8 +58,9 @@ export default function BanksAdmin() {
   }
 
   const openEdit = (bank: BankItem) => {
+    if (!canEdit) return
     setEditing(bank)
-    setForm({ bankName: bank.bankName, active: bank.active })
+    setForm({ bankName: bank.bankName, bankCode: bank.bankCode, active: bank.active })
     setFormError('')
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }
@@ -62,9 +68,10 @@ export default function BanksAdmin() {
   const handleSubmit = async () => {
     setFormError('')
     if (!form.bankName.trim()) return setFormError('El nombre del banco es requerido')
+    if (!form.bankCode.trim()) return setFormError('El código del banco es requerido')
     setSubmitting(true)
     try {
-      const payload = { bankName: form.bankName.trim(), active: form.active }
+      const payload = { bankName: form.bankName.trim(), bankCode: form.bankCode.trim(), active: form.active }
       if (editing) {
         await updateBank(editing.id, payload)
         showToast('Banco actualizado')
@@ -95,6 +102,7 @@ export default function BanksAdmin() {
       </div>
 
       <div className="px-4 mt-4 space-y-4">
+        {(editing ? canEdit : canCreate) && (
         <div className="theme-surface border border-white/10 rounded-2xl p-4 space-y-2">
           <p className="text-sm font-bold">{editing ? 'Editar banco' : 'Nuevo banco'}</p>
           {formError && <p className="text-xs text-red-400">{formError}</p>}
@@ -104,6 +112,12 @@ export default function BanksAdmin() {
             placeholder="Nombre del banco"
             value={form.bankName}
             onChange={(e) => setForm((prev) => ({ ...prev, bankName: e.target.value }))}
+          />
+          <input
+            className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
+            placeholder="Código del banco"
+            value={form.bankCode}
+            onChange={(e) => setForm((prev) => ({ ...prev, bankCode: e.target.value }))}
           />
           <label className="flex items-center gap-2 py-1">
             <input
@@ -132,6 +146,7 @@ export default function BanksAdmin() {
             </button>
           </div>
         </div>
+        )}
 
         {error && <p className="text-sm text-red-300">{error}</p>}
         {loading && (
@@ -151,8 +166,10 @@ export default function BanksAdmin() {
               key={bank.id}
               type="button"
               onClick={() => openEdit(bank)}
-              className={`w-full text-left theme-surface rounded-2xl p-3 border flex items-center justify-between gap-3 ${editing?.id === bank.id ? 'border-xtreme-green/50' : 'border-white/10'}`}
+              disabled={!canEdit}
+              className={`w-full text-left theme-surface rounded-2xl p-3 border flex items-center justify-between gap-3 disabled:opacity-60 ${editing?.id === bank.id ? 'border-xtreme-green/50' : 'border-white/10'}`}
             >
+              <div className="min-w-0">
               <p className="font-bold flex items-center gap-2">
                 {bank.bankName}
                 {bank.active ? (
@@ -165,6 +182,8 @@ export default function BanksAdmin() {
                   </span>
                 )}
               </p>
+              <p className="text-xs theme-text-secondary">Código: {bank.bankCode}</p>
+              </div>
               <Icon name="chevron_right" className="text-xl theme-text-secondary shrink-0" />
             </button>
           ))}

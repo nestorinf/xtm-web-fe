@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useLibraryStore, formatCurrencySelectorLabel, type CurrencyItem } from '../stores/libraryStore'
+import { useAuthStore } from '../stores/authStore'
 
 const Icon = ({ name, className = '' }: { name: string; className?: string }) => (
   <span className={`material-icons ${className}`}>{name}</span>
@@ -21,6 +22,9 @@ export default function CurrenciesAdmin() {
   const fetchCurrencies = useLibraryStore((s) => s.fetchCurrencies)
   const createCurrency = useLibraryStore((s) => s.createCurrency)
   const updateCurrency = useLibraryStore((s) => s.updateCurrency)
+  const hasPermission = useAuthStore((s) => s.hasPermission)
+  const canCreate = hasPermission('gen_currency_create')
+  const canEdit = hasPermission('gen_currency_edit')
 
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -55,6 +59,7 @@ export default function CurrenciesAdmin() {
   }
 
   const openEdit = (currency: CurrencyItem) => {
+    if (!canEdit) return
     setEditing(currency)
     setForm({
       currency: currency.currency,
@@ -109,6 +114,7 @@ export default function CurrenciesAdmin() {
       </div>
 
       <div className="px-4 mt-4 space-y-4">
+        {(editing ? canEdit : canCreate) && (
         <div className="theme-surface border border-white/10 rounded-2xl p-4 space-y-2">
           <p className="text-sm font-bold">{editing ? 'Editar moneda' : 'Nueva moneda'}</p>
           {formError && <p className="text-xs text-red-400">{formError}</p>}
@@ -163,6 +169,7 @@ export default function CurrenciesAdmin() {
             </button>
           </div>
         </div>
+        )}
 
         {error && <p className="text-sm text-red-300">{error}</p>}
         {loading && (
@@ -182,7 +189,8 @@ export default function CurrenciesAdmin() {
               key={currency.id}
               type="button"
               onClick={() => openEdit(currency)}
-              className={`w-full text-left theme-surface rounded-2xl p-3 border flex items-center justify-between gap-3 ${editing?.id === currency.id ? 'border-xtreme-green/50' : 'border-white/10'}`}
+              disabled={!canEdit}
+              className={`w-full text-left theme-surface rounded-2xl p-3 border flex items-center justify-between gap-3 disabled:opacity-60 ${editing?.id === currency.id ? 'border-xtreme-green/50' : 'border-white/10'}`}
             >
               <div className="min-w-0">
                 <p className="font-bold flex items-center gap-2">

@@ -10,7 +10,6 @@ interface AuthUser {
   username?: string | null
   avatarUrl?: string | null
   role: 'ROOT' | 'ADMINISTRADOR' | 'INSTRUCTOR' | 'DJ'
-  scopes: string[]
   permissions?: string[]
   mustChangePassword: boolean
   djApproved?: boolean
@@ -107,13 +106,11 @@ const patchUserFromToken = (token: string | null, user: AuthUser | null): AuthUs
   const payload = decodeJwtPayload(token)
   if (!payload) return user
   const role = payload.role as AuthRole | undefined
-  const scopes = Array.isArray(payload.scopes) ? payload.scopes as string[] : undefined
   const permissions = Array.isArray(payload.permissions) ? payload.permissions as string[] : undefined
   if (!user.role && !role) return user
   return {
     ...user,
     role: (user.role || role) as AuthRole,
-    scopes: user.scopes?.length ? user.scopes : scopes || [],
     permissions: permissions ?? user.permissions ?? [],
   }
 }
@@ -128,7 +125,7 @@ interface AuthState {
   isAuthenticated: boolean
   hasHydrated: boolean
   setHasHydrated: (value: boolean) => void
-  login: (email: string, password: string) => Promise<{ mustChangePassword: boolean } | { mfaRequired: true; challengeId: string; expiresAt: string }>
+  login: (email: string, password: string, forceLogin?: boolean) => Promise<{ mustChangePassword: boolean } | { mfaRequired: true; challengeId: string; expiresAt: string } | { sessionConflict: true; deviceInfo: { userAgent?: string | null; ipAddress?: string | null; lastSeenAt?: string } }>
   verifyLoginMfa: (challengeId: string, code: string) => Promise<{ mustChangePassword: boolean }>
   register: (data: { name: string; lastName: string; email: string; cedula: string; password: string; requestedRole: 'INSTRUCTOR' | 'DJ' }) => Promise<void>
   changePassword: (currentPassword: string, newPassword: string, confirmPassword?: string, mfaCode?: string, username?: string) => Promise<void>
@@ -157,7 +154,7 @@ interface AuthState {
   updateSocialNetwork: (redSocial: string, username: string) => Promise<void>
   logout: () => Promise<void>
   getHeaders: () => Record<string, string>
-  hasScope: (scope: string) => boolean
+  hasPermission: (name: string) => boolean
   isAdmin: () => boolean
   canUseDjMix: () => boolean
 }
@@ -177,10 +174,9 @@ export const useAuthStore = create<AuthState>()(
         const token = get().token
         return token ? { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' } : { 'Content-Type': 'application/json' }
       },
-      hasScope: (scope) => {
+      hasPermission: (name) => {
         const user = get().user
-        if (!user) return false
-        return user.scopes.includes('*') || user.scopes.includes(scope)
+        return Array.isArray(user?.permissions) && user!.permissions!.includes(name)
       },
       isAdmin: () => ['ADMINISTRADOR', 'ROOT'].includes(String(get().user?.role || '')),
       canUseDjMix: () => String(get().user?.role || '') === 'ROOT',
@@ -244,15 +240,25 @@ export const useAuthStore = create<AuthState>()(
         })
       },
 
-      login: async (email, password) => {
+      login: async (email, password, forceLogin) => {
         const res = await fetch(getAuthApiUrl('/auth/login'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email, password }),
+          body: JSON.stringify({ email, password, ...(forceLogin ? { forceLogin: true } : {}) }),
           credentials: 'include',
         })
         const data = await res.json()
         if (!res.ok) throw new Error(data.error || 'Error al iniciar sesión')
+        if (data?.sessionConflict) {
+          return {
+            sessionConflict: true,
+            deviceInfo: {
+              userAgent: data.deviceInfo?.userAgent ?? null,
+              ipAddress: data.deviceInfo?.ipAddress ?? null,
+              lastSeenAt: data.deviceInfo?.lastSeenAt,
+            },
+          }
+        }
         if (data?.mfaRequired) {
           return {
             mfaRequired: true,

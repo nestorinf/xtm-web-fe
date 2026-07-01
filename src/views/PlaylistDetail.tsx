@@ -1,6 +1,7 @@
 import { useParams, useNavigate } from 'react-router-dom'
 import { useEffect, useState } from 'react'
 import { useLibraryStore } from '../stores/libraryStore'
+import { useAuthStore } from '../stores/authStore'
 import { usePlayerStore } from '../stores/playerStore'
 import type { Track } from '../stores/libraryStore'
 import { downloadManyTracksOffline, downloadTrackOffline } from '../utils/download'
@@ -39,6 +40,8 @@ export default function PlaylistDetail() {
   const playlists = useLibraryStore(s => s.playlists)
   const toggleLike = useLibraryStore(s => s.toggleLike)
   const isLiked = useLibraryStore(s => s.isLiked)
+  const hasPermission = useAuthStore(s => s.hasPermission)
+  const canLike = hasPermission('gen_track_like')
   const deletePlaylist = useLibraryStore(s => s.deletePlaylist)
   const setPlaylistVisibility = useLibraryStore(s => s.setPlaylistVisibility)
 
@@ -262,11 +265,13 @@ export default function PlaylistDetail() {
                   </p>
                   <p className="text-xs text-gray-400 truncate">{song.channel || 'Sin canal'} · {formatTrackMeta(song)}</p>
                 </div>
+                {canLike && (
                 <button onClick={e => { e.stopPropagation(); toggleLike(song) }}
                   className="px-2 transition-colors">
                   <Icon name={isLiked(song.id) ? 'favorite' : 'favorite_border'}
                     className={`text-lg ${isLiked(song.id) ? 'text-xtreme-green' : 'text-gray-500 hover:text-white'}`} />
                 </button>
+                )}
                 <button
                   onClick={e => { e.stopPropagation(); setBpmTrack(song) }}
                   className="pl-1 pr-2 text-gray-400 hover:text-white transition-colors"

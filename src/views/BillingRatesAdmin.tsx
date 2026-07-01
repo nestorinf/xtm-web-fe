@@ -1,6 +1,10 @@
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
+import DatePicker from 'react-datepicker'
+import 'react-datepicker/dist/react-datepicker.css'
 import { useLibraryStore, formatCurrencySelectorLabel, type BillingRateItem } from '../stores/libraryStore'
+import { parseDateInputValue, formatDateInputValue } from '../utils/promotionHelpers'
+import { useAuthStore } from '../stores/authStore'
 
 const Icon = ({ name, className = '' }: { name: string; className?: string }) => (
   <span className={`material-icons ${className}`}>{name}</span>
@@ -24,6 +28,9 @@ export default function BillingRatesAdmin() {
   const previewBillingRate = useLibraryStore((s) => s.previewBillingRate)
   const createBillingRate = useLibraryStore((s) => s.createBillingRate)
   const updateBillingRate = useLibraryStore((s) => s.updateBillingRate)
+  const hasPermission = useAuthStore((s) => s.hasPermission)
+  const canCreate = hasPermission('gen_billing_rate_create')
+  const canEdit = hasPermission('gen_billing_rate_edit')
 
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -61,6 +68,7 @@ export default function BillingRatesAdmin() {
   }
 
   const openEdit = (rate: BillingRateItem) => {
+    if (!canEdit) return
     setEditing(rate)
     setForm({
       currencyId: rate.currency?.id || '',
@@ -143,6 +151,7 @@ export default function BillingRatesAdmin() {
       </div>
 
       <div className="px-4 mt-4 space-y-4">
+        {(editing ? canEdit : canCreate) && (
         <div className="theme-surface border border-white/10 rounded-2xl p-4 space-y-2">
           <p className="text-sm font-bold">{editing ? 'Editar tasa' : 'Nueva tasa'}</p>
           {formError && <p className="text-xs text-red-400">{formError}</p>}
@@ -176,11 +185,19 @@ export default function BillingRatesAdmin() {
             value={form.average}
             onChange={(e) => setForm((prev) => ({ ...prev, average: e.target.value }))}
           />
-          <input
-            type="date"
+          <DatePicker
+            selected={parseDateInputValue(form.dateRate)}
+            onChange={(date) => setForm((prev) => ({ ...prev, dateRate: formatDateInputValue(date as Date | null) }))}
+            dateFormat="yyyy-MM-dd"
+            placeholderText="Fecha de la tasa"
+            showMonthDropdown
+            showYearDropdown
+            dropdownMode="select"
             className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
-            value={form.dateRate}
-            onChange={(e) => setForm((prev) => ({ ...prev, dateRate: e.target.value }))}
+            calendarClassName="xtm-datepicker theme-surface border border-white/10"
+            popperClassName="z-[290]"
+            autoComplete="off"
+            wrapperClassName="w-full"
           />
           <label className="flex items-center gap-2 py-1">
             <input
@@ -214,6 +231,7 @@ export default function BillingRatesAdmin() {
             </button>
           </div>
         </div>
+        )}
 
         {error && <p className="text-sm text-red-300">{error}</p>}
         {loading && (
@@ -233,7 +251,8 @@ export default function BillingRatesAdmin() {
               key={rate.id}
               type="button"
               onClick={() => openEdit(rate)}
-              className={`w-full text-left theme-surface rounded-2xl p-3 border flex items-center justify-between gap-3 ${editing?.id === rate.id ? 'border-xtreme-green/50' : 'border-white/10'}`}
+              disabled={!canEdit}
+              className={`w-full text-left theme-surface rounded-2xl p-3 border flex items-center justify-between gap-3 disabled:opacity-60 ${editing?.id === rate.id ? 'border-xtreme-green/50' : 'border-white/10'}`}
             >
               <div className="min-w-0">
                 <p className="font-bold flex items-center gap-2">

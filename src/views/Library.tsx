@@ -322,6 +322,17 @@ export default function Library() {
   const sharedPlaylists = useLibraryStore((s) => s.sharedPlaylists)
   const toggleLike = useLibraryStore((s) => s.toggleLike)
   const isLiked = useLibraryStore((s) => s.isLiked)
+  const hasPermission = useAuthStore((s) => s.hasPermission)
+  const canLike = hasPermission('gen_track_like')
+  const canCreatePlaylist = hasPermission('gen_playlist_create')
+  const canEditPlaylist = hasPermission('gen_playlist_edit')
+  const canDeletePlaylist = hasPermission('gen_playlist_delete')
+  const canPinPlaylist = hasPermission('gen_playlist_pin')
+  const canChangePlaylistVisibility = hasPermission('gen_playlist_visibility')
+  const canEditBpm = hasPermission('gen_bpm_edit')
+  const canCustomLibrary = hasPermission('user_library_custom')
+  const canShare = hasPermission('gen_playlist_share')
+  const canUpload = hasPermission('gen_track_upload')
   const deletePlaylist = useLibraryStore((s) => s.deletePlaylist)
   const addLocalTrackToPlaylist = useLibraryStore((s) => s.addLocalTrackToPlaylist)
   const removeLocalTrackFromPlaylist = useLibraryStore((s) => s.removeLocalTrackFromPlaylist)
@@ -523,14 +534,15 @@ export default function Library() {
   const isDj = authUser?.role === 'DJ'
   const isInstructor = authUser?.role === 'INSTRUCTOR'
   const permissions = authUser?.permissions ?? []
-  const canViewDjSold = isDj || isAdmin
-  const canManageDjSold = isDj || isAdmin
-  // edit_folder/delete_folder solo aplican al rol DJ (admin/root siempre pueden);
-  // un DJ los tiene si se los asignaron por rol o por usuario.
-  const canEditFolder = isAdmin || (isDj && permissions.includes('edit_folder'))
-  const canDeleteFolder = isAdmin || (isDj && permissions.includes('delete_folder'))
+  // Sin bypass por rol: el acceso a estas acciones depende del permiso explícito,
+  // que ya viene asignado por defecto a DJ (y a Admin/Root solo si se les otorga).
+  const canViewDjSold = permissions.includes('dj_promotion_manage')
+  const canManageDjSold = permissions.includes('dj_promotion_manage')
+  const canEditFolder = permissions.includes('dj_folder_edit')
+  const canDeleteFolder = permissions.includes('dj_folder_delete')
   const canViewDjShared = authUser?.role === 'INSTRUCTOR' || isAdmin || isDj
-  const canManagePromotions = isDj || isAdmin
+  const canManagePromotions = permissions.includes('dj_promotion_manage')
+  const canSharePromotion = permissions.includes('dj_promotion_share')
   const hideUploadsAndMixes = ['ADMINISTRADOR', 'INSTRUCTOR', 'DJ'].includes(String(authUser?.role || ''))
   const canViewUploadsAndMixes = !hideUploadsAndMixes
 
@@ -939,7 +951,7 @@ export default function Library() {
   }
 
   const canEditCollectionTitle = !!activeCollection && (
-    activeCollection.kind === 'playlist' ||
+    (activeCollection.kind === 'playlist' && canEditPlaylist) ||
     (activeCollection.kind === 'shared' && activeCollection.id.startsWith('dj_sold_') && canEditFolder)
   )
 
@@ -1143,24 +1155,26 @@ export default function Library() {
       showToast('La pista debe estar sincronizada para promocionar')
       return
     }
-    const existing = myPromotionByPlaylistId.get(normalizedPlaylistId)
+    // "Promocionar" siempre abre un formulario en blanco, aunque la pista ya tenga
+    // una promoción previa (activa o detenida) — mismo criterio que en DjProfile.tsx.
+    const today = new Date().toISOString().slice(0, 10)
     setPromotionEditor({
-      mode: existing ? 'edit' : 'create',
-      promotionId: existing?.id,
+      mode: 'create',
+      promotionId: undefined,
       djSoldTrackId: djTrackId,
       djSoldPlaylistId: normalizedPlaylistId,
-      title: existing?.title || '',
-      releaseDate: toDateInputValue(existing?.releaseDate) || new Date().toISOString().slice(0, 10),
-      endDate: existing?.endDate ? toDateInputValue(existing.endDate) : '',
-      propagate: !!existing?.propagate,
-      active: existing?.active !== false,
-      priceNow: Number(existing?.priceNow || 0).toFixed(2),
+      title: '',
+      releaseDate: today,
+      endDate: '',
+      propagate: false,
+      active: true,
+      priceNow: '0.00',
       coverFile: null,
-      coverPreview: existing?.coverUrl || tracks[0]?.thumbnail || '',
-      originalTitle: existing?.title || '',
-      originalReleaseDate: toDateInputValue(existing?.releaseDate) || new Date().toISOString().slice(0, 10),
-      originalEndDate: existing?.endDate ? toDateInputValue(existing.endDate) : '',
-      originalPriceNow: Number(existing?.priceNow || 0),
+      coverPreview: tracks[0]?.thumbnail || '',
+      originalTitle: '',
+      originalReleaseDate: today,
+      originalEndDate: '',
+      originalPriceNow: 0,
     })
     setOpenActionsMenuId(null)
   }
@@ -1829,10 +1843,10 @@ export default function Library() {
       if (collection.kind === 'liked') {
         await reorderLikedSongs(ids)
       } else if (collection.kind === 'playlist' && collection.sourceId) {
-        // El backend no conoce las canciones locales: se excluyen del orden que
-        // se persiste ahí, pero siguen reordenándose visualmente en el cliente.
-        const remoteIds = orderedTracks.filter((t) => !t.isLocalOnly).map((t) => getTrackPersistKey(collection.kind, t))
-        await reorderPlaylistTracks(collection.sourceId, remoteIds)
+        // ids incluye locales + remotas en el orden visual completo; el store
+        // filtra las remotas para el backend y persiste el orden completo aparte
+        // para que una canción local mantenga su posición real entre las demás.
+        await reorderPlaylistTracks(collection.sourceId, ids)
       } else if (collection.kind === 'uploaded' && collection.sourceId) {
         await reorderUploadedTracks(collection.sourceId, ids)
       } else if (collection.kind === 'mix' && collection.sourceId) {
@@ -1948,12 +1962,16 @@ export default function Library() {
 
     try {
       if (activeCollection.kind === 'liked') {
+        if (!canLike) return
         await toggleLike(song)
       } else if (activeCollection.kind === 'playlist' && sourceId && song.isLocalOnly) {
+        if (!canEditPlaylist) return
         await removeLocalTrackFromPlaylist(sourceId, removeTrackId)
       } else if (activeCollection.kind === 'playlist' && sourceId) {
+        if (!canEditPlaylist) return
         await removeFromPlaylist(sourceId, removeTrackId)
       } else if (activeCollection.kind === 'uploaded' && sourceId) {
+        if (!canUpload) return
         await handleDeleteUploadedTrack(sourceId, removeTrackId)
       } else if (activeCollection.kind === 'shared' && activeCollection.id.startsWith('dj_sold_') && sourceId) {
         await handleDeleteDjSoldTrack(sourceId, removeTrackId)
@@ -2308,13 +2326,13 @@ export default function Library() {
   ) : null
 
   useEffect(() => {
-    if (!isAdmin || !showUpload || uploadTarget !== 'dj_sold' || djCreateKind !== 'album') return
+    if (!permissions.includes('dj_master_access') || !showUpload || uploadTarget !== 'dj_sold' || djCreateKind !== 'album') return
     if (djUsersList.length > 0) return
     void fetch(getAuthApiUrl('/admin/dj-users'), { headers: useAuthStore.getState().getHeaders() })
       .then((r) => r.json())
       .then((j) => { if (Array.isArray(j?.data)) setDjUsersList(j.data) })
       .catch(() => null)
-  }, [isAdmin, showUpload, uploadTarget, djCreateKind])
+  }, [permissions, showUpload, uploadTarget, djCreateKind])
 
   const saveUploadDraft = () => {
     if (uploadSubmitting) return
@@ -2326,7 +2344,7 @@ export default function Library() {
           setUploadSubmitting(true)
           if (isAlbum) {
             // Album = backend container (name only). Carpetas (with cover) go inside.
-            await createDjAlbum(uploadName.trim(), isAdmin && albumOwnerUserId ? albumOwnerUserId : undefined)
+            await createDjAlbum(uploadName.trim(), permissions.includes('dj_master_access') && albumOwnerUserId ? albumOwnerUserId : undefined)
             showToast('Álbum creado')
           } else {
             // Carpeta = djSold playlist (with optional cover); assign to active album.
@@ -3448,7 +3466,7 @@ export default function Library() {
                                         })}
                                         <span>Descargar</span>
                                       </button>
-                                      {activeCollection.kind !== 'draft' && !activeCollection.id.startsWith('dj_shared_') && (
+                                      {canLike && activeCollection.kind !== 'draft' && !activeCollection.id.startsWith('dj_shared_') && (
                                         <button
                                           onClick={(e) => {
                                             e.preventDefault()
@@ -3491,7 +3509,7 @@ export default function Library() {
                                           <span>Recortar</span>
                                         </button>
                                       )}
-                                      {!activeCollection.id.startsWith('dj_shared_') && (
+                                      {canEditBpm && !activeCollection.id.startsWith('dj_shared_') && (
                                         <button
                                           onClick={(e) => {
                                             e.preventDefault()
@@ -3505,6 +3523,7 @@ export default function Library() {
                                           <span>Editar BPM</span>
                                         </button>
                                       )}
+                                      {canEditPlaylist && (
                                       <button
                                         onClick={(e) => {
                                           e.preventDefault()
@@ -3517,6 +3536,7 @@ export default function Library() {
                                         <Icon name="playlist_add" className="text-gray-300" />
                                         <span>Agregar a Playlist</span>
                                       </button>
+                                      )}
                                       {(['liked', 'playlist', 'uploaded', 'mix', 'draft'].includes(activeCollection.kind) ||
                                         (activeCollection.kind === 'shared' && activeCollection.id.startsWith('dj_sold_'))) &&
                                         !activeCollection.isClipMix && (
@@ -4338,13 +4358,15 @@ export default function Library() {
                         <button onClick={() => { setOpenActionsMenuId(null); if (isBusy) return; void syncDjSoldLibrary(pl.id) }} className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2">
                           <Icon name="sync" className="text-xtreme-blue" /><span>Sincronizar</span>
                         </button>
+                        {canSharePromotion && (
                         <button onClick={() => { setOpenActionsMenuId(null); if (isBusy) return; setShareTarget({ type: 'dj_sold', id: pl.id, name: pl.name, ownerUserId: pl.djUser?.id || authUser?.id }) }} className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2">
                           <Icon name="send" className="text-xtreme-green" /><span>Compartir</span>
                         </button>
+                        )}
                         <button onClick={() => { setOpenActionsMenuId(null); if (isBusy) return; void handleToggleDjSoldVisibility(pl.id, pl.name, !pl.isPublic) }} className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2">
                           <Icon name={pl.isPublic ? 'lock' : 'public'} className={pl.isPublic ? 'text-gray-300' : 'text-xtreme-green'} /><span>{pl.isPublic ? 'Hacer privada' : 'Hacer pública'}</span>
                         </button>
-                        {pl.isPublic && pl.tracks.length > 0 && (
+                        {canSharePromotion && pl.isPublic && pl.tracks.length > 0 && (
                           <button onClick={() => { setOpenActionsMenuId(null); if (isBusy) return; void handleBroadcastPublicDjSold(pl.id, pl.name) }} className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2">
                             <Icon name="notification_important" className="text-amber-300" /><span>Notificar a todos</span>
                           </button>
@@ -4498,6 +4520,7 @@ export default function Library() {
                           setOpenActionsMenuId((prev) => (prev === `playlist:${pl.id}` ? null : `playlist:${pl.id}`))
                         }
                       >
+                        {canChangePlaylistVisibility && (
                         <button
                           onClick={async () => {
                             setOpenActionsMenuId(null)
@@ -4513,6 +4536,7 @@ export default function Library() {
                           <Icon name={pl.isPublic ? 'public' : 'lock'} className={pl.isPublic ? 'text-xtreme-green' : 'text-gray-400'} />
                           <span>{pl.isPublic ? 'Hacer privada' : 'Hacer pública'}</span>
                         </button>
+                        )}
                         <button
                           onClick={async () => {
                             setOpenActionsMenuId(null)
@@ -4530,6 +4554,7 @@ export default function Library() {
                           })}
                           <span>Descargar</span>
                         </button>
+                        {canShare && (
                         <button
                           onClick={() => {
                             setOpenActionsMenuId(null)
@@ -4540,6 +4565,8 @@ export default function Library() {
                           <Icon name="send" className="text-xtreme-green" />
                           <span>Compartir</span>
                         </button>
+                        )}
+                        {canPinPlaylist && (
                         <button
                           onClick={async () => {
                             setOpenActionsMenuId(null)
@@ -4555,6 +4582,8 @@ export default function Library() {
                           <Icon name={'push_pin'} className={pl.isPinned ? 'text-xtreme-green' : 'text-gray-400'} />
                           <span>{pl.isPinned ? 'Desfijar' : 'Fijar'}</span>
                         </button>
+                        )}
+                        {canDeletePlaylist && (
                         <button
                           onClick={() => {
                             setOpenActionsMenuId(null)
@@ -4565,6 +4594,7 @@ export default function Library() {
                           <Icon name="delete_outline" className="text-red-300" />
                           <span>Eliminar</span>
                         </button>
+                        )}
                       </ActionsDropdown>
                     </div>
                     <button
@@ -4633,6 +4663,7 @@ export default function Library() {
                           setOpenActionsMenuId((prev) => (prev === `playlist:${pl.id}` ? null : `playlist:${pl.id}`))
                         }
                       >
+                        {canChangePlaylistVisibility && (
                         <button
                           onClick={async () => {
                             setOpenActionsMenuId(null)
@@ -4648,6 +4679,7 @@ export default function Library() {
                           <Icon name={pl.isPublic ? 'public' : 'lock'} className={pl.isPublic ? 'text-xtreme-green' : 'text-gray-400'} />
                           <span>{pl.isPublic ? 'Hacer privada' : 'Hacer pública'}</span>
                         </button>
+                        )}
                         <button
                           onClick={async () => {
                             setOpenActionsMenuId(null)
@@ -4665,6 +4697,7 @@ export default function Library() {
                           })}
                           <span>Descargar</span>
                         </button>
+                        {canShare && (
                         <button
                           onClick={() => {
                             setOpenActionsMenuId(null)
@@ -4675,6 +4708,8 @@ export default function Library() {
                           <Icon name="send" className="text-xtreme-green" />
                           <span>Compartir</span>
                         </button>
+                        )}
+                        {canPinPlaylist && (
                         <button
                           onClick={async () => {
                             setOpenActionsMenuId(null)
@@ -4690,6 +4725,8 @@ export default function Library() {
                           <Icon name={'push_pin'} className={pl.isPinned ? 'text-xtreme-green' : 'text-gray-400'} />
                           <span>{pl.isPinned ? 'Desfijar' : 'Fijar'}</span>
                         </button>
+                        )}
+                        {canDeletePlaylist && (
                         <button
                           onClick={() => {
                             setOpenActionsMenuId(null)
@@ -4700,6 +4737,7 @@ export default function Library() {
                           <Icon name="delete_outline" className="text-red-300" />
                           <span>Eliminar</span>
                         </button>
+                        )}
                       </ActionsDropdown>
                     </div>
                   </div>
@@ -4757,7 +4795,8 @@ export default function Library() {
         ))}
       </div>
       {filter !== 'Todos'
-        && !['Me Gusta', 'Mixes', 'Compartidas'].includes(filter) && (
+        && !['Me Gusta', 'Mixes', 'Compartidas'].includes(filter)
+        && (filter === 'Subidas' ? canUpload : canCreatePlaylist) && (
           <div className="px-4 pb-2">
             <button
               onClick={openCreateForCurrentFilter}
@@ -4946,6 +4985,7 @@ export default function Library() {
                             })}
                             <span>Descargar</span>
                           </button>
+                          {canUpload && (
                           <button
                             onClick={() => {
                               setOpenActionsMenuId(null)
@@ -4956,6 +4996,8 @@ export default function Library() {
                             <Icon name="post_add" className="text-white" />
                             <span>Agregar canciones</span>
                           </button>
+                          )}
+                          {canShare && (
                           <button
                             onClick={() => {
                               setOpenActionsMenuId(null)
@@ -4966,6 +5008,8 @@ export default function Library() {
                             <Icon name="send" className="text-xtreme-green" />
                             <span>Compartir</span>
                           </button>
+                          )}
+                          {canUpload && (
                           <button
                             onClick={async () => {
                               setOpenActionsMenuId(null)
@@ -4981,6 +5025,8 @@ export default function Library() {
                             <Icon name={'push_pin'} className={pl.isPinned ? 'text-xtreme-green' : 'text-gray-400'} />
                             <span>{pl.isPinned ? 'Desfijar' : 'Fijar'}</span>
                           </button>
+                          )}
+                          {canUpload && (
                           <button
                             onClick={() => {
                               setOpenActionsMenuId(null)
@@ -4991,6 +5037,7 @@ export default function Library() {
                             <Icon name="delete_outline" className="text-red-300" />
                             <span>Eliminar</span>
                           </button>
+                          )}
                         </ActionsDropdown>
                       </div>
                       <button
@@ -5086,6 +5133,7 @@ export default function Library() {
                             })}
                             <span>Descargar</span>
                           </button>
+                          {canUpload && (
                           <button
                             onClick={() => {
                               setOpenActionsMenuId(null)
@@ -5096,6 +5144,8 @@ export default function Library() {
                             <Icon name="post_add" className="text-white" />
                             <span>Agregar canciones</span>
                           </button>
+                          )}
+                          {canShare && (
                           <button
                             onClick={() => {
                               setOpenActionsMenuId(null)
@@ -5106,6 +5156,8 @@ export default function Library() {
                             <Icon name="send" className="text-xtreme-green" />
                             <span>Compartir</span>
                           </button>
+                          )}
+                          {canUpload && (
                           <button
                             onClick={async () => {
                               setOpenActionsMenuId(null)
@@ -5121,6 +5173,8 @@ export default function Library() {
                             <Icon name={'push_pin'} className={pl.isPinned ? 'text-xtreme-green' : 'text-gray-400'} />
                             <span>{pl.isPinned ? 'Desfijar' : 'Fijar'}</span>
                           </button>
+                          )}
+                          {canUpload && (
                           <button
                             onClick={() => {
                               setOpenActionsMenuId(null)
@@ -5131,6 +5185,7 @@ export default function Library() {
                             <Icon name="delete_outline" className="text-red-300" />
                             <span>Eliminar</span>
                           </button>
+                          )}
                         </ActionsDropdown>
                       </div>
                     </div>
@@ -5691,7 +5746,7 @@ export default function Library() {
               placeholder={uploadTarget === 'dj_sold' ? (djCreateKind === 'album' ? 'Nombre del álbum' : 'Nombre de la carpeta') : 'Nombre de la playlist'}
               className="w-full bg-[#222] rounded-lg px-4 py-3 border border-gray-700 focus:border-xtreme-green outline-none mb-3"
             />
-            {isAdmin && uploadTarget === 'dj_sold' && djCreateKind === 'album' && (
+            {permissions.includes('dj_master_access') && uploadTarget === 'dj_sold' && djCreateKind === 'album' && (
               <div className="mb-3">
                 <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider block mb-1">DJ propietario</label>
                 <select

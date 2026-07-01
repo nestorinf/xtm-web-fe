@@ -86,6 +86,9 @@ export default function Search() {
   const isExpanded = usePlayerStore(s => s.isExpanded)
   const toggleLike = useLibraryStore(s => s.toggleLike)
   const isLiked = useLibraryStore(s => s.isLiked)
+  const hasPermission = useAuthStore(s => s.hasPermission)
+  const canLike = hasPermission('gen_track_like')
+  const canManagePlaylists = hasPermission('gen_playlist_edit')
   const playlists = useLibraryStore(s => s.playlists)
   const users = useLibraryStore(s => s.users)
   const fetchUsers = useLibraryStore(s => s.fetchUsers)
@@ -294,7 +297,7 @@ export default function Search() {
 
   const handleToggleLike = async (song: Track) => {
     const key = song.id
-    if (!key || pendingLikeIds[key]) return
+    if (!key || pendingLikeIds[key] || !canLike) return
     setPendingLikeIds((prev) => ({ ...prev, [key]: true }))
     try {
       await toggleLike(song)
@@ -523,12 +526,14 @@ export default function Search() {
                   </div>
                   <span className="justify-self-end text-sm font-medium text-gray-400">{song.durationRaw || '--:--'}</span>
                   <div className="flex items-center justify-end">
+                    {canLike && (
                     <button onClick={() => handleToggleLike(song)}
                       disabled={!!pendingLikeIds[song.id]}
                       className={`p-1 text-xl transition-colors disabled:opacity-50 ${isLiked(song.id) ? 'text-xtreme-green' : 'text-gray-600'}`}
                       aria-label={isLiked(song.id) ? 'Quitar de Me Gusta' : 'Guardar en Me Gusta'}>
                       <Icon name={isLiked(song.id) ? 'favorite' : 'favorite_border'} />
                     </button>
+                    )}
                     <button onClick={() => setSheetSong({ ...song })} className="p-1 text-xl text-gray-500" aria-label="Más acciones">
                       <Icon name="more_vert" />
                     </button>
@@ -676,8 +681,8 @@ export default function Search() {
               </div>
               <div className="py-2">
                 {[
-                  { icon: isLiked(sheetSong.id) ? 'favorite' : 'favorite_border', label: isLiked(sheetSong.id) ? 'Quitar de Me Gusta' : 'Guardar en Me Gusta', color: isLiked(sheetSong.id) ? 'text-xtreme-green' : 'text-gray-300', action: () => { toggleLike(sheetSong); setSheetSong(null) } },
-                  { icon: 'playlist_add', label: 'Agregar a Playlist', color: 'text-gray-300', action: () => openPlaylistDialog(sheetSong) },
+                  ...(canLike ? [{ icon: isLiked(sheetSong.id) ? 'favorite' : 'favorite_border', label: isLiked(sheetSong.id) ? 'Quitar de Me Gusta' : 'Guardar en Me Gusta', color: isLiked(sheetSong.id) ? 'text-xtreme-green' : 'text-gray-300', action: () => { toggleLike(sheetSong); setSheetSong(null) } }] : []),
+                  ...(canManagePlaylists ? [{ icon: 'playlist_add', label: 'Agregar a Playlist', color: 'text-gray-300', action: () => openPlaylistDialog(sheetSong) }] : []),
                   { icon: 'queue_music', label: 'Agregar a cola', color: 'text-gray-300', action: () => addToQueue(sheetSong) },
                 ].map(item => (
                   <button key={item.label} onClick={item.action}

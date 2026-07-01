@@ -46,6 +46,9 @@ const PHONE_PREFIXES = ['0424', '0412', '0422', '0414', '0416', '0426']
 export default function Profile() {
   const navigate = useNavigate()
   const authUser = useAuthStore((s) => s.user)
+  const hasPermission = useAuthStore((s) => s.hasPermission)
+  const canEditProfile = hasPermission('user_edit_profile')
+  const canChangePassword = hasPermission('user_change_password')
   const updateUsername = useAuthStore((s) => s.updateUsername)
   const uploadAvatar = useAuthStore((s) => s.uploadAvatar)
   const fetchPhone = useAuthStore((s) => s.fetchPhone)
@@ -115,7 +118,7 @@ export default function Profile() {
   }, [fetchPhone, fetchSocialNetworks])
 
   const handleAvatarPick = async (file: File | null) => {
-    if (!file) return
+    if (!file || !canEditProfile) return
     setUploadingAvatar(true)
     try {
       await uploadAvatar(file)
@@ -207,13 +210,13 @@ export default function Profile() {
 
       <div className="px-4 pt-4 flex items-center gap-4">
         <button
-          onClick={() => fileInputRef.current?.click()}
-          disabled={uploadingAvatar}
+          onClick={() => canEditProfile && fileInputRef.current?.click()}
+          disabled={uploadingAvatar || !canEditProfile}
           className="relative w-20 h-20 shrink-0"
           aria-label="Cambiar avatar"
         >
           <Avatar src={avatarUrl} label={label} size={80} uploading={uploadingAvatar} />
-          {!uploadingAvatar && (
+          {!uploadingAvatar && canEditProfile && (
             <span className="absolute bottom-0 right-0 w-7 h-7 rounded-full bg-xtreme-green text-black flex items-center justify-center border-2 border-black/40">
               <Icon name="photo_camera" className="text-[14px]" />
             </span>
@@ -242,12 +245,12 @@ export default function Profile() {
             value={username}
             onChange={(e) => setUsername(e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 24))}
             placeholder="usuario"
-            disabled={savingUsername}
+            disabled={savingUsername || !canEditProfile}
             className="w-full mt-1 bg-[#1c1f26] rounded-lg px-4 py-3 outline-none disabled:opacity-60"
           />
           <div
             className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out ${
-              usernameChanged ? 'grid-rows-[1fr] opacity-100 mt-3' : 'grid-rows-[0fr] opacity-0'
+              usernameChanged && canEditProfile ? 'grid-rows-[1fr] opacity-100 mt-3' : 'grid-rows-[0fr] opacity-0'
             }`}
           >
             <div className="overflow-hidden">
@@ -298,8 +301,9 @@ export default function Profile() {
               <div key={network.key} className="rounded-xl theme-surface border border-white/10 overflow-hidden">
                 <button
                   type="button"
-                  onClick={() => (isEditing ? cancelEditSocial() : startEditSocial(network.key))}
-                  className="w-full flex items-center gap-2.5 p-2.5 text-left"
+                  onClick={() => canEditProfile && (isEditing ? cancelEditSocial() : startEditSocial(network.key))}
+                  disabled={!canEditProfile}
+                  className="w-full flex items-center gap-2.5 p-2.5 text-left disabled:opacity-70"
                 >
                   <span
                     className="w-8 h-8 rounded-full flex items-center justify-center shrink-0"
@@ -364,19 +368,21 @@ export default function Profile() {
         </div>
       </div>
 
-      <div className="px-4 mt-6">
-        <h2 className="text-xs font-bold uppercase tracking-wider text-gray-400 mb-3">Seguridad</h2>
-        <button
-          onClick={() => setChangePasswordOpen(true)}
-          className="w-full flex items-center justify-between rounded-2xl theme-surface border border-white/10 p-4 theme-pressable"
-        >
-          <span className="flex items-center gap-3 text-sm font-semibold">
-            <Icon name="lock_reset" className="text-xtreme-green text-[20px]" />
-            Cambiar contraseña
-          </span>
-          <Icon name="chevron_right" className="text-gray-400" />
-        </button>
-      </div>
+      {canChangePassword && (
+        <div className="px-4 mt-6">
+          <h2 className="text-xs font-bold uppercase tracking-wider text-gray-400 mb-3">Seguridad</h2>
+          <button
+            onClick={() => setChangePasswordOpen(true)}
+            className="w-full flex items-center justify-between rounded-2xl theme-surface border border-white/10 p-4 theme-pressable"
+          >
+            <span className="flex items-center gap-3 text-sm font-semibold">
+              <Icon name="lock_reset" className="text-xtreme-green text-[20px]" />
+              Cambiar contraseña
+            </span>
+            <Icon name="chevron_right" className="text-gray-400" />
+          </button>
+        </div>
+      )}
 
       <div className="px-4 mt-6">
         <h2 className="text-xs font-bold uppercase tracking-wider text-gray-400 mb-3">Información</h2>
@@ -397,8 +403,9 @@ export default function Profile() {
             ) : (
               <button
                 type="button"
-                onClick={() => (editingPhone ? cancelEditPhone() : startEditPhone())}
-                className="w-full flex items-center gap-3 p-4 text-left"
+                onClick={() => canEditProfile && (editingPhone ? cancelEditPhone() : startEditPhone())}
+                disabled={!canEditProfile}
+                className="w-full flex items-center gap-3 p-4 text-left disabled:opacity-70"
               >
                 <Icon name="call" className="text-gray-400 text-[18px] shrink-0" />
                 <span className="text-sm text-gray-400 flex-1">Teléfono</span>

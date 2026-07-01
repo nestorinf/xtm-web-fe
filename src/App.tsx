@@ -165,12 +165,25 @@ export default function App() {
   const revokeSession = useAuthStore(s => s.revokeSession)
   const revokeOtherSessions = useAuthStore(s => s.revokeOtherSessions)
   const logout = useAuthStore(s => s.logout)
+  const hasPermission = useAuthStore(s => s.hasPermission)
+  // Booleanos de rol: solo para lógica de presentación (textos, labels). El
+  // acceso a rutas/acciones se decide con hasPermission(...), no con estos.
   const isAdmin = useAuthStore(s => s.isAdmin())
   const isRoot = String(authUser?.role || '') === 'ROOT'
-  const canUseDjMix = useAuthStore(s => s.canUseDjMix())
   const isDj = authUser?.role === 'DJ'
   const isInstructor = authUser?.role === 'INSTRUCTOR'
-  const canViewDjsDirectory = isInstructor || isAdmin || isDj
+  const canUseDjMix = hasPermission('gen_mixer_access')
+  const canViewDjsDirectory = hasPermission('gen_djs_directory_view')
+  const canViewHome = hasPermission('gen_home_view')
+  const canViewSearch = hasPermission('gen_search')
+  const canViewLibrary = hasPermission('gen_xtm')
+  const canEditPlaylist = hasPermission('gen_playlist_edit')
+  const canCustomLibrary = hasPermission('user_library_custom')
+  const canChangeTheme = hasPermission('user_change_theme')
+  const canLikeTrack = hasPermission('gen_track_like')
+  const canShare = hasPermission('gen_playlist_share')
+  const canViewPeople = hasPermission('gen_people_view')
+  const canViewPlaylistDetail = hasPermission('gen_playlist_detail_view')
   const fetchLibrary = useLibraryStore(s => s.fetchLibrary)
   const notifications = useLibraryStore(s => s.notifications)
   const fetchNotifications = useLibraryStore(s => s.fetchNotifications)
@@ -181,6 +194,7 @@ export default function App() {
   const fetchSharedPlaylists = useLibraryStore(s => s.fetchSharedPlaylists)
   const getPromotionById = useLibraryStore(s => s.getPromotionById)
   const fetchDjSharedPlaylists = useLibraryStore(s => s.fetchDjSharedPlaylists)
+  const fetchCurrencies = useLibraryStore(s => s.fetchCurrencies)
   const releasePromotionPurchase = useLibraryStore(s => s.releasePromotionPurchase)
   const rejectPromotionPurchase = useLibraryStore(s => s.rejectPromotionPurchase)
   const clearLibrarySession = useLibraryStore(s => s.clearSessionData)
@@ -427,8 +441,16 @@ export default function App() {
       })
       .filter((item): item is { to: string; icon: string; label: string } => !!item)
 
-    const filteredByRole = dbEntries.filter((entry) => (entry.to === '/mixer' ? canUseDjMix : true))
-    const merged = filteredByRole.length ? filteredByRole : defaults.filter((entry) => entry.to !== '/mixer')
+    const navPermissionMap: Record<string, boolean> = {
+      '/': canViewHome,
+      '/search': canViewSearch,
+      '/library': canViewLibrary,
+      '/mixer': canUseDjMix,
+    }
+    const filteredByRole = dbEntries.filter((entry) => navPermissionMap[entry.to] ?? true)
+    const merged = filteredByRole.length
+      ? filteredByRole
+      : defaults.filter((entry) => navPermissionMap[entry.to] ?? true)
     const dedup = new Map<string, { to: string; icon: string; label: string }>()
     merged.forEach((item) => dedup.set(item.to, item))
     const result = Array.from(dedup.values())
@@ -938,6 +960,7 @@ export default function App() {
       fetchLibrary()
       fetchNotifications()
       fetchSharedPlaylists()
+      fetchCurrencies()
       if (!initialMeFetchedRef.current) {
         initialMeFetchedRef.current = true
         void refreshMe().catch(() => null)
@@ -967,6 +990,7 @@ export default function App() {
       fetchLibrary()
       fetchSharedPlaylists()
       fetchNotifications()
+      fetchCurrencies()
     }
     window.addEventListener('focus', onForeground)
     window.addEventListener('pageshow', onForeground)
@@ -976,7 +1000,7 @@ export default function App() {
       window.removeEventListener('pageshow', onForeground)
       document.removeEventListener('visibilitychange', onForeground)
     }
-  }, [hasHydrated, isAuthenticated, fetchLibrary, fetchSharedPlaylists, fetchNotifications, refreshSession])
+  }, [hasHydrated, isAuthenticated, fetchLibrary, fetchSharedPlaylists, fetchNotifications, fetchCurrencies, refreshSession])
 
   // Connect the socket ONCE per session. Not keyed on authToken: the silent refresh
   // rotates the token, and reconnecting on every rotation caused repeated connects.
@@ -1802,14 +1826,16 @@ export default function App() {
                 </div>
               </button>
             )}
-            <button
-              disabled={downloadBusy}
-              className={`theme-text-secondary hover:text-white transition-all duration-200 ease-out active:scale-95 ${downloadBusy ? 'opacity-50 pointer-events-none' : ''}`}
-              onClick={() => navigate('/people')}
-              title="Seguir usuarios"
-            >
-              <Icon name="group" />
-            </button>
+            {canViewPeople && (
+              <button
+                disabled={downloadBusy}
+                className={`theme-text-secondary hover:text-white transition-all duration-200 ease-out active:scale-95 ${downloadBusy ? 'opacity-50 pointer-events-none' : ''}`}
+                onClick={() => navigate('/people')}
+                title="Seguir usuarios"
+              >
+                <Icon name="group" />
+              </button>
+            )}
             <button
               ref={notifButtonRef}
               disabled={downloadBusy}
@@ -1880,11 +1906,23 @@ export default function App() {
             />
             <Route
               path="/"
-              element={<RequireAuth>{mustChangePassword ? <Navigate to="/change-password" replace /> : <Home />}</RequireAuth>}
+              element={
+                <RequireAuth>
+                  {mustChangePassword
+                    ? <Navigate to="/change-password" replace />
+                    : (canViewHome ? <Home /> : <Navigate to={canViewSearch ? '/search' : canViewLibrary ? '/library' : '/profile'} replace />)}
+                </RequireAuth>
+              }
             />
             <Route
               path="/search"
-              element={<RequireAuth>{mustChangePassword ? <Navigate to="/change-password" replace /> : <Search />}</RequireAuth>}
+              element={
+                <RequireAuth>
+                  {mustChangePassword
+                    ? <Navigate to="/change-password" replace />
+                    : (canViewSearch ? <Search /> : <Navigate to="/" replace />)}
+                </RequireAuth>
+              }
             />
             <Route
               path="/mixer"
@@ -1898,7 +1936,13 @@ export default function App() {
             />
             <Route
               path="/library"
-              element={<RequireAuth>{mustChangePassword ? <Navigate to="/change-password" replace /> : <Library />}</RequireAuth>}
+              element={
+                <RequireAuth>
+                  {mustChangePassword
+                    ? <Navigate to="/change-password" replace />
+                    : (canViewLibrary ? <Library /> : <Navigate to="/" replace />)}
+                </RequireAuth>
+              }
             />
             <Route
               path="/djs"
@@ -1934,7 +1978,9 @@ export default function App() {
               path="/people"
               element={
                 <RequireAuth>
-                  {mustChangePassword ? <Navigate to="/change-password" replace /> : <FollowUsers />}
+                  {mustChangePassword
+                    ? <Navigate to="/change-password" replace />
+                    : (canViewPeople ? <FollowUsers /> : <Navigate to="/" replace />)}
                 </RequireAuth>
               }
             />
@@ -1942,7 +1988,9 @@ export default function App() {
               path="/people/:id"
               element={
                 <RequireAuth>
-                  {mustChangePassword ? <Navigate to="/change-password" replace /> : <UserSocialProfile />}
+                  {mustChangePassword
+                    ? <Navigate to="/change-password" replace />
+                    : (canViewPeople ? <UserSocialProfile /> : <Navigate to="/" replace />)}
                 </RequireAuth>
               }
             />
@@ -1952,7 +2000,7 @@ export default function App() {
                 <RequireAuth>
                   {mustChangePassword
                     ? <Navigate to="/change-password" replace />
-                    : (isAdmin ? <AdminUsers /> : <Navigate to="/" replace />)}
+                    : (hasPermission('gen_users_list') ? <AdminUsers /> : <Navigate to="/" replace />)}
                 </RequireAuth>
               }
             />
@@ -1962,7 +2010,7 @@ export default function App() {
                 <RequireAuth>
                   {mustChangePassword
                     ? <Navigate to="/change-password" replace />
-                    : (isRoot ? <AppVersions /> : <Navigate to="/" replace />)}
+                    : (hasPermission('gen_app_versions_view') ? <AppVersions /> : <Navigate to="/" replace />)}
                 </RequireAuth>
               }
             />
@@ -1972,7 +2020,7 @@ export default function App() {
                 <RequireAuth>
                   {mustChangePassword
                     ? <Navigate to="/change-password" replace />
-                    : (isAdmin ? <PermissionsAdmin /> : <Navigate to="/" replace />)}
+                    : (hasPermission('gen_permissions_admin') ? <PermissionsAdmin /> : <Navigate to="/" replace />)}
                 </RequireAuth>
               }
             />
@@ -1982,7 +2030,7 @@ export default function App() {
                 <RequireAuth>
                   {mustChangePassword
                     ? <Navigate to="/change-password" replace />
-                    : (isAdmin ? <BillingRatesAdmin /> : <Navigate to="/" replace />)}
+                    : (hasPermission('gen_billing_rate_list') ? <BillingRatesAdmin /> : <Navigate to="/" replace />)}
                 </RequireAuth>
               }
             />
@@ -1992,7 +2040,7 @@ export default function App() {
                 <RequireAuth>
                   {mustChangePassword
                     ? <Navigate to="/change-password" replace />
-                    : (isAdmin ? <BankAccountsAdmin /> : <Navigate to="/" replace />)}
+                    : (hasPermission('gen_bank_account_list') ? <BankAccountsAdmin /> : <Navigate to="/" replace />)}
                 </RequireAuth>
               }
             />
@@ -2002,7 +2050,7 @@ export default function App() {
                 <RequireAuth>
                   {mustChangePassword
                     ? <Navigate to="/change-password" replace />
-                    : (isAdmin ? <CurrenciesAdmin /> : <Navigate to="/" replace />)}
+                    : (hasPermission('gen_currency_list') ? <CurrenciesAdmin /> : <Navigate to="/" replace />)}
                 </RequireAuth>
               }
             />
@@ -2012,7 +2060,7 @@ export default function App() {
                 <RequireAuth>
                   {mustChangePassword
                     ? <Navigate to="/change-password" replace />
-                    : (isAdmin ? <BanksAdmin /> : <Navigate to="/" replace />)}
+                    : (hasPermission('gen_bank_list') ? <BanksAdmin /> : <Navigate to="/" replace />)}
                 </RequireAuth>
               }
             />
@@ -2022,7 +2070,7 @@ export default function App() {
                 <RequireAuth>
                   {mustChangePassword
                     ? <Navigate to="/change-password" replace />
-                    : ((isAdmin || isDj) ? <DjPromotions /> : <Navigate to="/" replace />)}
+                    : (hasPermission('dj_promotion_view') ? <DjPromotions /> : <Navigate to="/" replace />)}
                 </RequireAuth>
               }
             />
@@ -2032,13 +2080,19 @@ export default function App() {
                 <RequireAuth>
                   {mustChangePassword
                     ? <Navigate to="/change-password" replace />
-                    : ((isAdmin || isDj) ? <DjPromotions /> : <Navigate to="/" replace />)}
+                    : (hasPermission('dj_promotion_view') ? <DjPromotions /> : <Navigate to="/" replace />)}
                 </RequireAuth>
               }
             />
             <Route
               path="/playlist/:id"
-              element={<RequireAuth>{mustChangePassword ? <Navigate to="/change-password" replace /> : <PlaylistDetail />}</RequireAuth>}
+              element={
+                <RequireAuth>
+                  {mustChangePassword
+                    ? <Navigate to="/change-password" replace />
+                    : (canViewPlaylistDetail ? <PlaylistDetail /> : <Navigate to="/library" replace />)}
+                </RequireAuth>
+              }
             />
             <Route
               path="/profile"
@@ -2318,6 +2372,7 @@ export default function App() {
           >
             <div className="w-12 h-1 rounded-full bg-white/20 mx-auto mb-4" />
             <h3 className="font-bold text-lg mb-4">Tus categorías</h3>
+            {canCustomLibrary && (
             <div className="flex gap-2 mb-4">
               <input
                 value={categoryNameInput}
@@ -2344,6 +2399,7 @@ export default function App() {
                 <Icon name={editingCategoryId ? 'edit' : 'add'} className="text-2xl" />
               </button>
             </div>
+            )}
             {libraryCategories.length === 0 ? (
               <p className="text-center text-gray-600 text-sm py-4">No tienes categorías todavía</p>
             ) : (
@@ -2354,6 +2410,8 @@ export default function App() {
                     className={`flex items-center gap-1 pl-3 pr-1 py-1 rounded-full theme-soft border ${editingCategoryId === c.id ? 'ring-1 ring-xtreme-green' : ''}`}
                   >
                     <span className="text-sm font-semibold max-w-[140px] truncate">{c.name}</span>
+                    {canCustomLibrary && (
+                    <>
                     <button
                       onClick={() => startEditingCategory(c.id, c.name)}
                       className="w-6 h-6 rounded-full flex items-center justify-center text-gray-400 shrink-0"
@@ -2368,6 +2426,8 @@ export default function App() {
                     >
                       <Icon name="close" className="text-base" />
                     </button>
+                    </>
+                    )}
                   </div>
                 ))}
               </div>
@@ -2382,9 +2442,9 @@ export default function App() {
           <div className="absolute inset-0 bg-black/60" onClick={() => setPlayerMenuOpen(false)} />
           <div className="relative liquid-glass-strong rounded-t-2xl text-white py-3 pb-[calc(max(env(safe-area-inset-bottom),12px)+76px)]">
             {([
-              { icon: 'playlist_add', label: 'Agregar a Playlist', action: () => { setPlayerMenuOpen(false); setTimeout(() => setPlayerPlaylistOpen(true), 50) } },
+              ...(canEditPlaylist ? [{ icon: 'playlist_add', label: 'Agregar a Playlist', action: () => { setPlayerMenuOpen(false); setTimeout(() => setPlayerPlaylistOpen(true), 50) } }] : []),
               { icon: 'queue_music', label: 'Agregar a cola', action: () => { usePlayerStore.setState(s => ({ queue: [...s.queue, { ...currentTrack }] })); setPlayerMenuOpen(false); showPlayerToast('Añadida a la cola') } },
-              { icon: isLiked(currentTrack.id) ? 'favorite' : 'favorite_border', label: isLiked(currentTrack.id) ? 'Quitar de Me Gusta' : 'Guardar en Me Gusta', action: () => { toggleLike(currentTrack); setPlayerMenuOpen(false) } },
+              ...(canLikeTrack ? [{ icon: isLiked(currentTrack.id) ? 'favorite' : 'favorite_border', label: isLiked(currentTrack.id) ? 'Quitar de Me Gusta' : 'Guardar en Me Gusta', action: () => { toggleLike(currentTrack); setPlayerMenuOpen(false) } }] : []),
             ] as { icon: string; label: string; action: () => void }[]).map(item => (
               <button key={item.label} onClick={item.action}
                 className="w-full flex items-center space-x-4 px-6 py-3.5 hover:bg-white/5 transition-colors">
@@ -2465,7 +2525,7 @@ export default function App() {
                 >
                   <p className="text-sm font-bold text-white">{n.title}</p>
                   <p className="text-xs text-gray-400 mt-1">{n.message}</p>
-                  {n.type === 'PLAYLIST_SHARED' && n.payload?.shareId && (
+                  {canShare && n.type === 'PLAYLIST_SHARED' && n.payload?.shareId && (
                     <div className="flex items-center gap-2 mt-3">
                       <button
                         onClick={(e) => {
@@ -2649,6 +2709,7 @@ export default function App() {
         >
           {settingsView === 'main' ? (
             <div className="space-y-2">
+              {canChangeTheme && (
               <button
                 onClick={() => setSettingsView('themes')}
                 className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center justify-between"
@@ -2659,6 +2720,7 @@ export default function App() {
                 </span>
                 <Icon name="chevron_right" className="text-base" />
               </button>
+              )}
               <button
                 onClick={() => {
                   openProfileEditor()
@@ -2668,17 +2730,20 @@ export default function App() {
                 <Icon name="person" className="text-base" />
                 Editar perfil
               </button>
-              <button
-                onClick={() => {
-                  setSettingsOpen(false)
-                  setSettingsView('main')
-                  setCategoryManagerOpen(true)
-                }}
-                className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
-              >
-                <Icon name="label" className="text-base" />
-                Biblioteca Personalizada
-              </button>
+              {canCustomLibrary && (
+                <button
+                  onClick={() => {
+                    setSettingsOpen(false)
+                    setSettingsView('main')
+                    setCategoryManagerOpen(true)
+                  }}
+                  className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
+                >
+                  <Icon name="label" className="text-base" />
+                  Biblioteca Personalizada
+                </button>
+              )}
+              {hasPermission('user_mfa') && (
               <button
                 onClick={() => void openMfaSettings()}
                 className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center justify-between"
@@ -2689,17 +2754,20 @@ export default function App() {
                 </span>
                 <Icon name="chevron_right" className="text-base" />
               </button>
-              <button
-                onClick={() => void openSessionsSettings()}
-                className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center justify-between"
-              >
-                <span className="flex items-center gap-2">
-                  <Icon name="devices" className="text-base" />
-                  Sesiones activas
-                </span>
-                <Icon name="chevron_right" className="text-base" />
-              </button>
-              {!isAdmin && (
+              )}
+              {hasPermission('user_manage_sessions') && (
+                <button
+                  onClick={() => void openSessionsSettings()}
+                  className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center justify-between"
+                >
+                  <span className="flex items-center gap-2">
+                    <Icon name="devices" className="text-base" />
+                    Sesiones activas
+                  </span>
+                  <Icon name="chevron_right" className="text-base" />
+                </button>
+              )}
+              {!isAdmin && hasPermission('user_membership') && (
                 <button
                   onClick={() => openMembershipSettings()}
                   className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center justify-between"
@@ -2711,7 +2779,7 @@ export default function App() {
                   <Icon name="chevron_right" className="text-base" />
                 </button>
               )}
-              {isAdmin && (
+              {hasPermission('gen_users_list') && (
                 <button
                   onClick={() => {
                     setSettingsOpen(false)
@@ -2724,7 +2792,7 @@ export default function App() {
                   Usuarios
                 </button>
               )}
-              {isAdmin && (
+              {hasPermission('gen_permissions_admin') && (
                 <button
                   onClick={() => {
                     setSettingsOpen(false)
@@ -2737,7 +2805,7 @@ export default function App() {
                   Permisos
                 </button>
               )}
-              {isAdmin && (
+              {hasPermission('gen_billing_rate_list') && (
                 <button
                   onClick={() => {
                     setSettingsOpen(false)
@@ -2750,7 +2818,7 @@ export default function App() {
                   Tasas de cambio
                 </button>
               )}
-              {isAdmin && (
+              {hasPermission('gen_bank_account_list') && (
                 <button
                   onClick={() => {
                     setSettingsOpen(false)
@@ -2763,7 +2831,7 @@ export default function App() {
                   Cuentas bancarias
                 </button>
               )}
-              {isAdmin && (
+              {hasPermission('gen_currency_list') && (
                 <button
                   onClick={() => {
                     setSettingsOpen(false)
@@ -2776,7 +2844,7 @@ export default function App() {
                   Monedas
                 </button>
               )}
-              {isAdmin && (
+              {hasPermission('gen_bank_list') && (
                 <button
                   onClick={() => {
                     setSettingsOpen(false)
@@ -2789,7 +2857,7 @@ export default function App() {
                   Bancos
                 </button>
               )}
-              {isRoot && (
+              {hasPermission('gen_app_versions_view') && (
                 <button
                   onClick={() => {
                     setSettingsOpen(false)
@@ -2802,7 +2870,7 @@ export default function App() {
                   Versiones App
                 </button>
               )}
-              {(isAdmin || isDj) && (
+              {hasPermission('dj_promotion_view') && (
                 <button
                   onClick={() => {
                     setSettingsOpen(false)

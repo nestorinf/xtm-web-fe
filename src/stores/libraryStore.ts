@@ -165,6 +165,7 @@ export interface BillingRateItem {
 export interface BankItem {
   id: string
   bankName: string
+  bankCode: string
   active: boolean
 }
 
@@ -178,6 +179,12 @@ export interface BankAccountItem {
   accountDocument: string
   phone: string
   active: boolean
+  isDigital: boolean
+  email?: string
+  isForeign: boolean
+  providerName?: string
+  currencyId?: string
+  currency?: CurrencyItem
   createdAt?: string
 }
 
@@ -361,6 +368,11 @@ interface LibraryState {
   // offlineStorage.ts) y se mezclan dentro de playlists[].tracks al cargarlas;
   // nunca se envían al backend.
   localPlaylistTracks: Record<string, Track[]>
+  // Orden visual completo (locales + remotas) por playlist, indexado por
+  // playlistId. El backend solo conoce el orden de las remotas; este mapa es
+  // lo que permite reconstruir la posición exacta de una canción local entre
+  // las demás cuando playlists[] se vuelve a traer del servidor.
+  playlistTrackOrder: Record<string, string[]>
   libraryCategories: LibraryCategory[]
   uploadedPlaylists: UploadedPlaylist[]
   uploadDrafts: UploadDraft[]
@@ -420,16 +432,21 @@ interface LibraryState {
   createBillingRate: (payload: { currencyId: string; average: number; dateRate: string; available?: boolean }) => Promise<BillingRateItem>
   updateBillingRate: (rateId: string, payload: { average?: number; dateRate?: string; available?: boolean }) => Promise<BillingRateItem>
   fetchBanks: () => Promise<void>
-  createBank: (payload: { bankName: string; active?: boolean }) => Promise<BankItem>
-  updateBank: (bankId: string, payload: { bankName?: string; active?: boolean }) => Promise<BankItem>
+  createBank: (payload: { bankName: string; bankCode: string; active?: boolean }) => Promise<BankItem>
+  updateBank: (bankId: string, payload: { bankName?: string; bankCode?: string; active?: boolean }) => Promise<BankItem>
   fetchBankAccounts: () => Promise<void>
   createBankAccount: (payload: {
-    bankId: string
+    bankId?: string
     accountType: string
-    accountNumber: string
+    accountNumber?: string
     companyName: string
     accountDocument: string
     phone: string
+    isDigital?: boolean
+    email?: string
+    isForeign?: boolean
+    providerName?: string
+    currencyId?: string
     active?: boolean
   }) => Promise<BankAccountItem>
   updateBankAccount: (accountId: string, payload: {
@@ -439,6 +456,11 @@ interface LibraryState {
     companyName?: string
     accountDocument?: string
     phone?: string
+    isDigital?: boolean
+    email?: string
+    isForeign?: boolean
+    providerName?: string
+    currencyId?: string
     active?: boolean
   }) => Promise<BankAccountItem>
   fetchDiscoverUsers: (query?: string) => Promise<void>
@@ -474,6 +496,7 @@ interface LibraryState {
     payerBank: string
     referenceNo: string
     amount: number
+    paymentDate: string
   }) => Promise<{ id: string; status: 'PENDING' | 'RELEASED' | 'REJECTED' }>
   releasePromotionPurchase: (purchaseId: string) => Promise<void>
   rejectPromotionPurchase: (purchaseId: string) => Promise<void>
@@ -547,23 +570,35 @@ const withPersistBucket = (track: Track): Track => ({ ...track, persist_bucket: 
 const withPersistBucketTracks = (tracks: Track[] = []): Track[] => tracks.map(withPersistBucket)
 const withPersistBucketPlaylists = <T extends { tracks: Track[] }>(playlists: T[] = []): T[] =>
   playlists.map((playlist) => ({ ...playlist, tracks: withPersistBucketTracks(playlist.tracks) }))
-// El backend nunca conoce las canciones locales (solo viven en este navegador),
-// así que cada vez que se refresca playlists[] desde la API hay que volver a
-// mezclarlas adentro usando el índice persistido localPlaylistTracks.
-const mergeLocalTracksIntoPlaylists = (playlists: Playlist[] = [], localPlaylistTracks: Record<string, Track[]> = {}): Playlist[] =>
-  playlists.map((playlist) => {
-    const localTracks = localPlaylistTracks[playlist.id]
-    if (!localTracks?.length) return playlist
-    return { ...playlist, tracks: [...playlist.tracks, ...localTracks] }
-  })
 const trackOrderRefs = (track: Track) =>
   Array.from(new Set([track.trackId, track.id].map((id) => String(id || '').trim()).filter(Boolean)))
+const trackOrderKey = (track: Track) => trackOrderRefs(track)[0] || ''
 const trackOrderRank = (rank: Map<string, number>, track: Track) => {
   for (const ref of trackOrderRefs(track)) {
     if (rank.has(ref)) return rank.get(ref)!
   }
   return Number.MAX_SAFE_INTEGER
 }
+// El backend nunca conoce las canciones locales (solo viven en este navegador),
+// así que cada vez que se refresca playlists[] desde la API hay que volver a
+// mezclarlas adentro. Si hay un orden completo persistido (playlistTrackOrder,
+// guardado al reordenar o al agregar una canción local) se usa para intercalar
+// las locales en su posición real; si no, se las apila al final (estado nuevo).
+const mergeLocalTracksIntoPlaylists = (
+  playlists: Playlist[] = [],
+  localPlaylistTracks: Record<string, Track[]> = {},
+  playlistTrackOrder: Record<string, string[]> = {}
+): Playlist[] =>
+  playlists.map((playlist) => {
+    const localTracks = localPlaylistTracks[playlist.id]
+    if (!localTracks?.length) return playlist
+    const combined = [...playlist.tracks, ...localTracks]
+    const order = playlistTrackOrder[playlist.id]
+    if (!order?.length) return { ...playlist, tracks: combined }
+    const rank = new Map(order.map((key, index) => [key, index]))
+    const sorted = [...combined].sort((a, b) => trackOrderRank(rank, a) - trackOrderRank(rank, b))
+    return { ...playlist, tracks: sorted }
+  })
 const getResponseError = async (res: Response, fallback: string) => {
   const data = await res.json().catch(() => ({}))
   return typeof data?.error === 'string' && data.error.trim() ? data.error : fallback
@@ -707,6 +742,7 @@ const mapBankFromApi = (item: any): BankItem | null =>
     ? {
       id: String(item?.id || ''),
       bankName: String(item?.bankName || ''),
+      bankCode: String(item?.bankCode || ''),
       active: item?.active !== false,
     }
     : null
@@ -732,6 +768,12 @@ const mapBankAccountFromApi = (item: any): BankAccountItem => ({
   accountDocument: String(item?.accountDocument || ''),
   phone: String(item?.phone || ''),
   active: item?.active !== false,
+  isDigital: !!item?.isDigital,
+  email: item?.email ? String(item.email) : undefined,
+  isForeign: !!item?.isForeign,
+  providerName: item?.providerName ? String(item.providerName) : undefined,
+  currencyId: item?.currencyId ? String(item.currencyId) : undefined,
+  currency: mapCurrencyFromApi(item?.currency) || undefined,
   createdAt: item?.createdAt ? String(item.createdAt) : undefined,
 })
 
@@ -843,6 +885,7 @@ export const useLibraryStore = create<LibraryState>()(
       likedSongs: [],
       playlists: [],
       localPlaylistTracks: {},
+      playlistTrackOrder: {},
       libraryCategories: [],
       uploadedPlaylists: [],
       uploadDrafts: [],
@@ -890,7 +933,8 @@ export const useLibraryStore = create<LibraryState>()(
             likedSongs: withPersistBucketTracks(likesData.data || []),
             playlists: mergeLocalTracksIntoPlaylists(
               sortPinnedFirst(withPersistBucketPlaylists(plData.data || [])),
-              get().localPlaylistTracks
+              get().localPlaylistTracks,
+              get().playlistTrackOrder
             ),
             libraryCategories: categoriesData.data || [],
             uploadedPlaylists: sortPinnedFirst(uploadedData.data || []),
@@ -899,7 +943,7 @@ export const useLibraryStore = create<LibraryState>()(
             await get().fetchDjSoldPlaylists()
             await get().fetchDjAlbums()
           }
-          if (useAuthStore.getState().hasScope('dj_sale:read')) await get().fetchDjSharedPlaylists()
+          if (useAuthStore.getState().hasPermission('dj_promotion_view')) await get().fetchDjSharedPlaylists()
         } catch (e) {
           console.error('fetchLibrary error', e)
         } finally {
@@ -2143,13 +2187,19 @@ export const useLibraryStore = create<LibraryState>()(
       addToPlaylist: async (playlistId, track) => {
         const headers = useAuthStore.getState().getHeaders()
         const persistedTrack = withPersistBucket(track)
-        set((s) => ({
-          playlists: s.playlists.map((p) =>
-            p.id === playlistId && !p.tracks.some((t) => t.id === track.id)
-              ? { ...p, tracks: [...p.tracks, persistedTrack] }
-              : p
-          ),
-        }))
+        set((s) => {
+          const existingOrder = s.playlistTrackOrder[playlistId]
+          return {
+            playlists: s.playlists.map((p) =>
+              p.id === playlistId && !p.tracks.some((t) => t.id === track.id)
+                ? { ...p, tracks: [...p.tracks, persistedTrack] }
+                : p
+            ),
+            playlistTrackOrder: existingOrder?.length
+              ? { ...s.playlistTrackOrder, [playlistId]: [...existingOrder, trackOrderKey(persistedTrack)] }
+              : s.playlistTrackOrder,
+          }
+        })
         // If this playlist is the one currently playing, fold the new track into the queue
         // (and re-bake the crossfade) so it plays next without a refresh.
         const updatedPlaylist = get().playlists.find((p) => String(p.id) === String(playlistId))
@@ -2170,6 +2220,10 @@ export const useLibraryStore = create<LibraryState>()(
               ? { ...p, tracks: p.tracks.filter((t) => String(t.id) !== resolvedYtId && String(t.trackId || '') !== resolvedYtId) }
               : p
           ),
+          playlistTrackOrder: {
+            ...s.playlistTrackOrder,
+            [playlistId]: (s.playlistTrackOrder[playlistId] || []).filter((key) => key !== resolvedYtId),
+          },
         }))
         const res = await fetch(getApiUrl(`/library/playlists/${playlistId}/tracks/${encodeURIComponent(resolvedYtId)}`), {
           method: 'DELETE',
@@ -2183,9 +2237,11 @@ export const useLibraryStore = create<LibraryState>()(
         const localTracks = get().localPlaylistTracks[playlistId] || []
         set((s) => {
           const { [playlistId]: _removed, ...restLocalTracks } = s.localPlaylistTracks
+          const { [playlistId]: _removedOrder, ...restOrder } = s.playlistTrackOrder
           return {
             playlists: s.playlists.filter((p) => p.id !== playlistId),
             localPlaylistTracks: restLocalTracks,
+            playlistTrackOrder: restOrder,
           }
         })
         await Promise.all(localTracks.map((track) => deleteOfflineTrackBlob(track).catch(() => {})))
@@ -2205,15 +2261,26 @@ export const useLibraryStore = create<LibraryState>()(
           isLocalOnly: true,
         }
         await saveOfflineTrackBlob(track, track.url, file)
-        set((s) => ({
-          localPlaylistTracks: {
-            ...s.localPlaylistTracks,
-            [playlistId]: [...(s.localPlaylistTracks[playlistId] || []), track],
-          },
-          playlists: s.playlists.map((p) =>
-            String(p.id) === String(playlistId) ? { ...p, tracks: [...p.tracks, track] } : p
-          ),
-        }))
+        set((s) => {
+          const playlist = s.playlists.find((p) => String(p.id) === String(playlistId))
+          const existingOrder = s.playlistTrackOrder[playlistId]
+          const baseOrder = existingOrder?.length
+            ? existingOrder
+            : (playlist?.tracks || []).map(trackOrderKey).filter(Boolean)
+          return {
+            localPlaylistTracks: {
+              ...s.localPlaylistTracks,
+              [playlistId]: [...(s.localPlaylistTracks[playlistId] || []), track],
+            },
+            playlistTrackOrder: {
+              ...s.playlistTrackOrder,
+              [playlistId]: [...baseOrder, trackOrderKey(track)],
+            },
+            playlists: s.playlists.map((p) =>
+              String(p.id) === String(playlistId) ? { ...p, tracks: [...p.tracks, track] } : p
+            ),
+          }
+        })
       },
 
       removeLocalTrackFromPlaylist: async (playlistId, trackId) => {
@@ -2222,6 +2289,10 @@ export const useLibraryStore = create<LibraryState>()(
           localPlaylistTracks: {
             ...s.localPlaylistTracks,
             [playlistId]: (s.localPlaylistTracks[playlistId] || []).filter((t) => String(t.id) !== String(trackId)),
+          },
+          playlistTrackOrder: {
+            ...s.playlistTrackOrder,
+            [playlistId]: (s.playlistTrackOrder[playlistId] || []).filter((key) => key !== String(trackId)),
           },
           playlists: s.playlists.map((p) =>
             String(p.id) === String(playlistId)
@@ -2251,8 +2322,13 @@ export const useLibraryStore = create<LibraryState>()(
         if (!res.ok) throw new Error(await getResponseError(res, 'No se pudo guardar el orden de favoritos'))
       },
 
+      // trackIds es el orden visual COMPLETO (locales + remotas). El backend
+      // solo conoce las remotas, así que se filtran antes del PATCH; pero el
+      // orden completo se guarda en playlistTrackOrder para que una local
+      // mantenga su posición real la próxima vez que se mezcle con el server.
       reorderPlaylistTracks: async (playlistId, trackIds) => {
         const headers = useAuthStore.getState().getHeaders()
+        let remoteIds: string[] = []
         set((s) => ({
           playlists: s.playlists.map((playlist) => {
             if (String(playlist.id) !== String(playlistId)) return playlist
@@ -2262,13 +2338,15 @@ export const useLibraryStore = create<LibraryState>()(
               const rb = trackOrderRank(rank, b)
               return ra - rb
             })
+            remoteIds = sorted.filter((t) => !t.isLocalOnly).map(trackOrderKey).filter(Boolean)
             return { ...playlist, tracks: sorted }
           }),
+          playlistTrackOrder: { ...s.playlistTrackOrder, [playlistId]: trackIds },
         }))
         const res = await fetch(getApiUrl(`/library/playlists/${playlistId}/reorder`), {
           method: 'PATCH',
           headers,
-          body: JSON.stringify({ trackIds }),
+          body: JSON.stringify({ trackIds: remoteIds }),
         })
         if (!res.ok) throw new Error(await getResponseError(res, 'No se pudo guardar el orden de la playlist'))
       },
@@ -2543,6 +2621,7 @@ export const useLibraryStore = create<LibraryState>()(
         likedSongs: state.likedSongs,
         playlists: state.playlists,
         localPlaylistTracks: state.localPlaylistTracks,
+        playlistTrackOrder: state.playlistTrackOrder,
         libraryCategories: state.libraryCategories,
         uploadedPlaylists: state.uploadedPlaylists,
         djSoldPlaylists: state.djSoldPlaylists,
