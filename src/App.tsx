@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type TouchEvent } from 'react'
-import { Routes, Route, Link, useLocation, Navigate, useNavigate } from 'react-router-dom'
+import { Routes, Route, Link, useLocation, Navigate, useNavigate, useSearchParams } from 'react-router-dom'
 import { usePlayerStore } from './stores/playerStore'
 import { useLibraryStore } from './stores/libraryStore'
 import { getSessionIdFromToken, getTokenExpiresAtMs, useAuthStore } from './stores/authStore'
 import type { AuthSessionDevice, MenuItem } from './stores/authStore'
 import type { TrackPromotionItem } from './stores/libraryStore'
 import { cacheTracksInBackground } from './audioCache'
+import { formatDateDisplay } from './utils/promotionHelpers'
 import { useLocalStore } from './stores/localStore'
 import Home from './views/Home'
 import Search from './views/Search'
@@ -24,27 +25,32 @@ import BillingRatesAdmin from './views/BillingRatesAdmin'
 import BankAccountsAdmin from './views/BankAccountsAdmin'
 import CurrenciesAdmin from './views/CurrenciesAdmin'
 import BanksAdmin from './views/BanksAdmin'
+import MembershipPayment from './views/MembershipPayment'
+import MembershipConfigAdmin from './views/MembershipConfigAdmin'
+import MembershipPaymentTypesAdmin from './views/MembershipPaymentTypesAdmin'
+import MembershipReview from './views/MembershipReview'
+import CustomLibraryAdmin from './views/CustomLibraryAdmin'
+import CreateUserAdmin from './views/CreateUserAdmin'
+import ChangePasswordSelf from './views/ChangePasswordSelf'
 import PlaylistDetail from './views/PlaylistDetail'
 import Login from './views/Login'
 import ChangePassword from './views/ChangePassword'
 import ForgotPassword from './views/ForgotPassword'
 import ResetPassword from './views/ResetPassword'
 import TopPromptStack, { topPromptStackOffsetClass, type TopPromptItem } from './components/TopPromptStack'
+import Avatar from './components/Avatar'
 import { getApiUrl } from './config'
 import { notificationSocket } from './services/notificationSocket'
 
 const Icon = ({ name, className = '', style }: { name: string; className?: string; style?: React.CSSProperties }) => (
   <span className={`material-icons ${className}`} style={style}>{name}</span>
 )
-type MembershipPaymentRequest = {
-  id: number
-  paymentDate: string
-  bankName: string
-  amount: number | string
-  referenceNo: string
-  status: 'PENDING' | 'APPROVED' | 'REJECTED'
-  reviewedAt?: string | null
-  createdAt: string
+const SETTINGS_NAV_KEY = '__settings__'
+const resolveAvatarUrl = (value: unknown) => {
+  const raw = String(value || '').trim()
+  if (!raw) return ''
+  if (/^https?:\/\//i.test(raw) || raw.startsWith('data:') || raw.startsWith('blob:')) return raw
+  return getApiUrl(raw)
 }
 const THEME_KEY = 'xtm-theme'
 const THEMES = [
@@ -146,6 +152,7 @@ function RequireAuth({ children }: { children: React.ReactNode }) {
 export default function App() {
   const location = useLocation()
   const navigate = useNavigate()
+  const [searchParams, setSearchParams] = useSearchParams()
   const authPages = ['/login', '/register', '/change-password', '/forgot-password', '/reset-password']
   const isAuthPage = authPages.includes(location.pathname)
 
@@ -155,6 +162,7 @@ export default function App() {
   const hasHydrated = useAuthStore(s => s.hasHydrated)
   const mustChangePassword = useAuthStore(s => s.user?.mustChangePassword)
   const authUser = useAuthStore(s => s.user)
+  const uploadAvatar = useAuthStore(s => s.uploadAvatar)
   const refreshSession = useAuthStore(s => s.refreshSession)
   const refreshMe = useAuthStore(s => s.refreshMe)
   const getMfaStatus = useAuthStore(s => s.getMfaStatus)
@@ -180,6 +188,7 @@ export default function App() {
   const canEditPlaylist = hasPermission('gen_playlist_edit')
   const canCustomLibrary = hasPermission('user_library_custom')
   const canChangeTheme = hasPermission('user_change_theme')
+  const canEditProfile = hasPermission('user_edit_profile')
   const canLikeTrack = hasPermission('gen_track_like')
   const canShare = hasPermission('gen_playlist_share')
   const canViewPeople = hasPermission('gen_people_view')
@@ -198,10 +207,6 @@ export default function App() {
   const releasePromotionPurchase = useLibraryStore(s => s.releasePromotionPurchase)
   const rejectPromotionPurchase = useLibraryStore(s => s.rejectPromotionPurchase)
   const clearLibrarySession = useLibraryStore(s => s.clearSessionData)
-  const libraryCategories = useLibraryStore(s => s.libraryCategories)
-  const createLibraryCategory = useLibraryStore(s => s.createLibraryCategory)
-  const renameLibraryCategory = useLibraryStore(s => s.renameLibraryCategory)
-  const deleteLibraryCategory = useLibraryStore(s => s.deleteLibraryCategory)
 
   const currentTrack = usePlayerStore(s => s.currentTrack)
   const djSoldPlaylistsForArt = useLibraryStore(s => s.djSoldPlaylists)
@@ -231,14 +236,22 @@ export default function App() {
   const [playerToast, setPlayerToast] = useState('')
   const [notifOpen, setNotifOpen] = useState(false)
   const [clearingNotifications, setClearingNotifications] = useState(false)
-  const [settingsOpen, setSettingsOpen] = useState(false)
-  const [categoryManagerOpen, setCategoryManagerOpen] = useState(false)
-  const [categoryNameInput, setCategoryNameInput] = useState('')
-  const [editingCategoryId, setEditingCategoryId] = useState<string | null>(null)
-  const [categorySheetSwipeY, setCategorySheetSwipeY] = useState(0)
-  const [categorySheetDragging, setCategorySheetDragging] = useState(false)
-  const categorySheetStartYRef = useRef<number | null>(null)
-  const [settingsView, setSettingsView] = useState<'main' | 'themes' | 'mfa' | 'sessions' | 'membership'>('main')
+  const [uploadingAvatar, setUploadingAvatar] = useState(false)
+  const avatarFileInputRef = useRef<HTMLInputElement | null>(null)
+  // El panel de "Perfil" (antes un drawer con estado local) ahora vive en la
+  // URL (?panel=account&view=mfa|sessions|themes) para que el botón atrás del
+  // navegador/dispositivo funcione igual que en cualquier otra pantalla: cada
+  // apertura de sub-vista empuja una entrada real al historial.
+  const settingsOpen = searchParams.get('panel') === 'account'
+  const settingsView = (searchParams.get('view') as 'main' | 'themes' | 'mfa' | 'sessions') || 'main'
+  const openSettingsPanel = () => setSearchParams({ panel: 'account' })
+  const openSettingsView = (view: 'themes' | 'mfa' | 'sessions') => setSearchParams({ panel: 'account', view })
+  const closeSettingsPanel = (options?: { replace?: boolean }) => {
+    const next = new URLSearchParams(searchParams)
+    next.delete('panel')
+    next.delete('view')
+    setSearchParams(next, options)
+  }
   const [mfaEnabled, setMfaEnabled] = useState(false)
   const [mfaQrDataUrl, setMfaQrDataUrl] = useState('')
   const [mfaOtpAuth, setMfaOtpAuth] = useState('')
@@ -281,12 +294,6 @@ export default function App() {
   const [sessionsLoading, setSessionsLoading] = useState(false)
   const [sessionsError, setSessionsError] = useState('')
   const [revokingSessionId, setRevokingSessionId] = useState<string | null>(null)
-  const [membershipForm, setMembershipForm] = useState({ paymentDate: '', bankName: '', amount: '', referenceNo: '' })
-  const [membershipLoading, setMembershipLoading] = useState(false)
-  const [membershipHistoryLoading, setMembershipHistoryLoading] = useState(false)
-  const [membershipMessage, setMembershipMessage] = useState('')
-  const [membershipError, setMembershipError] = useState('')
-  const [membershipRequests, setMembershipRequests] = useState<MembershipPaymentRequest[]>([])
   const [playerCommentsOpen, setPlayerCommentsOpen] = useState(false)
   const [trackComments, setTrackComments] = useState<TrackUserComment[]>([])
   const [commentDraft, setCommentDraft] = useState('')
@@ -319,7 +326,6 @@ export default function App() {
       return 'dark'
     }
   })
-  const settingsButtonRef = useRef<HTMLButtonElement | null>(null)
   const notifButtonRef = useRef<HTMLButtonElement | null>(null)
   const notifPanelRef = useRef<HTMLDivElement | null>(null)
   const handledPromotionStateRef = useRef<string | null>(null)
@@ -339,76 +345,6 @@ export default function App() {
     setTimeout(() => setPlayerToast(''), 2200)
   }
 
-  const startEditingCategory = (categoryId: string, name: string) => {
-    setEditingCategoryId(categoryId)
-    setCategoryNameInput(name)
-  }
-
-  const cancelEditingCategory = () => {
-    setEditingCategoryId(null)
-    setCategoryNameInput('')
-  }
-
-  const closeCategoryManager = () => {
-    setCategoryManagerOpen(false)
-    setCategorySheetSwipeY(0)
-    setCategorySheetDragging(false)
-    cancelEditingCategory()
-  }
-
-  const onCategorySheetTouchStart = (e: React.TouchEvent) => {
-    categorySheetStartYRef.current = e.touches[0]?.clientY ?? null
-    setCategorySheetDragging(true)
-  }
-  const onCategorySheetTouchMove = (e: React.TouchEvent) => {
-    const start = categorySheetStartYRef.current
-    if (start == null) return
-    const el = e.currentTarget as HTMLDivElement
-    const dy = (e.touches[0]?.clientY ?? start) - start
-    if (dy <= 0 || el.scrollTop > 0) {
-      if (categorySheetSwipeY !== 0) setCategorySheetSwipeY(0)
-      return
-    }
-    setCategorySheetSwipeY(Math.min(dy, 260))
-  }
-  const onCategorySheetTouchEnd = () => {
-    const offset = categorySheetSwipeY
-    setCategorySheetDragging(false)
-    setCategorySheetSwipeY(0)
-    categorySheetStartYRef.current = null
-    if (offset > 110) closeCategoryManager()
-  }
-
-  const submitCategoryInput = async () => {
-    if (!categoryNameInput.trim()) return
-    if (editingCategoryId) {
-      try {
-        await renameLibraryCategory(editingCategoryId, categoryNameInput.trim())
-      } catch {
-        showPlayerToast('No se pudo renombrar la categoría')
-      }
-      setEditingCategoryId(null)
-      setCategoryNameInput('')
-      return
-    }
-    try {
-      await createLibraryCategory(categoryNameInput.trim())
-      showPlayerToast('Categoría creada')
-    } catch (e: any) {
-      showPlayerToast(e?.message || 'No se pudo crear la categoría')
-    }
-    setCategoryNameInput('')
-  }
-
-  const removeCategory = async (categoryId: string) => {
-    try {
-      await deleteLibraryCategory(categoryId)
-      if (editingCategoryId && String(editingCategoryId) === String(categoryId)) cancelEditingCategory()
-      showPlayerToast('Categoría eliminada')
-    } catch {
-      showPlayerToast('No se pudo eliminar la categoría')
-    }
-  }
 
   const normalizeMenuTitle = (value: string) => String(value || '').trim().toUpperCase()
   const resolveMenuRoute = (title: string) => {
@@ -463,6 +399,10 @@ export default function App() {
       if (libraryIndex >= 0) result.splice(libraryIndex + 1, 0, djsItem)
       else result.push(djsItem)
     }
+
+    // "Perfil" reemplaza el antiguo ícono de engranaje del header: abre el
+    // menú de cuenta/ajustes a pantalla completa en vez de navegar a una ruta.
+    result.push({ to: SETTINGS_NAV_KEY, icon: 'person', label: 'Perfil' })
 
     return result
   }
@@ -536,14 +476,25 @@ export default function App() {
 
   const canBuyPromotions = authUser?.role === 'INSTRUCTOR'
 
+  const handleAvatarPick = async (file: File | null) => {
+    if (!file || !canEditProfile) return
+    setUploadingAvatar(true)
+    try {
+      await uploadAvatar(file)
+      showPlayerToast('Avatar actualizado')
+    } catch (e: any) {
+      showPlayerToast(e?.message || 'No se pudo subir el avatar')
+    } finally {
+      setUploadingAvatar(false)
+    }
+  }
+
   const openProfileEditor = () => {
-    setSettingsOpen(false)
-    setSettingsView('main')
     navigate('/profile')
   }
 
   const openMfaSettings = async () => {
-    setSettingsView('mfa')
+    openSettingsView('mfa')
     setMfaError('')
     setMfaCode('')
     setMfaPassword('')
@@ -652,7 +603,7 @@ export default function App() {
   }
 
   const openSessionsSettings = async () => {
-    setSettingsView('sessions')
+    openSettingsView('sessions')
     setSessionsError('')
     setSessionsLoading(true)
     try {
@@ -662,52 +613,6 @@ export default function App() {
       setSessionDevices([])
     } finally {
       setSessionsLoading(false)
-    }
-  }
-
-  const fetchMembershipRequests = async () => {
-    setMembershipHistoryLoading(true)
-    try {
-      const res = await fetch(getApiUrl('/auth/membership/payment-requests'), {
-        headers: useAuthStore.getState().getHeaders(),
-      })
-      const data = await res.json().catch(() => ({}))
-      if (res.ok && Array.isArray(data.data)) setMembershipRequests(data.data)
-    } finally {
-      setMembershipHistoryLoading(false)
-    }
-  }
-
-  const openMembershipSettings = () => {
-    setSettingsView('membership')
-    setMembershipError('')
-    setMembershipMessage('')
-    void fetchMembershipRequests()
-  }
-
-  const submitMembershipPayment = async () => {
-    setMembershipError('')
-    setMembershipMessage('')
-    if (!membershipForm.paymentDate || !membershipForm.bankName.trim() || !membershipForm.amount.trim() || !membershipForm.referenceNo.trim()) {
-      setMembershipError('Completa fecha, banco, monto y referencia.')
-      return
-    }
-    setMembershipLoading(true)
-    try {
-      const res = await fetch(getApiUrl('/auth/membership/payment-request'), {
-        method: 'POST',
-        headers: useAuthStore.getState().getHeaders(),
-        body: JSON.stringify(membershipForm),
-      })
-      const data = await res.json().catch(() => ({}))
-      if (!res.ok) throw new Error(data.error || 'No se pudo enviar el pago')
-      setMembershipMessage(data.message || 'Pago enviado para validación')
-      setMembershipForm({ paymentDate: '', bankName: '', amount: '', referenceNo: '' })
-      await fetchMembershipRequests()
-    } catch (error: any) {
-      setMembershipError(error?.message || 'No se pudo enviar el pago')
-    } finally {
-      setMembershipLoading(false)
     }
   }
 
@@ -765,7 +670,7 @@ export default function App() {
       if (!useAuthStore.getState().isAuthenticated) return
       stopAndClose()
       setNotifOpen(false)
-      setSettingsOpen(false)
+      closeSettingsPanel({ replace: true })
       setSessionExpiredOpen(true)
     }
   }, [isPlaying, stopAndClose])
@@ -827,7 +732,7 @@ export default function App() {
         }
         stopAndClose()
         setNotifOpen(false)
-        setSettingsOpen(false)
+        closeSettingsPanel({ replace: true })
         setSessionExpiredOpen(true)
       }
 
@@ -1537,6 +1442,20 @@ export default function App() {
     })()
   }
 
+  // Dueño, admin, root o master: gestionan la promoción (aprobar/rechazar
+  // compras), así que van al Centro de Promociones en vez de a la carpeta.
+  const isPromotionManager = (promotion: TrackPromotionItem) =>
+    authUser?.role === 'ADMINISTRADOR' ||
+    authUser?.role === 'ROOT' ||
+    String(promotion.djUser?.id || '') === String(authUser?.id || '') ||
+    hasPermission('dj_master_access')
+
+  // Un comprador solo tiene una carpeta real que abrir si la promoción es
+  // pública (se entrega gratis a todos) o si su compra ya fue liberada —
+  // mientras esté pendiente o fue rechazada no tiene acceso a esa carpeta.
+  const hasPromotionPlaybackAccess = (promotion: TrackPromotionItem) =>
+    !!promotion.isPublic || promotion.purchase?.status === 'RELEASED'
+
   const openPromotionFromNotification = async (notification: any) => {
     const promotionId = String(notification?.payload?.promotionId || '').trim()
     const notificationId = String(notification?.id || '').trim() || 'promotion-open'
@@ -1548,23 +1467,31 @@ export default function App() {
       dismissNotificationLocal(notificationId)
       void markNotificationRead(notificationId).catch(() => null)
       setNotifOpen(false)
-      // The promotion always targets a DJ carpeta (dj-sold playlist). Take the user
-      // straight to that carpeta to see the tracks — same UX as "Notificar a todos" —
-      // instead of a preview modal. Works for public and private promotions: the
-      // carpeta is already shared to the instructor, so Library opens it by playlist
-      // id. Refresh "Pistas de DJ" first so a just-delivered carpeta is present.
-      const carpetaId =
-        promotion.track?.djSoldPlaylistId ||
-        promotion.tracks?.find((t) => t.djSoldPlaylistId)?.djSoldPlaylistId ||
-        ''
-      if (carpetaId) {
-        await useLibraryStore.getState().fetchDjSharedPlaylists().catch(() => null)
-        navigate('/library', { state: { openDjPlaylistId: String(carpetaId) } })
-      } else {
-        // No carpeta reference (legacy promotion): fall back to the preview modal.
-        setPromotionPreview(promotion)
-        void useLibraryStore.getState().fetchDjSharedPlaylists().catch(() => null)
+
+      if (isPromotionManager(promotion)) {
+        navigate(`/dj/promotions/${promotion.id}`)
+        return
       }
+
+      // Comprador con acceso real (pública o compra liberada): ir directo a la
+      // carpeta para ver/reproducir las pistas — misma UX que "Notificar a
+      // todos". Refresca "Pistas de DJ" primero para que la carpeta recién
+      // entregada esté presente.
+      if (hasPromotionPlaybackAccess(promotion)) {
+        const carpetaId =
+          promotion.track?.djSoldPlaylistId ||
+          promotion.tracks?.find((t) => t.djSoldPlaylistId)?.djSoldPlaylistId ||
+          ''
+        if (carpetaId) {
+          await useLibraryStore.getState().fetchDjSharedPlaylists().catch(() => null)
+          navigate('/library', { state: { openDjPlaylistId: String(carpetaId) } })
+          return
+        }
+      }
+      // Sin acceso todavía (compra pendiente/rechazada) o sin carpeta referenciada
+      // (promoción legacy): vista previa de solo lectura.
+      setPromotionPreview(promotion)
+      void useLibraryStore.getState().fetchDjSharedPlaylists().catch(() => null)
     } catch (error: any) {
       showPlayerToast(error?.message || 'No se pudo abrir la promoción')
     } finally {
@@ -1588,25 +1515,34 @@ export default function App() {
           const promotion = await getPromotionById(promotionId)
           if (!promotion) throw new Error('No se pudo cargar la promoción')
           if (cancelled) return
-          // Go straight to the promoted carpeta (same as the notification "Ver").
-          const carpetaId =
-            promotion.track?.djSoldPlaylistId ||
-            promotion.tracks?.find((t) => t.djSoldPlaylistId)?.djSoldPlaylistId ||
-            ''
-          if (carpetaId) {
-            await useLibraryStore.getState().fetchDjSharedPlaylists().catch(() => null)
-            if (cancelled) return
-            // Replace (not push) when read-only: this whole effect run already
-            // consumed the pushed "/library" entry from DjProfile's navigate — add
-            // another and a single back-tap would land on a blank library instead
-            // of the DJ profile.
-            navigate('/library', {
-              state: { openDjPlaylistId: String(carpetaId), readOnly: !!state.readOnly, hidePlayback: !!state.hidePlayback },
-              replace: !!state.readOnly,
-            })
-          } else {
-            setPromotionPreview(promotion)
+
+          if (isPromotionManager(promotion)) {
+            navigate(`/dj/promotions/${promotion.id}`, { replace: !!state.readOnly })
+            return
           }
+
+          // Go straight to the promoted carpeta (same as the notification "Ver"),
+          // only when there's real access (público o compra liberada).
+          if (hasPromotionPlaybackAccess(promotion)) {
+            const carpetaId =
+              promotion.track?.djSoldPlaylistId ||
+              promotion.tracks?.find((t) => t.djSoldPlaylistId)?.djSoldPlaylistId ||
+              ''
+            if (carpetaId) {
+              await useLibraryStore.getState().fetchDjSharedPlaylists().catch(() => null)
+              if (cancelled) return
+              // Replace (not push) when read-only: this whole effect run already
+              // consumed the pushed "/library" entry from DjProfile's navigate — add
+              // another and a single back-tap would land on a blank library instead
+              // of the DJ profile.
+              navigate('/library', {
+                state: { openDjPlaylistId: String(carpetaId), readOnly: !!state.readOnly, hidePlayback: !!state.hidePlayback },
+                replace: !!state.readOnly,
+              })
+              return
+            }
+          }
+          setPromotionPreview(promotion)
         } catch (error: any) {
           if (cancelled) return
           showPlayerToast(error?.message || 'No se pudo abrir la promoción')
@@ -1739,6 +1675,15 @@ export default function App() {
       return
     }
 
+    if (payload?.action === 'membership:approved' || payload?.action === 'membership:rejected') {
+      // Puramente informativo (título/mensaje ya explican el resultado) —
+      // solo refresca el usuario para traer subscriptionActive/vencimiento
+      // actualizados sin esperar al próximo refresh de sesión.
+      await useAuthStore.getState().refreshMe?.().catch(() => null)
+      setNotifOpen(false)
+      return
+    }
+
     setNotifOpen(false)
   }
 
@@ -1758,7 +1703,7 @@ export default function App() {
   const fromSection = (location.state as any)?.fromSection
   const activeNavPath = fromSection
     ? `/${fromSection}`
-    : location.pathname.startsWith('/dj')
+    : (location.pathname.startsWith('/dj') && !location.pathname.startsWith('/dj/promotions'))
       ? '/djs'
       : location.pathname
   const showMfaPrompt = Boolean(
@@ -1772,7 +1717,6 @@ export default function App() {
 
   const handleOpenMfaPrompt = () => {
     setNotifOpen(false)
-    setSettingsOpen(true)
     void openMfaSettings()
   }
   const topPrompts: TopPromptItem[] = [
@@ -1850,22 +1794,6 @@ export default function App() {
                   </span>
                 )}
               </div>
-            </button>
-            <button
-              ref={settingsButtonRef}
-              disabled={downloadBusy}
-              className={`theme-text-secondary hover:text-white transition-all duration-200 ease-out active:scale-95 ${downloadBusy ? 'opacity-50 pointer-events-none' : ''}`}
-              onClick={() => {
-                setNotifOpen(false)
-                setSettingsOpen((prev) => {
-                  const next = !prev
-                  if (next) setSettingsView('main')
-                  return next
-                })
-              }}
-              title="Configuración"
-            >
-              <Icon name="settings" />
             </button>
           </div>
         </header>
@@ -2005,6 +1933,16 @@ export default function App() {
               }
             />
             <Route
+              path="/admin/users/create"
+              element={
+                <RequireAuth>
+                  {mustChangePassword
+                    ? <Navigate to="/change-password" replace />
+                    : (hasPermission('gen_users_create') ? <CreateUserAdmin /> : <Navigate to="/" replace />)}
+                </RequireAuth>
+              }
+            />
+            <Route
               path="/admin/app-versions"
               element={
                 <RequireAuth>
@@ -2065,6 +2003,46 @@ export default function App() {
               }
             />
             <Route
+              path="/membership"
+              element={
+                <RequireAuth>
+                  {mustChangePassword
+                    ? <Navigate to="/change-password" replace />
+                    : (hasPermission('user_membership') ? <MembershipPayment /> : <Navigate to="/" replace />)}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/admin/membership/config"
+              element={
+                <RequireAuth>
+                  {mustChangePassword
+                    ? <Navigate to="/change-password" replace />
+                    : (hasPermission('gen_validate_payment_membership') ? <MembershipConfigAdmin /> : <Navigate to="/" replace />)}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/admin/membership/payment-types"
+              element={
+                <RequireAuth>
+                  {mustChangePassword
+                    ? <Navigate to="/change-password" replace />
+                    : (hasPermission('gen_validate_payment_membership') ? <MembershipPaymentTypesAdmin /> : <Navigate to="/" replace />)}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/admin/membership/requests"
+              element={
+                <RequireAuth>
+                  {mustChangePassword
+                    ? <Navigate to="/change-password" replace />
+                    : (hasPermission('gen_validate_payment_membership') ? <MembershipReview /> : <Navigate to="/" replace />)}
+                </RequireAuth>
+              }
+            />
+            <Route
               path="/dj/promotions"
               element={
                 <RequireAuth>
@@ -2097,6 +2075,26 @@ export default function App() {
             <Route
               path="/profile"
               element={<RequireAuth>{mustChangePassword ? <Navigate to="/change-password" replace /> : <Profile />}</RequireAuth>}
+            />
+            <Route
+              path="/account/change-password"
+              element={
+                <RequireAuth>
+                  {mustChangePassword
+                    ? <Navigate to="/change-password" replace />
+                    : (hasPermission('user_change_password') ? <ChangePasswordSelf /> : <Navigate to="/" replace />)}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/library/categories"
+              element={
+                <RequireAuth>
+                  {mustChangePassword
+                    ? <Navigate to="/change-password" replace />
+                    : (canCustomLibrary ? <CustomLibraryAdmin /> : <Navigate to="/" replace />)}
+                </RequireAuth>
+              }
             />
             <Route path="*" element={<Navigate to={isAuthenticated ? '/' : '/login'} replace />} />
           </Routes>
@@ -2160,7 +2158,7 @@ export default function App() {
       {/* Full-Screen Player */}
       {isExpanded && currentTrack && (
         <div
-          className="fixed inset-0 z-50 flex flex-col text-white overflow-hidden"
+          className="fixed inset-0 z-[3000] flex flex-col text-white overflow-hidden"
           onTouchStart={handlePlayerTouchStart}
           onTouchMove={handlePlayerTouchMove}
           onTouchEnd={handlePlayerTouchEnd}
@@ -2355,87 +2353,6 @@ export default function App() {
         </div>
       )}
 
-      {categoryManagerOpen && (
-        <div className="fixed inset-0 z-[96] flex flex-col justify-end" onClick={closeCategoryManager}>
-          <div className="absolute inset-0 bg-black/60" />
-          <div
-            className="relative liquid-glass-strong rounded-t-2xl p-5 pb-[calc(max(env(safe-area-inset-bottom),12px)+130px)] max-h-[85vh] overflow-y-auto"
-            style={{
-              transform: `translateY(${categorySheetSwipeY}px)`,
-              transition: categorySheetDragging ? 'none' : 'transform 200ms ease-out',
-            }}
-            onClick={(e) => e.stopPropagation()}
-            onTouchStart={onCategorySheetTouchStart}
-            onTouchMove={onCategorySheetTouchMove}
-            onTouchEnd={onCategorySheetTouchEnd}
-            onTouchCancel={onCategorySheetTouchEnd}
-          >
-            <div className="w-12 h-1 rounded-full bg-white/20 mx-auto mb-4" />
-            <h3 className="font-bold text-lg mb-4">Tus categorías</h3>
-            {canCustomLibrary && (
-            <div className="flex gap-2 mb-4">
-              <input
-                value={categoryNameInput}
-                onChange={(e) => setCategoryNameInput(e.target.value)}
-                onKeyDown={(e) => e.key === 'Enter' && void submitCategoryInput()}
-                placeholder="Nombre de la nueva categoría..."
-                className="flex-1 min-w-0 bg-[#222] rounded-lg px-4 py-3 border border-gray-700 focus:border-xtreme-green outline-none"
-              />
-              {editingCategoryId && (
-                <button
-                  onClick={cancelEditingCategory}
-                  className="w-12 rounded-xl theme-soft flex items-center justify-center"
-                  aria-label="Cancelar edición"
-                >
-                  <Icon name="close" className="text-xl" />
-                </button>
-              )}
-              <button
-                onClick={() => void submitCategoryInput()}
-                disabled={!categoryNameInput.trim()}
-                className="w-12 rounded-xl bg-xtreme-green text-black flex items-center justify-center disabled:opacity-50"
-                aria-label={editingCategoryId ? 'Guardar nombre' : 'Agregar categoría'}
-              >
-                <Icon name={editingCategoryId ? 'edit' : 'add'} className="text-2xl" />
-              </button>
-            </div>
-            )}
-            {libraryCategories.length === 0 ? (
-              <p className="text-center text-gray-600 text-sm py-4">No tienes categorías todavía</p>
-            ) : (
-              <div className="flex flex-wrap gap-2">
-                {[...libraryCategories].sort((a, b) => (a.order ?? 0) - (b.order ?? 0)).map((c) => (
-                  <div
-                    key={c.id}
-                    className={`flex items-center gap-1 pl-3 pr-1 py-1 rounded-full theme-soft border ${editingCategoryId === c.id ? 'ring-1 ring-xtreme-green' : ''}`}
-                  >
-                    <span className="text-sm font-semibold max-w-[140px] truncate">{c.name}</span>
-                    {canCustomLibrary && (
-                    <>
-                    <button
-                      onClick={() => startEditingCategory(c.id, c.name)}
-                      className="w-6 h-6 rounded-full flex items-center justify-center text-gray-400 shrink-0"
-                      aria-label="Editar categoría"
-                    >
-                      <Icon name="edit" className="text-sm" />
-                    </button>
-                    <button
-                      onClick={() => void removeCategory(c.id)}
-                      className="w-6 h-6 rounded-full flex items-center justify-center text-red-300 shrink-0"
-                      aria-label="Eliminar categoría"
-                    >
-                      <Icon name="close" className="text-base" />
-                    </button>
-                    </>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
       {/* Player action menu (more_vert) */}
       {playerMenuOpen && currentTrack && (
         <div className="fixed inset-0 z-[95] flex flex-col justify-end">
@@ -2549,7 +2466,7 @@ export default function App() {
                       </button>
                     </div>
                   )}
-                  {n.payload?.promotionId && n.payload?.action !== 'promotion:release' && (
+                  {n.payload?.promotionId && n.payload?.action !== 'promotion:purchased' && (
                     <div className="flex items-center gap-2 mt-3">
                       <button
                         onClick={(e) => {
@@ -2571,7 +2488,7 @@ export default function App() {
                       </button>
                     </div>
                   )}
-                  {n.payload?.action === 'promotion:release' && n.payload?.purchaseId && (
+                  {n.payload?.action === 'promotion:purchased' && n.payload?.purchaseId && (
                     <div className="flex items-center gap-2 mt-3">
                       <button
                         onClick={(e) => {
@@ -2657,8 +2574,8 @@ export default function App() {
                     {promotionPreview.djUser.username ? ` · @${promotionPreview.djUser.username}` : ''}
                   </p>
                   <p className="mt-1 text-xs text-gray-400">
-                    Lanzamiento: {new Date(promotionPreview.releaseDate).toLocaleDateString()}
-                    {promotionPreview.endDate ? ` · Finaliza: ${new Date(promotionPreview.endDate).toLocaleDateString()}` : ''}
+                    Lanzamiento: {formatDateDisplay(promotionPreview.releaseDate)}
+                    {promotionPreview.endDate ? ` · Finaliza: ${formatDateDisplay(promotionPreview.endDate)}` : ''}
                   </p>
                   <div className="mt-4 rounded-xl theme-soft border border-white/10 p-3">
                     <p className="text-xs text-gray-400 uppercase tracking-wider mb-1">Pistas promocionadas</p>
@@ -2686,6 +2603,16 @@ export default function App() {
                       <p className="text-sm font-semibold text-xtreme-green">Disponible en Pistas de DJ.</p>
                     </div>
                   )}
+                  {canBuyPromotions && promotionPreview.purchase?.status === 'PENDING' && (
+                    <div className="mt-4">
+                      <p className="text-sm font-semibold text-amber-300">Tu compra está pendiente de aprobación del DJ.</p>
+                    </div>
+                  )}
+                  {canBuyPromotions && promotionPreview.purchase?.status === 'REJECTED' && (
+                    <div className="mt-4">
+                      <p className="text-sm font-semibold text-red-300">El DJ no aprobó esta compra.</p>
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
@@ -2694,211 +2621,132 @@ export default function App() {
       )}
 
       <div
-        className={`fixed inset-0 z-[85] transition-all duration-300 ${settingsOpen ? 'pointer-events-auto' : 'pointer-events-none'}`}
+        className={`fixed top-[56px] left-0 right-0 bottom-0 z-[45] theme-app-bg transition-transform duration-300 ease-out ${settingsOpen ? 'translate-x-0' : 'translate-x-full pointer-events-none'}`}
       >
-        <button
-          aria-label="Cerrar configuración"
-          className={`absolute inset-0 transition-opacity duration-300 ${settingsOpen ? 'bg-black/50 opacity-100' : 'bg-black/0 opacity-0'}`}
-          onClick={() => {
-            setSettingsOpen(false)
-            setSettingsView('main')
-          }}
-        />
-        <aside
-          className={`absolute right-0 top-[56px] h-[calc(100dvh-56px)] w-[84%] max-w-[320px] liquid-glass-strong border-l border-white/10 p-3 overflow-y-auto no-scrollbar transition-transform duration-300 ease-out ${settingsOpen ? 'translate-x-0' : 'translate-x-full'}`}
-        >
+        <aside className="h-full overflow-y-auto no-scrollbar">
           {settingsView === 'main' ? (
-            <div className="space-y-2">
-              {canChangeTheme && (
-              <button
-                onClick={() => setSettingsView('themes')}
-                className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center justify-between"
-              >
-                <span className="flex items-center gap-2">
-                  <Icon name="palette" className="text-base" />
-                  Cambiar tema
-                </span>
-                <Icon name="chevron_right" className="text-base" />
-              </button>
-              )}
-              <button
-                onClick={() => {
-                  openProfileEditor()
-                }}
-                className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
-              >
-                <Icon name="person" className="text-base" />
-                Editar perfil
-              </button>
-              {canCustomLibrary && (
+            <div className="space-y-5 pb-28">
+              <div className="sticky top-0 liquid-glass z-10 px-4 pt-3 pb-3 flex items-center gap-2">
                 <button
-                  onClick={() => {
-                    setSettingsOpen(false)
-                    setSettingsView('main')
-                    setCategoryManagerOpen(true)
-                  }}
-                  className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
+                  onClick={() => closeSettingsPanel()}
+                  className="w-9 h-9 rounded-full theme-soft theme-pressable flex items-center justify-center shrink-0"
+                  aria-label="Cerrar"
                 >
-                  <Icon name="label" className="text-base" />
-                  Biblioteca Personalizada
+                  <Icon name="arrow_back" />
                 </button>
-              )}
-              {hasPermission('user_mfa') && (
-              <button
-                onClick={() => void openMfaSettings()}
-                className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center justify-between"
-              >
-                <span className="flex items-center gap-2">
-                  <Icon name="shield" className="text-base" />
-                  Seguridad MFA
-                </span>
-                <Icon name="chevron_right" className="text-base" />
-              </button>
-              )}
-              {hasPermission('user_manage_sessions') && (
+                <h1 className="text-lg font-bold truncate flex-1">Perfil</h1>
+              </div>
+
+              <div className="px-4 flex items-center gap-4">
                 <button
-                  onClick={() => void openSessionsSettings()}
-                  className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center justify-between"
+                  onClick={() => canEditProfile && avatarFileInputRef.current?.click()}
+                  disabled={uploadingAvatar || !canEditProfile}
+                  className="relative w-20 h-20 shrink-0"
+                  aria-label="Cambiar avatar"
                 >
-                  <span className="flex items-center gap-2">
-                    <Icon name="devices" className="text-base" />
-                    Sesiones activas
-                  </span>
-                  <Icon name="chevron_right" className="text-base" />
+                  <Avatar
+                    src={resolveAvatarUrl(authUser?.avatarUrl)}
+                    label={authUser?.username || `${authUser?.name || ''} ${authUser?.lastName || ''}`.trim() || '?'}
+                    size={80}
+                    uploading={uploadingAvatar}
+                  />
+                  {!uploadingAvatar && canEditProfile && (
+                    <span className="absolute bottom-0 right-0 w-7 h-7 rounded-full bg-xtreme-green text-black flex items-center justify-center border-2 border-black/40">
+                      <Icon name="photo_camera" className="text-[14px]" />
+                    </span>
+                  )}
                 </button>
-              )}
-              {!isAdmin && hasPermission('user_membership') && (
-                <button
-                  onClick={() => openMembershipSettings()}
-                  className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center justify-between"
-                >
-                  <span className="flex items-center gap-2">
-                    <Icon name="workspace_premium" className="text-base" />
-                    Membresía
-                  </span>
-                  <Icon name="chevron_right" className="text-base" />
-                </button>
-              )}
-              {hasPermission('gen_users_list') && (
-                <button
-                  onClick={() => {
-                    setSettingsOpen(false)
-                    setSettingsView('main')
-                    navigate('/admin/users')
-                  }}
-                  className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
-                >
-                  <Icon name="groups" className="text-base" />
-                  Usuarios
-                </button>
-              )}
-              {hasPermission('gen_permissions_admin') && (
-                <button
-                  onClick={() => {
-                    setSettingsOpen(false)
-                    setSettingsView('main')
-                    navigate('/admin/permissions')
-                  }}
-                  className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
-                >
-                  <Icon name="key" className="text-base" />
-                  Permisos
-                </button>
-              )}
-              {hasPermission('gen_billing_rate_list') && (
-                <button
-                  onClick={() => {
-                    setSettingsOpen(false)
-                    setSettingsView('main')
-                    navigate('/admin/billing-rates')
-                  }}
-                  className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
-                >
-                  <Icon name="currency_exchange" className="text-base" />
-                  Tasas de cambio
-                </button>
-              )}
-              {hasPermission('gen_bank_account_list') && (
-                <button
-                  onClick={() => {
-                    setSettingsOpen(false)
-                    setSettingsView('main')
-                    navigate('/admin/bank-accounts')
-                  }}
-                  className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
-                >
-                  <Icon name="account_balance" className="text-base" />
-                  Cuentas bancarias
-                </button>
-              )}
-              {hasPermission('gen_currency_list') && (
-                <button
-                  onClick={() => {
-                    setSettingsOpen(false)
-                    setSettingsView('main')
-                    navigate('/admin/currencies')
-                  }}
-                  className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
-                >
-                  <Icon name="payments" className="text-base" />
-                  Monedas
-                </button>
-              )}
-              {hasPermission('gen_bank_list') && (
-                <button
-                  onClick={() => {
-                    setSettingsOpen(false)
-                    setSettingsView('main')
-                    navigate('/admin/banks')
-                  }}
-                  className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
-                >
-                  <Icon name="account_balance_wallet" className="text-base" />
-                  Bancos
-                </button>
-              )}
-              {hasPermission('gen_app_versions_view') && (
-                <button
-                  onClick={() => {
-                    setSettingsOpen(false)
-                    setSettingsView('main')
-                    navigate('/admin/app-versions')
-                  }}
-                  className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
-                >
-                  <Icon name="new_releases" className="text-base" />
-                  Versiones App
-                </button>
-              )}
-              {hasPermission('dj_promotion_view') && (
-                <button
-                  onClick={() => {
-                    setSettingsOpen(false)
-                    setSettingsView('main')
-                    navigate('/dj/promotions')
-                  }}
-                  className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
-                >
-                  <Icon name="campaign" className="text-base" />
-                  Promociones DJ
-                </button>
-              )}
+                <input
+                  ref={avatarFileInputRef}
+                  type="file"
+                  accept="image/*"
+                  className="hidden"
+                  onChange={(e) => void handleAvatarPick(e.target.files?.[0] || null)}
+                />
+                <div className="min-w-0">
+                  <p className="text-xl font-black truncate">
+                    {authUser?.name} {authUser?.lastName}
+                  </p>
+                  {authUser?.username && <p className="text-sm text-gray-400 truncate">@{authUser.username}</p>}
+                </div>
+              </div>
+
+              <div className="px-3 space-y-5">
+              {([
+                {
+                  title: 'Cuenta',
+                  items: [
+                    { key: 'profile', visible: true, icon: 'person', label: 'Editar perfil', onClick: () => openProfileEditor() },
+                    { key: 'theme', visible: canChangeTheme, icon: 'palette', label: 'Cambiar tema', onClick: () => openSettingsView('themes') },
+                    { key: 'mfa', visible: hasPermission('user_mfa'), icon: 'shield', label: 'Seguridad MFA', onClick: () => void openMfaSettings() },
+                    { key: 'sessions', visible: hasPermission('user_manage_sessions'), icon: 'devices', label: 'Sesiones activas', onClick: () => void openSessionsSettings() },
+                  ],
+                },
+                {
+                  title: 'XTM',
+                  items: [
+                    { key: 'library', visible: canCustomLibrary, icon: 'label', label: 'Biblioteca Personalizada', onClick: () => navigate('/library/categories') },
+                    { key: 'membership', visible: !isAdmin && hasPermission('user_membership'), icon: 'workspace_premium', label: 'Membresía', onClick: () => navigate('/membership') },
+                    { key: 'dj-promotions', visible: hasPermission('dj_promotion_view'), icon: 'campaign', label: 'Promociones DJ', onClick: () => navigate('/dj/promotions') },
+                  ],
+                },
+                {
+                  title: 'Administración',
+                  items: [
+                    { key: 'users', visible: hasPermission('gen_users_list'), icon: 'groups', label: 'Usuarios', onClick: () => navigate('/admin/users') },
+                    { key: 'permissions', visible: hasPermission('gen_permissions_admin'), icon: 'key', label: 'Permisos', onClick: () => navigate('/admin/permissions') },
+                    { key: 'membership-requests', visible: hasPermission('gen_validate_payment_membership'), icon: 'fact_check', label: 'Revisión de membresía', onClick: () => navigate('/admin/membership/requests') },
+                    { key: 'membership-config', visible: hasPermission('gen_validate_payment_membership'), icon: 'workspace_premium', label: 'Configuración de membresía', onClick: () => navigate('/admin/membership/config') },
+                    { key: 'membership-payment-types', visible: hasPermission('gen_validate_payment_membership'), icon: 'payment', label: 'Tipos de pago (membresía)', onClick: () => navigate('/admin/membership/payment-types') },
+                    { key: 'billing-rates', visible: hasPermission('gen_billing_rate_list'), icon: 'currency_exchange', label: 'Tasas de cambio', onClick: () => navigate('/admin/billing-rates') },
+                    { key: 'bank-accounts', visible: hasPermission('gen_bank_account_list'), icon: 'account_balance', label: 'Cuentas bancarias', onClick: () => navigate('/admin/bank-accounts') },
+                    { key: 'currencies', visible: hasPermission('gen_currency_list'), icon: 'payments', label: 'Monedas', onClick: () => navigate('/admin/currencies') },
+                    { key: 'banks', visible: hasPermission('gen_bank_list'), icon: 'account_balance_wallet', label: 'Bancos', onClick: () => navigate('/admin/banks') },
+                    { key: 'app-versions', visible: hasPermission('gen_app_versions_view'), icon: 'new_releases', label: 'Versiones App', onClick: () => navigate('/admin/app-versions') },
+                  ],
+                },
+              ] as { title: string; items: { key: string; visible: boolean; icon: string; label: string; onClick: () => void }[] }[]).map((section) => {
+                const visibleItems = section.items.filter((item) => item.visible)
+                if (visibleItems.length === 0) return null
+                return (
+                  <div key={section.title}>
+                    <h3 className="text-xs font-bold uppercase tracking-wider theme-text-secondary mb-2 px-1">{section.title}</h3>
+                    <div className="theme-surface border border-white/10 rounded-2xl divide-y divide-white/10 overflow-hidden">
+                      {visibleItems.map((item) => (
+                        <button
+                          key={item.key}
+                          onClick={item.onClick}
+                          className="w-full flex items-center gap-3 px-4 py-3 text-left transition-colors duration-150 ease-out active:scale-[0.99] hover:bg-white/5"
+                        >
+                          <span className="w-9 h-9 rounded-xl theme-soft flex items-center justify-center shrink-0">
+                            <Icon name={item.icon} className="text-lg theme-text-secondary" />
+                          </span>
+                          <span className="flex-1 text-sm font-semibold">{item.label}</span>
+                          <Icon name="chevron_right" className="text-lg theme-text-secondary shrink-0" />
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )
+              })}
               <button
                 onClick={() => {
-                  setSettingsOpen(false)
-                  setSettingsView('main')
+                  closeSettingsPanel()
                   handleLogout()
                 }}
-                className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] text-red-300 hover:bg-white/5 flex items-center gap-2"
+                className="w-full flex items-center gap-3 px-4 py-3 rounded-2xl theme-surface border border-red-400/20 transition-all duration-200 ease-out active:scale-[0.985] hover:bg-white/5 text-red-300"
               >
-                <Icon name="logout" className="text-base" />
-                Cerrar sesión
+                <span className="w-9 h-9 rounded-xl bg-red-500/10 flex items-center justify-center shrink-0">
+                  <Icon name="logout" className="text-lg text-red-300" />
+                </span>
+                <span className="flex-1 text-sm font-semibold text-left">Cerrar sesión</span>
               </button>
+              </div>
             </div>
           ) : settingsView === 'themes' ? (
-            <div className="space-y-2">
+            <div className="space-y-2 p-3 pb-28">
               <button
-                onClick={() => setSettingsView('main')}
+                onClick={() => navigate(-1)}
                 className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
               >
                 <Icon name="arrow_back" className="text-base" />
@@ -2909,8 +2757,7 @@ export default function App() {
                   key={t.id}
                   onClick={() => {
                     setTheme(t.id)
-                    setSettingsOpen(false)
-                    setSettingsView('main')
+                    closeSettingsPanel()
                   }}
                   className={`w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] ${theme === t.id ? 'bg-white/10 text-white' : 'theme-text-secondary hover:bg-white/5 hover:text-white'}`}
                 >
@@ -2919,11 +2766,11 @@ export default function App() {
               ))}
             </div>
           ) : settingsView === 'mfa' ? (
-            <div className="w-full min-w-0 space-y-3 overflow-x-hidden">
+            <div className="w-full min-w-0 space-y-3 overflow-x-hidden p-3 pb-28">
               <button
                 onClick={() => {
-                  setSettingsView('main')
                   setMfaError('')
+                  navigate(-1)
                 }}
                 className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
               >
@@ -3028,125 +2875,12 @@ export default function App() {
                 </div>
               )}
             </div>
-          ) : settingsView === 'membership' ? (
-            <div className="space-y-3">
-              <button
-                onClick={() => {
-                  setSettingsView('main')
-                  setMembershipError('')
-                  setMembershipMessage('')
-                }}
-                className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
-              >
-                <Icon name="arrow_back" className="text-base" />
-                Atrás
-              </button>
-              <div className="px-3">
-                <h3 className="font-bold text-lg">Membresía</h3>
-                <p className="text-xs theme-text-muted mt-1">
-                  Registra los datos de tu pago mensual para que administración valide tu acceso.
-                </p>
-              </div>
-              <div className="mx-3 max-w-full min-w-0 rounded-2xl theme-soft border border-white/10 p-4 space-y-3 overflow-hidden">
-                {membershipMessage && <p className="text-sm text-xtreme-green font-semibold">{membershipMessage}</p>}
-                {membershipError && <p className="text-sm text-red-300 font-semibold">{membershipError}</p>}
-                <div className="min-w-0">
-                  <label className="text-xs theme-text-muted font-semibold uppercase tracking-wider">Fecha de pago</label>
-                  <input
-                    type="date"
-                    value={membershipForm.paymentDate}
-                    onChange={(e) => setMembershipForm((prev) => ({ ...prev, paymentDate: e.target.value }))}
-                    className="mt-1 block w-full max-w-full min-w-0 box-border theme-surface border rounded-xl px-4 py-3 text-sm outline-none focus:border-xtreme-green transition-colors"
-                  />
-                </div>
-                <div className="min-w-0">
-                  <label className="text-xs theme-text-muted font-semibold uppercase tracking-wider">Banco</label>
-                  <input
-                    type="text"
-                    value={membershipForm.bankName}
-                    onChange={(e) => setMembershipForm((prev) => ({ ...prev, bankName: e.target.value }))}
-                    placeholder="Banco"
-                    maxLength={80}
-                    className="mt-1 block w-full max-w-full min-w-0 box-border theme-surface border rounded-xl px-4 py-3 text-sm outline-none focus:border-xtreme-green transition-colors"
-                  />
-                </div>
-                <div className="min-w-0">
-                  <label className="text-xs theme-text-muted font-semibold uppercase tracking-wider">Monto</label>
-                  <input
-                    type="number"
-                    min="0"
-                    step="0.01"
-                    value={membershipForm.amount}
-                    onChange={(e) => setMembershipForm((prev) => ({ ...prev, amount: e.target.value }))}
-                    placeholder="0.00"
-                    className="mt-1 block w-full max-w-full min-w-0 box-border theme-surface border rounded-xl px-4 py-3 text-sm outline-none focus:border-xtreme-green transition-colors"
-                  />
-                </div>
-                <div className="min-w-0">
-                  <label className="text-xs theme-text-muted font-semibold uppercase tracking-wider">Referencia</label>
-                  <input
-                    type="text"
-                    value={membershipForm.referenceNo}
-                    onChange={(e) => setMembershipForm((prev) => ({ ...prev, referenceNo: e.target.value }))}
-                    placeholder="Referencia bancaria"
-                    maxLength={80}
-                    className="mt-1 block w-full max-w-full min-w-0 box-border theme-surface border rounded-xl px-4 py-3 text-sm outline-none focus:border-xtreme-green transition-colors"
-                  />
-                </div>
-                <button
-                  onClick={() => void submitMembershipPayment()}
-                  disabled={membershipLoading}
-                  className="w-full max-w-full min-w-0 box-border btn-base btn-primary py-3 rounded-xl disabled:opacity-60"
-                >
-                  {membershipLoading ? 'Enviando...' : 'Enviar pago'}
-                </button>
-              </div>
-              <div className="mx-3 max-w-full min-w-0 rounded-2xl theme-soft border border-white/10 p-4 overflow-hidden">
-                <div className="flex items-center justify-between gap-2 mb-3">
-                  <h4 className="text-sm font-bold">Historial de membresía</h4>
-                  {membershipHistoryLoading && (
-                    <div className="w-4 h-4 border-2 border-xtreme-green border-t-transparent rounded-full animate-spin" />
-                  )}
-                </div>
-                {!membershipHistoryLoading && membershipRequests.length === 0 ? (
-                  <p className="text-xs theme-text-muted">Aún no has registrado pagos de membresía.</p>
-                ) : (
-                  <div className="space-y-2 max-h-[240px] overflow-y-auto no-scrollbar pr-1">
-                    {membershipRequests.map((request) => {
-                      const statusMeta =
-                        request.status === 'APPROVED'
-                          ? { label: 'Aprobada', cls: 'text-emerald-300 bg-emerald-500/15 border-emerald-400/25' }
-                          : request.status === 'REJECTED'
-                            ? { label: 'Rechazada', cls: 'text-red-300 bg-red-500/15 border-red-400/25' }
-                            : { label: 'Pendiente', cls: 'text-amber-300 bg-amber-500/15 border-amber-400/25' }
-                      return (
-                        <div key={request.id} className="rounded-xl theme-surface border border-white/10 p-3 min-w-0 overflow-hidden">
-                          <div className="flex items-start justify-between gap-2">
-                            <div className="min-w-0">
-                              <p className="text-sm font-semibold truncate">
-                                {request.bankName} · ${Number(request.amount || 0).toFixed(2)}
-                              </p>
-                              <p className="text-xs theme-text-muted truncate">
-                                {new Date(request.paymentDate).toLocaleDateString()} · Ref: {request.referenceNo}
-                              </p>
-                            </div>
-                            <span className={`shrink-0 text-[11px] font-bold px-2 py-1 rounded-full border ${statusMeta.cls}`}>
-                              {statusMeta.label}
-                            </span>
-                          </div>
-                        </div>
-                      )
-                    })}
-                  </div>
-                )}
-              </div>
-            </div>
           ) : (
-            <div className="space-y-3">
+            <div className="space-y-3 p-3 pb-28">
               <button
                 onClick={() => {
-                  setSettingsView('main')
                   setSessionsError('')
+                  navigate(-1)
                 }}
                 className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
               >
@@ -3271,7 +3005,30 @@ export default function App() {
         >
           <div className="h-[62px] rounded-[24px] theme-nav-panel flex items-center">
             {NAV.map(item => {
-              const isNavActive = item.to === '/' ? activeNavPath === '/' : activeNavPath.startsWith(item.to)
+              const isSettingsTab = item.to === SETTINGS_NAV_KEY
+              const isNavActive = isSettingsTab
+                ? settingsOpen
+                : !settingsOpen && (item.to === '/' ? activeNavPath === '/' : activeNavPath.startsWith(item.to))
+              const sharedClassName = `mx-1 flex-1 flex flex-col items-center justify-center rounded-xl h-[52px] transition-all duration-250 ease-out active:scale-[0.97]
+                   ${isNavActive
+                      ? 'theme-nav-active'
+                      : 'text-gray-500 hover:text-gray-200 hover:bg-white/[0.04] hover:-translate-y-[1px] hover:shadow-[inset_0_1px_0_rgba(255,255,255,0.05),0_8px_14px_rgba(0,0,0,0.22)]'}`
+              if (isSettingsTab) {
+                return (
+                  <button
+                    key={item.to}
+                    type="button"
+                    onClick={() => {
+                      setNotifOpen(false)
+                      openSettingsPanel()
+                    }}
+                    className={sharedClassName}
+                  >
+                    <Icon name={item.icon} className="text-[22px]" />
+                    <span className="text-[10px] font-semibold">{item.label}</span>
+                  </button>
+                )
+              }
               return (
                 <Link key={item.to} to={item.to}
                   draggable={false}
@@ -3281,11 +3038,7 @@ export default function App() {
                     const target = e.currentTarget as HTMLAnchorElement
                     window.setTimeout(() => target.blur(), 0)
                   }}
-                  className={`mx-1 flex-1 flex flex-col items-center justify-center rounded-xl h-[52px] transition-all duration-250 ease-out active:scale-[0.97]
-                   ${isNavActive
-                      ? 'theme-nav-active'
-                      : 'text-gray-500 hover:text-gray-200 hover:bg-white/[0.04] hover:-translate-y-[1px] hover:shadow-[inset_0_1px_0_rgba(255,255,255,0.05),0_8px_14px_rgba(0,0,0,0.22)]'}`
-                  }>
+                  className={sharedClassName}>
                   <Icon name={item.icon} className="text-[22px]" />
                   <span className="text-[10px] font-semibold">{item.label}</span>
                 </Link>

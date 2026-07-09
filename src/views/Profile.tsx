@@ -1,9 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useAuthStore } from '../stores/authStore'
-import { usePlayerStore } from '../stores/playerStore'
 import { getApiUrl } from '../config'
-import ChangePasswordSheet from '../components/ChangePasswordSheet'
 import Avatar from '../components/Avatar'
 import { Skeleton } from '../components/Skeleton'
 
@@ -60,7 +58,6 @@ export default function Profile() {
   const [savingUsername, setSavingUsername] = useState(false)
   const [uploadingAvatar, setUploadingAvatar] = useState(false)
   const [toast, setToast] = useState('')
-  const [changePasswordOpen, setChangePasswordOpen] = useState(false)
   const [socials, setSocials] = useState<Record<SocialKey, string>>({ instagram: '', facebook: '', tiktok: '' })
   const [editingSocial, setEditingSocial] = useState<SocialKey | null>(null)
   const [socialDraft, setSocialDraft] = useState('')
@@ -72,9 +69,6 @@ export default function Profile() {
   const [savingPhone, setSavingPhone] = useState(false)
   const [socialsLoading, setSocialsLoading] = useState(true)
   const [phoneLoading, setPhoneLoading] = useState(true)
-  const currentTrack = usePlayerStore((s) => s.currentTrack)
-  const isPlayerExpanded = usePlayerStore((s) => s.isExpanded)
-  const hasMiniPlayer = !!currentTrack && !isPlayerExpanded
   const fileInputRef = useRef<HTMLInputElement | null>(null)
 
   const label = authUser?.username || `${authUser?.name || ''} ${authUser?.lastName || ''}`.trim() || '?'
@@ -372,7 +366,7 @@ export default function Profile() {
         <div className="px-4 mt-6">
           <h2 className="text-xs font-bold uppercase tracking-wider text-gray-400 mb-3">Seguridad</h2>
           <button
-            onClick={() => setChangePasswordOpen(true)}
+            onClick={() => navigate('/account/change-password')}
             className="w-full flex items-center justify-between rounded-2xl theme-surface border border-white/10 p-4 theme-pressable"
           >
             <span className="flex items-center gap-3 text-sm font-semibold">
@@ -465,18 +459,15 @@ export default function Profile() {
           <div className="flex items-center gap-3 p-4">
             <Icon name="badge" className="text-gray-400 text-[18px] shrink-0" />
             <span className="text-sm text-gray-400 flex-1">Rol</span>
-            <span className="text-sm font-semibold">{ROLE_LABELS[authUser?.role || ''] || 'Sin rol'}</span>
+            <div className="flex items-center gap-2">
+              <span className="text-sm font-semibold">{ROLE_LABELS[authUser?.role || ''] || 'Sin rol'}</span>
+              {authUser?.permissions?.includes('dj_master_access') && (
+                <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-purple-500/15 text-purple-300">DJ Master</span>
+              )}
+            </div>
           </div>
         </div>
       </div>
-
-      {changePasswordOpen && (
-        <ChangePasswordSheet
-          hasMiniPlayer={hasMiniPlayer}
-          onClose={() => setChangePasswordOpen(false)}
-          onSuccess={showToast}
-        />
-      )}
 
       {toast && (
         <div className="fixed bottom-36 left-1/2 -translate-x-1/2 bg-[#282828] text-white text-sm font-semibold px-5 py-2.5 rounded-full shadow-xl z-[230] fade-in-up">

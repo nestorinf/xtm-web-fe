@@ -17,6 +17,7 @@ interface AuthUser {
   subscriptionStartedAt?: string | null
   mfaEnabled?: boolean
   menus?: MenuItem[]
+  membershipCurrentDueDate?: string | null
 }
 type AuthRole = AuthUser['role']
 
@@ -99,6 +100,20 @@ export const shouldRefreshTokenSoon = (token: string | null, windowMs = 5 * 60 *
   const expiresAt = getTokenExpiresAtMs(token)
   if (!expiresAt) return false
   return expiresAt - Date.now() <= windowMs
+}
+
+// Día-a-día exacto (no comparación de timestamps con horas distintas) — mismo
+// criterio "day-level" que ya usa el backend para vencimientos de membresía.
+export const isMembershipExpiringTomorrow = (dueDateIso?: string | null): boolean => {
+  if (!dueDateIso) return false
+  const due = new Date(dueDateIso)
+  if (Number.isNaN(due.getTime())) return false
+  const startOfDue = new Date(due)
+  startOfDue.setHours(0, 0, 0, 0)
+  const startOfTomorrow = new Date()
+  startOfTomorrow.setDate(startOfTomorrow.getDate() + 1)
+  startOfTomorrow.setHours(0, 0, 0, 0)
+  return startOfDue.getTime() === startOfTomorrow.getTime()
 }
 
 const patchUserFromToken = (token: string | null, user: AuthUser | null): AuthUser | null => {
@@ -322,13 +337,14 @@ export const useAuthStore = create<AuthState>()(
         const data = await res.json()
         if (!res.ok) throw new Error(data.error || 'Error al cambiar contraseña')
         if (data?.user) {
+          const nextUser = patchUserFromToken(get().token, data.user)
           const nextMenus: MenuItem[] = Array.isArray(data?.menus)
             ? data.menus
-            : Array.isArray(data.user?.menus)
-              ? data.user.menus
+            : Array.isArray(nextUser?.menus)
+              ? nextUser!.menus!
               : get().menus
           persistMenus(nextMenus)
-          set({ user: data.user, menus: nextMenus })
+          set({ user: nextUser, menus: nextMenus })
         } else {
           set(s => ({
             user: s.user
@@ -518,13 +534,14 @@ export const useAuthStore = create<AuthState>()(
         const data = await res.json()
         if (!res.ok) throw new Error(data.error || 'No se pudo actualizar username')
         if (data?.user) {
+          const nextUser = patchUserFromToken(get().token, data.user)
           const nextMenus: MenuItem[] = Array.isArray(data?.menus)
             ? data.menus
-            : Array.isArray(data.user?.menus)
-              ? data.user.menus
+            : Array.isArray(nextUser?.menus)
+              ? nextUser!.menus!
               : get().menus
           persistMenus(nextMenus)
-          set({ user: data.user, menus: nextMenus })
+          set({ user: nextUser, menus: nextMenus })
         }
       },
 
@@ -578,13 +595,14 @@ export const useAuthStore = create<AuthState>()(
         const data = await res.json().catch(() => ({}))
         if (!res.ok) throw new Error(data?.error || 'No se pudo subir el avatar')
         if (data?.user) {
+          const nextUser = patchUserFromToken(get().token, data.user)
           const nextMenus: MenuItem[] = Array.isArray(data?.menus)
             ? data.menus
-            : Array.isArray(data.user?.menus)
-              ? data.user.menus
+            : Array.isArray(nextUser?.menus)
+              ? nextUser!.menus!
               : get().menus
           persistMenus(nextMenus)
-          set({ user: data.user, menus: nextMenus })
+          set({ user: nextUser, menus: nextMenus })
         }
       },
 

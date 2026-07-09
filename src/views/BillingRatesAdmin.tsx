@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom'
 import DatePicker from 'react-datepicker'
 import 'react-datepicker/dist/react-datepicker.css'
 import { useLibraryStore, formatCurrencySelectorLabel, type BillingRateItem } from '../stores/libraryStore'
-import { parseDateInputValue, formatDateInputValue } from '../utils/promotionHelpers'
+import { parseDateInputValue, formatDateInputValue, formatDateDisplay } from '../utils/promotionHelpers'
 import { useAuthStore } from '../stores/authStore'
 
 const Icon = ({ name, className = '' }: { name: string; className?: string }) => (
@@ -12,12 +12,30 @@ const Icon = ({ name, className = '' }: { name: string; className?: string }) =>
 
 type RateForm = {
   currencyId: string
+  rateName: string
   average: string
   dateRate: string
   available: boolean
 }
 
-const EMPTY_FORM: RateForm = { currencyId: '', average: '', dateRate: '', available: true }
+type InverseForm = {
+  enabled: boolean
+  currencyId: string
+  average: string
+  dateRate: string
+}
+
+type FieldErrors = {
+  currencyId?: string
+  rateName?: string
+  average?: string
+  dateRate?: string
+  inverseCurrencyId?: string
+  inverseAverage?: string
+}
+
+const EMPTY_FORM: RateForm = { currencyId: '', rateName: '', average: '', dateRate: '', available: true }
+const EMPTY_INVERSE: InverseForm = { enabled: false, currencyId: '', average: '1', dateRate: '' }
 
 export default function BillingRatesAdmin() {
   const navigate = useNavigate()
@@ -36,10 +54,16 @@ export default function BillingRatesAdmin() {
   const [error, setError] = useState('')
   const [editing, setEditing] = useState<BillingRateItem | null>(null)
   const [form, setForm] = useState<RateForm>(EMPTY_FORM)
+  const [inverse, setInverse] = useState<InverseForm>(EMPTY_INVERSE)
+  // Mientras el usuario no toque la fecha de la tasa inversa a mano, se
+  // mantiene sincronizada con la fecha de la tasa principal (sigue siendo
+  // opcional/editable, solo cambia el valor por defecto).
+  const [inverseDateTouched, setInverseDateTouched] = useState(false)
   const [previewLoading, setPreviewLoading] = useState(false)
   const [previewWarning, setPreviewWarning] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [formError, setFormError] = useState('')
+  const [fieldErrors, setFieldErrors] = useState<FieldErrors>({})
   const [toast, setToast] = useState('')
 
   const showToast = (msg: string) => {
@@ -60,10 +84,17 @@ export default function BillingRatesAdmin() {
     })()
   }, [])
 
+  // La lista solo muestra tasas activas — "Eliminar" es un soft-delete
+  // (active:false) en el backend, pero desaparece de este listado.
+  const visibleBillingRates = billingRates.filter((r) => r.active)
+
   const resetForm = () => {
     setEditing(null)
     setForm(EMPTY_FORM)
+    setInverse(EMPTY_INVERSE)
+    setInverseDateTouched(false)
     setFormError('')
+    setFieldErrors({})
     setPreviewWarning('')
   }
 
@@ -72,28 +103,40 @@ export default function BillingRatesAdmin() {
     setEditing(rate)
     setForm({
       currencyId: rate.currency?.id || '',
+      rateName: rate.rateName || '',
       average: String(rate.average ?? ''),
       dateRate: rate.dateRate ? rate.dateRate.slice(0, 10) : '',
       available: rate.available,
     })
+    setInverse(EMPTY_INVERSE)
+    setInverseDateTouched(false)
     setFormError('')
+    setFieldErrors({})
     setPreviewWarning('')
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }
 
   const handleCurrencyChange = async (currencyId: string) => {
-    setForm((prev) => ({ ...prev, currencyId }))
+    // Limpia promedio y fecha de la moneda anterior — nunca deben quedar
+    // pegados al cambiar de moneda, se rellenan de nuevo solo si el preview
+    // automático trae datos para la nueva.
+    setForm((prev) => ({ ...prev, currencyId, average: '', dateRate: '' }))
+    setFieldErrors((prev) => ({ ...prev, currencyId: undefined, average: undefined, dateRate: undefined }))
     setPreviewWarning('')
+    // La tasa inversa no puede compartir moneda con la tasa principal.
+    setInverse((prev) => (prev.currencyId === currencyId ? { ...prev, currencyId: '' } : prev))
     if (!currencyId || editing) return
     setPreviewLoading(true)
     try {
       const preview = await previewBillingRate(currencyId)
       if (preview.average != null && preview.dateRate) {
+        const nextDateRate = preview.dateRate!.slice(0, 10)
         setForm((prev) => ({
           ...prev,
           average: String(preview.average),
-          dateRate: preview.dateRate!.slice(0, 10),
+          dateRate: nextDateRate,
         }))
+        setInverse((prev) => (inverseDateTouched ? prev : { ...prev, dateRate: nextDateRate }))
       } else {
         setPreviewWarning('No se pudo obtener la tasa automáticamente. Complétala manualmente.')
       }
@@ -104,29 +147,66 @@ export default function BillingRatesAdmin() {
     }
   }
 
+  const handleDelete = async () => {
+    if (!editing) return
+    if (!window.confirm('¿Eliminar esta tasa de cambio? Dejará de estar disponible.')) return
+    setSubmitting(true)
+    try {
+      await updateBillingRate(editing.id, { active: false })
+      showToast('Tasa eliminada')
+      resetForm()
+    } catch (e: any) {
+      setFormError(e?.message || 'No se pudo eliminar la tasa de cambio')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
   const handleSubmit = async () => {
     setFormError('')
     const average = Number(form.average)
-    if (!editing && !form.currencyId) return setFormError('Selecciona una moneda')
-    if (!average || average <= 0) return setFormError('Ingresa un promedio válido')
-    if (!form.dateRate) return setFormError('Ingresa la fecha de actualización')
+    const rateName = form.rateName.trim()
+    const errors: FieldErrors = {
+      currencyId: !editing && !form.currencyId ? 'Selecciona una moneda' : undefined,
+      rateName: !rateName ? 'Ingresa el nombre de la tasa' : (rateName.length > 10 ? 'Máximo 10 caracteres' : undefined),
+      average: !average || average <= 0 ? 'Ingresa un promedio válido' : undefined,
+      dateRate: !form.dateRate ? 'Ingresa la fecha de actualización' : undefined,
+    }
+    if (!editing && inverse.enabled) {
+      const inverseAverage = Number(inverse.average)
+      errors.inverseCurrencyId = !inverse.currencyId ? 'Selecciona la moneda de la tasa inversa' : undefined
+      errors.inverseAverage = !inverseAverage || inverseAverage <= 0 ? 'Ingresa un promedio válido' : undefined
+    }
+    setFieldErrors(errors)
+    if (Object.values(errors).some(Boolean)) return
     setSubmitting(true)
     try {
       if (editing) {
         await updateBillingRate(editing.id, {
+          rateName,
           average,
           dateRate: form.dateRate,
           available: form.available,
         })
         showToast('Tasa actualizada')
       } else {
+        // Las tasas siempre nacen "disponibles" — ese campo ya no se expone
+        // en este formulario, el backend lo fuerza igual como respaldo.
         await createBillingRate({
           currencyId: form.currencyId,
+          rateName,
           average,
           dateRate: form.dateRate,
-          available: form.available,
         })
-        showToast('Tasa creada')
+        if (inverse.enabled) {
+          await createBillingRate({
+            currencyId: inverse.currencyId,
+            rateName,
+            average: Number(inverse.average),
+            dateRate: inverse.dateRate || undefined,
+          })
+        }
+        showToast(inverse.enabled ? 'Tasa y tasa inversa creadas' : 'Tasa creada')
       }
       resetForm()
     } catch (e: any) {
@@ -152,85 +232,212 @@ export default function BillingRatesAdmin() {
 
       <div className="px-4 mt-4 space-y-4">
         {(editing ? canEdit : canCreate) && (
-        <div className="theme-surface border border-white/10 rounded-2xl p-4 space-y-2">
-          <p className="text-sm font-bold">{editing ? 'Editar tasa' : 'Nueva tasa'}</p>
-          {formError && <p className="text-xs text-red-400">{formError}</p>}
+          <div className="theme-surface border border-white/10 rounded-2xl p-4 space-y-2">
+            <p className="text-sm font-bold">{editing ? 'Editar tasa' : 'Nueva tasa'}</p>
+            {formError && <p className="text-xs text-red-400">{formError}</p>}
 
-          {!editing && (
-            <select
-              className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
-              value={form.currencyId}
-              onChange={(e) => void handleCurrencyChange(e.target.value)}
-            >
-              <option value="">Selecciona una moneda</option>
-              {currencies.map((c) => (
-                <option key={c.id} value={c.id}>{formatCurrencySelectorLabel(c)}</option>
-              ))}
-            </select>
-          )}
-          {editing && (
-            <p className="text-sm theme-text-secondary">
-              Moneda: <span className="font-semibold">{editing.currency ? formatCurrencySelectorLabel(editing.currency) : ''}</span>
-            </p>
-          )}
+            <div>
+              <input
+                type="text"
+                maxLength={10}
+                className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
+                placeholder="Nombre de la tasa (ej. BCV)"
+                value={form.rateName}
+                onChange={(e) => {
+                  setForm((prev) => ({ ...prev, rateName: e.target.value }))
+                  setFieldErrors((prev) => ({ ...prev, rateName: undefined }))
+                }}
+              />
+              {fieldErrors.rateName && <p className="text-xs text-red-400 mt-1">{fieldErrors.rateName}</p>}
+            </div>
 
-          {previewLoading && <p className="text-xs theme-text-secondary">Consultando tasa actual...</p>}
-          {previewWarning && <p className="text-xs text-amber-300">{previewWarning}</p>}
+            {!editing && (
+              <div>
+                <select
+                  className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
+                  value={form.currencyId}
+                  onChange={(e) => void handleCurrencyChange(e.target.value)}
+                >
+                  <option value="">Selecciona una moneda</option>
+                  {currencies.map((c) => (
+                    <option key={c.id} value={c.id}>{c.iso4217}</option>
+                  ))}
+                </select>
+                {fieldErrors.currencyId && <p className="text-xs text-red-400 mt-1">{fieldErrors.currencyId}</p>}
+              </div>
+            )}
+            {editing && (
+              <p className="text-sm theme-text-secondary">
+                Moneda: <span className="font-semibold">{editing.currency ? formatCurrencySelectorLabel(editing.currency) : ''}</span>
+              </p>
+            )}
 
-          <input
-            type="number"
-            step="0.01"
-            className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
-            placeholder="Promedio"
-            value={form.average}
-            onChange={(e) => setForm((prev) => ({ ...prev, average: e.target.value }))}
-          />
-          <DatePicker
-            selected={parseDateInputValue(form.dateRate)}
-            onChange={(date) => setForm((prev) => ({ ...prev, dateRate: formatDateInputValue(date as Date | null) }))}
-            dateFormat="yyyy-MM-dd"
-            placeholderText="Fecha de la tasa"
-            showMonthDropdown
-            showYearDropdown
-            dropdownMode="select"
-            className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
-            calendarClassName="xtm-datepicker theme-surface border border-white/10"
-            popperClassName="z-[290]"
-            autoComplete="off"
-            wrapperClassName="w-full"
-          />
-          <label className="flex items-center gap-2 py-1">
-            <input
-              type="checkbox"
-              checked={form.available}
-              onChange={(e) => setForm((prev) => ({ ...prev, available: e.target.checked }))}
-            />
-            <span className="text-sm">Disponible</span>
-          </label>
-          {form.available && (
-            <p className="text-xs theme-text-secondary">
-              Al activarla se desactivará la tasa anterior de esta moneda.
-            </p>
-          )}
+            {previewLoading && <p className="text-xs theme-text-secondary">Consultando tasa actual...</p>}
+            {previewWarning && <p className="text-xs text-amber-300">{previewWarning}</p>}
 
-          <div className="flex gap-2 pt-1">
+            <div>
+              <input
+                type="number"
+                step="0.01"
+                className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
+                placeholder="Promedio"
+                value={form.average}
+                onChange={(e) => {
+                  setForm((prev) => ({ ...prev, average: e.target.value }))
+                  setFieldErrors((prev) => ({ ...prev, average: undefined }))
+                }}
+              />
+              {fieldErrors.average && <p className="text-xs text-red-400 mt-1">{fieldErrors.average}</p>}
+            </div>
+            <div>
+              <DatePicker
+                selected={parseDateInputValue(form.dateRate)}
+                onChange={(date) => {
+                  const nextDateRate = formatDateInputValue(date as Date | null)
+                  setForm((prev) => ({ ...prev, dateRate: nextDateRate }))
+                  setFieldErrors((prev) => ({ ...prev, dateRate: undefined }))
+                  setInverse((prev) => (inverseDateTouched ? prev : { ...prev, dateRate: nextDateRate }))
+                }}
+                dateFormat="yyyy-MM-dd"
+                placeholderText="Fecha de la tasa"
+                showMonthDropdown
+                showYearDropdown
+                dropdownMode="select"
+                className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
+                calendarClassName="xtm-datepicker theme-surface border border-white/10"
+                popperClassName="z-[290]"
+                autoComplete="off"
+                wrapperClassName="w-full"
+              />
+              {fieldErrors.dateRate && <p className="text-xs text-red-400 mt-1">{fieldErrors.dateRate}</p>}
+            </div>
+
+            {editing ? (
+              <>
+                <label className="flex items-center gap-2 py-1">
+                  <input
+                    type="checkbox"
+                    checked={form.available}
+                    onChange={(e) => setForm((prev) => ({ ...prev, available: e.target.checked }))}
+                  />
+                  <span className="text-sm">Disponible</span>
+                </label>
+                {form.available && (
+                  <p className="text-xs theme-text-secondary">
+                    Al activarla se desactivará la tasa anterior de esta moneda.
+                  </p>
+                )}
+              </>
+            ) : (
+              <p className="text-xs theme-text-secondary">
+                Las tasas se crean siempre como disponibles.
+              </p>
+            )}
+
+            {!editing && (
+              <div className="pt-1 border-t border-white/10">
+                <label className="flex items-center gap-2 py-2">
+                  <input
+                    type="checkbox"
+                    checked={inverse.enabled}
+                    onChange={(e) => {
+                      const enabled = e.target.checked
+                      setInverse((prev) => ({
+                        ...prev,
+                        enabled,
+                        dateRate: enabled && !inverseDateTouched ? form.dateRate : prev.dateRate,
+                      }))
+                    }}
+                  />
+                  <span className="text-sm">Tasa inversa</span>
+                </label>
+                {inverse.enabled && (
+                  <div className="space-y-2 pl-1">
+                    <p className="text-xs theme-text-secondary">
+                      Crea además esta misma tasa expresada en otra moneda (promedio 1 por defecto, editable).
+                    </p>
+                    <div>
+                      <select
+                        className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
+                        value={inverse.currencyId}
+                        onChange={(e) => {
+                          setInverse((prev) => ({ ...prev, currencyId: e.target.value }))
+                          setFieldErrors((prev) => ({ ...prev, inverseCurrencyId: undefined }))
+                        }}
+                      >
+                        <option value="">Selecciona la moneda de la tasa inversa</option>
+                        {currencies.filter((c) => c.id !== form.currencyId).map((c) => (
+                          <option key={c.id} value={c.id}>{c.iso4217}</option>
+                        ))}
+                      </select>
+                      {fieldErrors.inverseCurrencyId && <p className="text-xs text-red-400 mt-1">{fieldErrors.inverseCurrencyId}</p>}
+                    </div>
+                    <div>
+                      <input
+                        type="number"
+                        step="0.01"
+                        className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
+                        placeholder="Promedio"
+                        value={inverse.average}
+                        onChange={(e) => {
+                          setInverse((prev) => ({ ...prev, average: e.target.value }))
+                          setFieldErrors((prev) => ({ ...prev, inverseAverage: undefined }))
+                        }}
+                      />
+                      {fieldErrors.inverseAverage && <p className="text-xs text-red-400 mt-1">{fieldErrors.inverseAverage}</p>}
+                    </div>
+                    <div>
+                      <DatePicker
+                        selected={parseDateInputValue(inverse.dateRate)}
+                        onChange={(date) => {
+                          setInverseDateTouched(true)
+                          setInverse((prev) => ({ ...prev, dateRate: formatDateInputValue(date as Date | null) }))
+                        }}
+                        dateFormat="yyyy-MM-dd"
+                        placeholderText="Fecha (opcional)"
+                        showMonthDropdown
+                        showYearDropdown
+                        dropdownMode="select"
+                        isClearable
+                        className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
+                        calendarClassName="xtm-datepicker theme-surface border border-white/10"
+                        popperClassName="z-[290]"
+                        autoComplete="off"
+                        wrapperClassName="w-full"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="flex gap-2 pt-1">
+              {editing && (
+                <button
+                  onClick={resetForm}
+                  className="flex-1 py-2 rounded-xl bg-white/10 text-sm font-bold transition-opacity"
+                >
+                  Cancelar
+                </button>
+              )}
+              <button
+                onClick={() => void handleSubmit()}
+                disabled={submitting}
+                className="flex-1 py-2 rounded-xl bg-xtreme-green text-black font-bold text-sm transition-opacity disabled:opacity-50"
+              >
+                {submitting ? (editing ? 'Guardando…' : 'Creando…') : (editing ? 'Editar tasa' : 'Crear tasa')}
+              </button>
+            </div>
             {editing && (
               <button
-                onClick={resetForm}
-                className="flex-1 py-2 rounded-xl bg-white/10 text-sm font-bold transition-opacity"
+                onClick={() => void handleDelete()}
+                disabled={submitting}
+                className="w-full py-2 rounded-xl bg-red-500/10 border border-red-400/30 text-red-300 text-sm font-bold transition-opacity disabled:opacity-50"
               >
-                Cancelar
+                Eliminar tasa
               </button>
             )}
-            <button
-              onClick={() => void handleSubmit()}
-              disabled={submitting}
-              className="flex-1 py-2 rounded-xl bg-xtreme-green text-black font-bold text-sm transition-opacity disabled:opacity-50"
-            >
-              {submitting ? (editing ? 'Guardando…' : 'Creando…') : (editing ? 'Editar tasa' : 'Crear tasa')}
-            </button>
           </div>
-        </div>
         )}
 
         {error && <p className="text-sm text-red-300">{error}</p>}
@@ -241,12 +448,12 @@ export default function BillingRatesAdmin() {
             ))}
           </div>
         )}
-        {!loading && billingRates.length === 0 && (
+        {!loading && visibleBillingRates.length === 0 && (
           <p className="text-sm theme-text-secondary text-center py-6">Aún no hay tasas registradas.</p>
         )}
 
         <div className="space-y-2">
-          {billingRates.map((rate) => (
+          {visibleBillingRates.map((rate) => (
             <button
               key={rate.id}
               type="button"
@@ -256,7 +463,7 @@ export default function BillingRatesAdmin() {
             >
               <div className="min-w-0">
                 <p className="font-bold flex items-center gap-2">
-                  {rate.currency ? formatCurrencySelectorLabel(rate.currency) : 'Moneda'}
+                  {rate.rateName ? `${rate.rateName} · ` : ''}{rate.currency ? rate.currency.iso4217 : 'Moneda'}
                   {rate.available && (
                     <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 border border-emerald-400/30 text-emerald-300">
                       Disponible
@@ -264,7 +471,7 @@ export default function BillingRatesAdmin() {
                   )}
                 </p>
                 <p className="text-xs theme-text-secondary">
-                  Promedio: {rate.average} · Tasa: {new Date(rate.dateRate).toLocaleDateString()}
+                  Promedio: {rate.average}{rate.dateRate ? ` · Tasa: ${formatDateDisplay(rate.dateRate)}` : ''}
                 </p>
               </div>
               <Icon name="chevron_right" className="text-xl theme-text-secondary shrink-0" />

@@ -1,11 +1,21 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { useLibraryStore, type TrackPromotionItem } from '../stores/libraryStore'
+import { formatAmount, formatDateDisplay } from '../utils/promotionHelpers'
 
 const Icon = ({ name, className = '' }: { name: string; className?: string }) => (
   <span className={`material-icons ${className}`}>{name}</span>
 )
 
 type Step = 'summary' | 'payment'
+
+type FieldErrors = {
+  account?: string
+  payerBank?: string
+  referenceNo?: string
+  amount?: string
+  paymentDate?: string
+}
 
 type Props = {
   promotion: TrackPromotionItem
@@ -39,40 +49,58 @@ export default function PurchasePromotionSheet({
   const [paymentDate, setPaymentDate] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
+  const [fieldErrors, setFieldErrors] = useState<FieldErrors>({})
   const [copiedField, setCopiedField] = useState('')
-  const startYRef = useRef(0)
 
-  const average = promotion.billingRate?.average || null
-  const convertedAmount = average ? promotion.priceNow * average : null
+  const allowedCurrencyIds = promotion.currencies.map((c) => c.currency.id)
+
+  // La tasa a usar depende de la moneda de la cuenta elegida — se resuelve en
+  // vivo (activeBillingRate ya viene calculado por el backend al leer la
+  // promoción), no hay una única tasa "congelada" para toda la promoción.
+  const getAverageForCurrency = (currencyId?: string | null) => {
+    if (!currencyId) return null
+    const entry = promotion.currencies.find((c) => c.currency.id === currencyId)
+    return entry?.activeBillingRate?.average || null
+  }
 
   const goToPayment = async () => {
     setStep('payment')
     setLoadingAccounts(true)
     try {
-      await Promise.all([fetchBankAccounts(), fetchBanks()])
+      await Promise.all([fetchBankAccounts({ classification: 'PROMOTION' }), fetchBanks()])
     } finally {
       setLoadingAccounts(false)
     }
   }
 
   // Cuentas extranjeras se cobran tal cual en su moneda (sin conversión a
-  // Bs vía la tasa local), así que el monto sugerido arranca en 0 y lo
-  // completa el instructor manualmente.
-  const applyAmountForAccount = (account: { isForeign: boolean } | null | undefined) => {
+  // Bs vía la tasa local): el monto sugerido es el precio base de la
+  // promoción (ya en la moneda de esa cuenta), editable si hace falta ajustarlo.
+  const applyAmountForAccount = (account: { isForeign: boolean; currency?: { id: string } | null } | null | undefined) => {
     if (!account) return
     if (account.isForeign) {
-      setAmount('0')
-    } else if (convertedAmount != null) {
-      setAmount(convertedAmount.toFixed(2))
+      setAmount(promotion.priceNow.toFixed(2))
+      return
     }
+    const average = getAverageForCurrency(account.currency?.id)
+    if (average != null) setAmount((promotion.priceNow * average).toFixed(2))
   }
 
   useEffect(() => {
-    const scopedAccounts = bankAccounts.filter((a) => a.active && a.isForeign === isForeignScope)
-    if (scopedAccounts.length === 1) {
+    const scopedAccounts = bankAccounts.filter(
+      (a) => a.active && a.isForeign === isForeignScope && (!a.currency || allowedCurrencyIds.includes(a.currency.id))
+    )
+    // Preseleccionar la primera cuenta disponible (no solo cuando hay una
+    // única) para que el monto a pagar quede reflejado apenas se entra a la
+    // pantalla de pago, sin obligar a tocar la cuenta primero.
+    if (scopedAccounts.length > 0) {
       setSelectedAccountId(scopedAccounts[0].id)
       setExpandedAccountId(scopedAccounts[0].id)
       applyAmountForAccount(scopedAccounts[0])
+    } else {
+      setSelectedAccountId('')
+      setExpandedAccountId('')
+      setAmount('')
     }
   }, [bankAccounts, isForeignScope])
 
@@ -81,6 +109,7 @@ export default function PurchasePromotionSheet({
     setSelectedAccountId('')
     setExpandedAccountId('')
     setPayerBank('')
+    setFieldErrors((prev) => ({ ...prev, account: undefined, payerBank: undefined }))
   }
 
   const selectedAccount = bankAccounts.find((a) => a.id === selectedAccountId) || null
@@ -98,12 +127,15 @@ export default function PurchasePromotionSheet({
 
   const handleConfirm = async () => {
     setError('')
-    if (!selectedAccountId) return setError('Selecciona la cuenta a la que pagaste')
-    if (showPayerBank && !payerBank.trim()) return setError('Indica el banco emisor del pago')
-    if (!referenceNo.trim()) return setError('Indica el número de referencia')
     const amountNum = Number(amount)
-    if (!amountNum || amountNum <= 0) return setError('Indica el monto pagado')
-    if (!paymentDate) return setError('Indica la fecha del pago')
+    const errors: FieldErrors = {}
+    if (!selectedAccountId) errors.account = 'Selecciona la cuenta a la que pagaste'
+    if (showPayerBank && !payerBank.trim()) errors.payerBank = 'Indica el banco emisor del pago'
+    if (!referenceNo.trim()) errors.referenceNo = 'Indica el número de referencia'
+    if (!amountNum || amountNum <= 0) errors.amount = 'Indica el monto pagado'
+    if (!paymentDate) errors.paymentDate = 'Indica la fecha del pago'
+    setFieldErrors(errors)
+    if (Object.keys(errors).length > 0) return
     setSubmitting(true)
     try {
       await buyPromotionTrack(promotion.id, {
@@ -122,73 +154,79 @@ export default function PurchasePromotionSheet({
     }
   }
 
-  const activeAccounts = bankAccounts.filter((a) => a.active && a.isForeign === isForeignScope)
+  const activeAccounts = bankAccounts.filter(
+    (a) => a.active && a.isForeign === isForeignScope && (!a.currency || allowedCurrencyIds.includes(a.currency.id))
+  )
 
-  return (
+  return createPortal(
     <div
-      className="fixed inset-0 z-[280] flex flex-col justify-end"
-      onTouchStart={(event) => {
-        const touch = event.touches[0]
-        if (touch) startYRef.current = touch.clientY
-      }}
-      onTouchEnd={(event) => {
-        const touch = event.changedTouches[0]
-        if (touch && startYRef.current && touch.clientY - startYRef.current > 90) onClose()
-        startYRef.current = 0
+      className="fixed inset-x-0 top-[56px] z-[55] theme-app-bg overflow-y-auto no-scrollbar overscroll-contain"
+      style={{
+        bottom: hasMiniPlayer
+          ? 'calc(max(env(safe-area-inset-bottom),110px) + 34px)'
+          : 'calc(max(env(safe-area-inset-bottom),60px) + 14px)',
       }}
     >
-      <div className="absolute inset-0 bg-black/50" onClick={onClose} />
-      <div
-        className="relative liquid-glass-strong rounded-t-2xl p-5 max-h-[calc(100dvh-110px)] overflow-y-auto no-scrollbar overscroll-contain"
-        style={{
-          marginBottom: 'max(env(safe-area-inset-bottom), 0px)',
-          paddingBottom: hasMiniPlayer
-            ? 'calc(max(env(safe-area-inset-bottom),10px) + 130px)'
-            : 'calc(max(env(safe-area-inset-bottom),10px) + 65px)',
-        }}
-      >
-        <div className="w-12 h-1 rounded-full bg-white/20 mx-auto mb-3" />
+      <div className="sticky top-0 liquid-glass z-10 px-4 pt-3 pb-3 flex items-center gap-2">
+        <button
+          onClick={() => (step === 'payment' ? setStep('summary') : onClose())}
+          className="w-9 h-9 rounded-full theme-soft theme-pressable flex items-center justify-center shrink-0"
+          aria-label="Volver"
+        >
+          <Icon name="arrow_back" />
+        </button>
+        <h1 className="text-lg font-bold truncate flex-1">
+          {step === 'summary' ? 'Comprar promoción' : 'Datos de pago'}
+        </h1>
+      </div>
 
+      <div className="px-4 pt-4">
         {step === 'summary' ? (
           <>
-            <h3 className="font-bold text-lg mb-3">Comprar promoción</h3>
             <div className="flex gap-3 items-center mb-4">
               {promotion.coverUrl && (
                 <img src={promotion.coverUrl} alt={promotion.title} className="w-14 h-14 rounded-lg object-cover shrink-0" />
               )}
               <div className="min-w-0">
                 <p className="font-bold truncate">{promotion.title}</p>
-                <p className="text-sm theme-text-secondary">Precio: ${promotion.priceNow.toFixed(2)}</p>
+                <p className="text-sm theme-text-secondary">Precio: ${formatAmount(promotion.priceNow)}</p>
               </div>
             </div>
 
-            {average ? (
-              <div className="rounded-xl theme-soft border border-white/10 p-3 mb-4">
-                <p className="text-sm">
-                  Monto a pagar en Bs: <span className="font-bold">{convertedAmount?.toFixed(2)}</span>
-                </p>
+            {promotion.currencies.length > 0 ? (
+              <div className="rounded-xl theme-soft border border-white/10 p-3 mb-4 space-y-2">
+                <p className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Monedas aceptadas</p>
+                {promotion.currencies.map((c) => {
+                  const rateAverage = c.activeBillingRate?.average || null
+                  const convertedAmount = rateAverage ? promotion.priceNow * rateAverage : null
+                  return (
+                    <div key={c.currency.id} className="flex items-center justify-between gap-2 text-sm">
+                      <span className="theme-text-secondary">{c.currency.iso4217}</span>
+                      {rateAverage ? (
+                        <span className="font-bold">{formatAmount(convertedAmount)}</span>
+                      ) : (
+                        <span className="text-amber-300 text-xs">Sin tasa activa</span>
+                      )}
+                    </div>
+                  )
+                })}
                 <p className="text-xs theme-text-secondary mt-1">
-                  Tasa: {average} ({promotion.billingRate?.currency?.currency}) ·{' '}
-                  {promotion.billingRate?.dateRate ? new Date(promotion.billingRate.dateRate).toLocaleDateString() : ''}
-                </p>
-                <p className="text-xs theme-text-secondary mt-1">
-                  Fecha de lanzamiento: {new Date(promotion.releaseDate).toLocaleDateString()}
+                  Fecha de lanzamiento: {formatDateDisplay(promotion.releaseDate)}
                 </p>
               </div>
             ) : (
               <p className="text-sm text-amber-300 mb-4">
-                Esta promoción no tiene una tasa de cambio asociada. No es posible continuar con la compra por ahora.
+                Esta promoción no tiene monedas configuradas. No es posible continuar con la compra por ahora.
               </p>
             )}
 
             <div
-              className="sticky mt-3 pt-3 bg-[color:var(--bg-elevated)]/88 backdrop-blur-sm rounded-xl"
-              style={{ bottom: hasMiniPlayer ? 'calc(max(env(safe-area-inset-bottom),0px) + 10px)' : '0px' }}
+              className="sticky bottom-0 mt-3 pt-3 pb-4 bg-[color:var(--bg-elevated)]/88 backdrop-blur-sm rounded-xl"
             >
               <button
                 type="button"
                 onClick={() => void goToPayment()}
-                disabled={!average}
+                disabled={promotion.currencies.length === 0}
                 className="w-full bg-xtreme-green text-black font-bold py-3 rounded-xl disabled:opacity-60"
               >
                 Continuar
@@ -197,11 +235,6 @@ export default function PurchasePromotionSheet({
           </>
         ) : (
           <>
-            <button type="button" onClick={() => setStep('summary')} className="flex items-center gap-1 text-xs text-gray-400 mb-3">
-              <Icon name="arrow_back" className="text-[16px]" />
-              Volver
-            </button>
-            <h3 className="font-bold text-lg mb-1">Datos de pago</h3>
             <p className="text-xs text-gray-400 mb-3">
               Realiza el pago a una de estas cuentas y luego completa los datos abajo.
             </p>
@@ -269,6 +302,7 @@ export default function PurchasePromotionSheet({
                         setExpandedAccountId(expanded ? '' : account.id)
                         setPayerBank('')
                         applyAmountForAccount(account)
+                        setFieldErrors((prev) => ({ ...prev, account: undefined }))
                       }}
                       className="w-full flex items-center justify-between gap-2 p-3 text-left"
                     >
@@ -299,6 +333,7 @@ export default function PurchasePromotionSheet({
                 )
               })}
             </div>
+            {fieldErrors.account && <p className="text-xs text-red-400 -mt-3 mb-4">{fieldErrors.account}</p>}
 
             <div className="space-y-3">
               {showPayerBank && (
@@ -306,7 +341,10 @@ export default function PurchasePromotionSheet({
                   <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Banco emisor</label>
                   <select
                     value={payerBank}
-                    onChange={(e) => setPayerBank(e.target.value)}
+                    onChange={(e) => {
+                      setPayerBank(e.target.value)
+                      setFieldErrors((prev) => ({ ...prev, payerBank: undefined }))
+                    }}
                     className="w-full mt-1 bg-[#1c1f26] rounded-lg px-4 py-3 text-sm outline-none"
                   >
                     <option value="">Selecciona el banco desde el que pagaste</option>
@@ -314,6 +352,7 @@ export default function PurchasePromotionSheet({
                       <option key={b.id} value={b.bankName}>{b.bankName}</option>
                     ))}
                   </select>
+                  {fieldErrors.payerBank && <p className="text-xs text-red-400 mt-1">{fieldErrors.payerBank}</p>}
                 </div>
               )}
               <div>
@@ -321,10 +360,14 @@ export default function PurchasePromotionSheet({
                 <input
                   type="text"
                   value={referenceNo}
-                  onChange={(e) => setReferenceNo(e.target.value)}
+                  onChange={(e) => {
+                    setReferenceNo(e.target.value)
+                    setFieldErrors((prev) => ({ ...prev, referenceNo: undefined }))
+                  }}
                   placeholder="Referencia del pago"
                   className="w-full mt-1 bg-[#1c1f26] rounded-lg px-4 py-3 text-sm outline-none"
                 />
+                {fieldErrors.referenceNo && <p className="text-xs text-red-400 mt-1">{fieldErrors.referenceNo}</p>}
               </div>
               <div>
                 <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">
@@ -334,27 +377,34 @@ export default function PurchasePromotionSheet({
                   type="number"
                   step="0.01"
                   value={amount}
-                  onChange={(e) => setAmount(e.target.value)}
+                  onChange={(e) => {
+                    setAmount(e.target.value)
+                    setFieldErrors((prev) => ({ ...prev, amount: undefined }))
+                  }}
                   placeholder="0.00"
                   className="w-full mt-1 bg-[#1c1f26] rounded-lg px-4 py-3 text-sm outline-none"
                 />
+                {fieldErrors.amount && <p className="text-xs text-red-400 mt-1">{fieldErrors.amount}</p>}
               </div>
               <div>
                 <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Fecha del pago</label>
                 <input
                   type="date"
                   value={paymentDate}
-                  onChange={(e) => setPaymentDate(e.target.value)}
+                  onChange={(e) => {
+                    setPaymentDate(e.target.value)
+                    setFieldErrors((prev) => ({ ...prev, paymentDate: undefined }))
+                  }}
                   max={new Date().toISOString().slice(0, 10)}
                   className="w-full mt-1 bg-[#1c1f26] rounded-lg px-4 py-3 text-sm outline-none"
                 />
+                {fieldErrors.paymentDate && <p className="text-xs text-red-400 mt-1">{fieldErrors.paymentDate}</p>}
               </div>
             </div>
 
             {error && <p className="text-xs text-red-400 mt-3">{error}</p>}
             <div
-              className="sticky mt-3 pt-3 bg-[color:var(--bg-elevated)]/88 backdrop-blur-sm rounded-xl"
-              style={{ bottom: hasMiniPlayer ? 'calc(max(env(safe-area-inset-bottom),0px) + 10px)' : '0px' }}
+              className="sticky bottom-0 mt-3 pt-3 pb-4 bg-[color:var(--bg-elevated)]/88 backdrop-blur-sm rounded-xl"
             >
               <button
                 type="button"
@@ -368,6 +418,7 @@ export default function PurchasePromotionSheet({
           </>
         )}
       </div>
-    </div>
+    </div>,
+    document.body
   )
 }

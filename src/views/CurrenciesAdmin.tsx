@@ -12,9 +12,17 @@ type CurrencyForm = {
   rate: string
   iso4217: string
   active: boolean
+  isCheckRateApi: boolean
+  currencyToId: string
 }
 
-const EMPTY_FORM: CurrencyForm = { currency: '', rate: '', iso4217: '', active: true }
+type FieldErrors = {
+  currency?: string
+  rate?: string
+  iso4217?: string
+}
+
+const EMPTY_FORM: CurrencyForm = { currency: '', rate: '', iso4217: '', active: true, isCheckRateApi: false, currencyToId: '' }
 
 export default function CurrenciesAdmin() {
   const navigate = useNavigate()
@@ -22,6 +30,7 @@ export default function CurrenciesAdmin() {
   const fetchCurrencies = useLibraryStore((s) => s.fetchCurrencies)
   const createCurrency = useLibraryStore((s) => s.createCurrency)
   const updateCurrency = useLibraryStore((s) => s.updateCurrency)
+  const fetchDolarApiUrl = useLibraryStore((s) => s.fetchDolarApiUrl)
   const hasPermission = useAuthStore((s) => s.hasPermission)
   const canCreate = hasPermission('gen_currency_create')
   const canEdit = hasPermission('gen_currency_edit')
@@ -32,12 +41,18 @@ export default function CurrenciesAdmin() {
   const [form, setForm] = useState<CurrencyForm>(EMPTY_FORM)
   const [submitting, setSubmitting] = useState(false)
   const [formError, setFormError] = useState('')
+  const [fieldErrors, setFieldErrors] = useState<FieldErrors>({})
   const [toast, setToast] = useState('')
+  const [dolarApiUrl, setDolarApiUrl] = useState('')
 
   const showToast = (msg: string) => {
     setToast(msg)
     setTimeout(() => setToast(''), 2500)
   }
+
+  useEffect(() => {
+    if (canCreate || canEdit) void fetchDolarApiUrl().then(setDolarApiUrl)
+  }, [canCreate, canEdit, fetchDolarApiUrl])
 
   useEffect(() => {
     void (async () => {
@@ -52,10 +67,15 @@ export default function CurrenciesAdmin() {
     })()
   }, [])
 
+  // La lista solo muestra monedas activas — "Eliminar" es un soft-delete
+  // (active:false) en el backend, pero desaparece de este listado.
+  const visibleCurrencies = currencies.filter((c) => c.active)
+
   const resetForm = () => {
     setEditing(null)
     setForm(EMPTY_FORM)
     setFormError('')
+    setFieldErrors({})
   }
 
   const openEdit = (currency: CurrencyItem) => {
@@ -66,16 +86,38 @@ export default function CurrenciesAdmin() {
       rate: currency.rate,
       iso4217: currency.iso4217,
       active: currency.active,
+      isCheckRateApi: currency.isCheckRateApi,
+      currencyToId: currency.currencyToId || '',
     })
     setFormError('')
+    setFieldErrors({})
     window.scrollTo({ top: 0, behavior: 'smooth' })
+  }
+
+  const handleDelete = async () => {
+    if (!editing) return
+    if (!window.confirm('¿Eliminar esta moneda? Dejará de estar disponible.')) return
+    setSubmitting(true)
+    try {
+      await updateCurrency(editing.id, { active: false })
+      showToast('Moneda eliminada')
+      resetForm()
+    } catch (e: any) {
+      setFormError(e?.message || 'No se pudo eliminar la moneda')
+    } finally {
+      setSubmitting(false)
+    }
   }
 
   const handleSubmit = async () => {
     setFormError('')
-    if (!form.currency.trim()) return setFormError('El nombre de la moneda es requerido')
-    if (!form.rate.trim()) return setFormError('El nombre de la tasa es requerido')
-    if (!form.iso4217.trim()) return setFormError('El código de moneda es requerido')
+    const errors: FieldErrors = {
+      currency: !form.currency.trim() ? 'El nombre de la moneda es requerido' : undefined,
+      rate: !form.rate.trim() ? 'El nombre de la tasa es requerido' : undefined,
+      iso4217: !form.iso4217.trim() ? 'El código de moneda es requerido' : undefined,
+    }
+    setFieldErrors(errors)
+    if (Object.values(errors).some(Boolean)) return
     setSubmitting(true)
     try {
       const payload = {
@@ -83,6 +125,8 @@ export default function CurrenciesAdmin() {
         rate: form.rate.trim(),
         iso4217: form.iso4217.trim(),
         active: form.active,
+        isCheckRateApi: form.isCheckRateApi,
+        currencyToId: form.isCheckRateApi ? form.currencyToId : null,
       }
       if (editing) {
         await updateCurrency(editing.id, payload)
@@ -119,30 +163,77 @@ export default function CurrenciesAdmin() {
           <p className="text-sm font-bold">{editing ? 'Editar moneda' : 'Nueva moneda'}</p>
           {formError && <p className="text-xs text-red-400">{formError}</p>}
 
-          <input
-            className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
-            placeholder="Moneda (ej: Dólar)"
-            value={form.currency}
-            onChange={(e) => setForm((prev) => ({ ...prev, currency: e.target.value }))}
-          />
-          <input
-            className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
-            placeholder="Nombre tasa (ej: BCV)"
-            value={form.rate}
-            onChange={(e) => setForm((prev) => ({ ...prev, rate: e.target.value }))}
-          />
-          <input
-            className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
-            placeholder="Codigo Moneda (ej: USD)"
-            value={form.iso4217}
-            onChange={(e) => setForm((prev) => ({ ...prev, iso4217: e.target.value }))}
-          />
+          <div>
+            <input
+              className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
+              placeholder="Moneda (ej: Dólar)"
+              value={form.currency}
+              onChange={(e) => {
+                setForm((prev) => ({ ...prev, currency: e.target.value }))
+                setFieldErrors((prev) => ({ ...prev, currency: undefined }))
+              }}
+            />
+            {fieldErrors.currency && <p className="text-xs text-red-400 mt-1">{fieldErrors.currency}</p>}
+          </div>
+          <div>
+            <input
+              className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
+              placeholder="Nombre tasa (ej: BCV)"
+              value={form.rate}
+              onChange={(e) => {
+                setForm((prev) => ({ ...prev, rate: e.target.value }))
+                setFieldErrors((prev) => ({ ...prev, rate: undefined }))
+              }}
+            />
+            {fieldErrors.rate && <p className="text-xs text-red-400 mt-1">{fieldErrors.rate}</p>}
+          </div>
+          <div>
+            <input
+              className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
+              placeholder="Codigo Moneda (ej: USD)"
+              value={form.iso4217}
+              onChange={(e) => {
+                setForm((prev) => ({ ...prev, iso4217: e.target.value }))
+                setFieldErrors((prev) => ({ ...prev, iso4217: undefined }))
+              }}
+            />
+            {fieldErrors.iso4217 && <p className="text-xs text-red-400 mt-1">{fieldErrors.iso4217}</p>}
+          </div>
+
           <label className="flex items-center gap-2 py-1">
             <input
               type="checkbox"
-              checked={form.active}
-              onChange={(e) => setForm((prev) => ({ ...prev, active: e.target.checked }))}
+              checked={form.isCheckRateApi}
+              onChange={(e) => setForm((prev) => ({ ...prev, isCheckRateApi: e.target.checked }))}
             />
+            <span className="text-sm">Verificar tasa automáticamente por API</span>
+          </label>
+
+          {form.isCheckRateApi && (
+            <div className="theme-soft border border-white/10 rounded-lg p-3 space-y-2">
+              <p className="text-xs theme-text-secondary">
+                URL API: <span className="font-mono break-all">{dolarApiUrl || 'No configurada'}</span>
+              </p>
+              <div>
+                <label className="text-xs theme-text-muted">Moneda a consultar (opcional)</label>
+                <select
+                  className="w-full mt-1 theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
+                  value={form.currencyToId}
+                  onChange={(e) => setForm((prev) => ({ ...prev, currencyToId: e.target.value }))}
+                >
+                  <option value="">Usar el código de esta misma moneda</option>
+                  {currencies
+                    .filter((c) => c.id !== editing?.id)
+                    .map((c) => (
+                      <option key={c.id} value={c.id}>{formatCurrencySelectorLabel(c)}</option>
+                    ))}
+                </select>
+              </div>
+            </div>
+          )}
+
+          <label className="flex items-center gap-2 py-1 opacity-60">
+            <input type="checkbox" checked={form.active} disabled />
             <span className="text-sm">Activa</span>
           </label>
           {form.rate && form.iso4217 && (
@@ -168,6 +259,15 @@ export default function CurrenciesAdmin() {
               {submitting ? (editing ? 'Guardando…' : 'Creando…') : (editing ? 'Editar moneda' : 'Crear moneda')}
             </button>
           </div>
+          {editing && (
+            <button
+              onClick={() => void handleDelete()}
+              disabled={submitting}
+              className="w-full py-2 rounded-xl bg-red-500/10 border border-red-400/30 text-red-300 text-sm font-bold transition-opacity disabled:opacity-50"
+            >
+              Eliminar moneda
+            </button>
+          )}
         </div>
         )}
 
@@ -179,12 +279,12 @@ export default function CurrenciesAdmin() {
             ))}
           </div>
         )}
-        {!loading && currencies.length === 0 && (
+        {!loading && visibleCurrencies.length === 0 && (
           <p className="text-sm theme-text-secondary text-center py-6">Aún no hay monedas registradas.</p>
         )}
 
         <div className="space-y-2">
-          {currencies.map((currency) => (
+          {visibleCurrencies.map((currency) => (
             <button
               key={currency.id}
               type="button"
@@ -193,18 +293,7 @@ export default function CurrenciesAdmin() {
               className={`w-full text-left theme-surface rounded-2xl p-3 border flex items-center justify-between gap-3 disabled:opacity-60 ${editing?.id === currency.id ? 'border-xtreme-green/50' : 'border-white/10'}`}
             >
               <div className="min-w-0">
-                <p className="font-bold flex items-center gap-2">
-                  {currency.currency}
-                  {currency.active ? (
-                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 border border-emerald-400/30 text-emerald-300">
-                      Activa
-                    </span>
-                  ) : (
-                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-red-500/15 border border-red-400/30 text-red-300">
-                      Inactiva
-                    </span>
-                  )}
-                </p>
+                <p className="font-bold flex items-center gap-2">{currency.currency}</p>
                 <p className="text-xs theme-text-secondary">{formatCurrencySelectorLabel(currency)}</p>
               </div>
               <Icon name="chevron_right" className="text-xl theme-text-secondary shrink-0" />

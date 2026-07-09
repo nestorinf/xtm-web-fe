@@ -370,12 +370,6 @@ export default function Library() {
   const fetchSharedPlaylists = useLibraryStore((s) => s.fetchSharedPlaylists)
   const fetchUploadedPlaylists = useLibraryStore((s) => s.fetchUploadedPlaylists)
   const fetchDjSoldPlaylists = useLibraryStore((s) => s.fetchDjSoldPlaylists)
-  const djAlbums = useLibraryStore((s) => s.djAlbums)
-  const fetchDjAlbums = useLibraryStore((s) => s.fetchDjAlbums)
-  const createDjAlbum = useLibraryStore((s) => s.createDjAlbum)
-  const renameDjAlbum = useLibraryStore((s) => s.renameDjAlbum)
-  const deleteDjAlbum = useLibraryStore((s) => s.deleteDjAlbum)
-  const assignPlaylistToAlbum = useLibraryStore((s) => s.assignPlaylistToAlbum)
   const fetchDjSharedPlaylists = useLibraryStore((s) => s.fetchDjSharedPlaylists)
   const fetchMyPromotions = useLibraryStore((s) => s.fetchMyPromotions)
   const fetchPromotionSales = useLibraryStore((s) => s.fetchPromotionSales)
@@ -420,19 +414,12 @@ export default function Library() {
   const [uploadSheetSwipeY, setUploadSheetSwipeY] = useState(0)
   const [uploadSheetDragging, setUploadSheetDragging] = useState(false)
   const uploadSheetStartYRef = useRef<number | null>(null)
-  const [albumTitleEditing, setAlbumTitleEditing] = useState(false)
-  const [albumTitleDraft, setAlbumTitleDraft] = useState('')
   const [playlistPickerTrack, setPlaylistPickerTrack] = useState<Track | null>(null)
   const [propagatePrompt, setPropagatePrompt] = useState<{ id: string; name: string } | null>(null)
   const [propagating, setPropagating] = useState(false)
   const [pickerSwipeY, setPickerSwipeY] = useState(0)
   const [pickerDragging, setPickerDragging] = useState(false)
   const pickerStartYRef = useRef<number | null>(null)
-  // Álbum (backend) → Carpeta(djSold) → Pistas
-  const [activeAlbumId, setActiveAlbumId] = useState<string | null>(null)
-  const [djCreateKind, setDjCreateKind] = useState<'album' | 'carpeta'>('album')
-  const [albumOwnerUserId, setAlbumOwnerUserId] = useState('')
-  const [djUsersList, setDjUsersList] = useState<{ id: number; name: string; lastName: string; username: string | null }[]>([])
   // Instructor: which shared-DJ album (group label) is currently open
   const [activeSharedAlbum, setActiveSharedAlbum] = useState<string | null>(null)
   const [djPlaylistVisibility, setDjPlaylistVisibility] = useState<'PRIVATE' | 'PUBLIC'>('PRIVATE')
@@ -504,27 +491,6 @@ export default function Library() {
   const [mixClipSubmitting, setMixClipSubmitting] = useState(false)
   const [mixClipRendering, setMixClipRendering] = useState(false)
   const [mixClipDrafts, setMixClipDrafts] = useState<Record<string, { selected: boolean; expanded: boolean; startSec: number; endSec: number }>>({})
-  const [promotionEditor, setPromotionEditor] = useState<{
-    mode: 'create' | 'edit'
-    promotionId?: string
-    djSoldTrackId?: string
-    djSoldPlaylistId: string
-    title: string
-    releaseDate: string
-    endDate: string
-    propagate: boolean
-    active: boolean
-    priceNow: string
-    coverFile: File | null
-    coverPreview: string
-    originalTitle: string
-    originalReleaseDate: string
-    originalEndDate: string
-    originalPriceNow: number
-  } | null>(null)
-  const [promotionEditorSaving, setPromotionEditorSaving] = useState(false)
-  const [promotionRebroadcastPrompt, setPromotionRebroadcastPrompt] = useState<{ promotionId: string } | null>(null)
-  const [promotionRebroadcastSubmitting, setPromotionRebroadcastSubmitting] = useState(false)
   const sensors = useSensors(
     useSensor(MouseSensor, { activationConstraint: { distance: 8 } }),
     useSensor(TouchSensor, { activationConstraint: { delay: 220, tolerance: 8 } })
@@ -536,10 +502,17 @@ export default function Library() {
   const permissions = authUser?.permissions ?? []
   // Sin bypass por rol: el acceso a estas acciones depende del permiso explícito,
   // que ya viene asignado por defecto a DJ (y a Admin/Root solo si se les otorga).
-  const canViewDjSold = permissions.includes('dj_promotion_manage')
-  const canManageDjSold = permissions.includes('dj_promotion_manage')
-  const canEditFolder = permissions.includes('dj_folder_edit')
-  const canDeleteFolder = permissions.includes('dj_folder_delete')
+  // La gestión de carpetas (crear/editar/borrar) se divide por visibilidad: un DJ
+  // puede tener permiso para privadas, públicas, ambas o ninguna, independiente
+  // de dj_promotion_manage (que ahora solo cubre promociones).
+  const canManageFolderPrivate = permissions.includes('dj_folder_private_manage')
+  const canManageFolderPublic = permissions.includes('dj_folder_public_manage')
+  const canManageAnyFolder = canManageFolderPrivate || canManageFolderPublic
+  const canManageFolder = (isPublicFolder: boolean) => (isPublicFolder ? canManageFolderPublic : canManageFolderPrivate)
+  const canViewDjSold = canManageAnyFolder || permissions.includes('dj_promotion_manage')
+  const canManageDjSold = canManageAnyFolder
+  const canEditFolder = canManageAnyFolder
+  const canDeleteFolder = canManageAnyFolder
   const canViewDjShared = authUser?.role === 'INSTRUCTOR' || isAdmin || isDj
   const canManagePromotions = permissions.includes('dj_promotion_manage')
   const canSharePromotion = permissions.includes('dj_promotion_share')
@@ -713,51 +686,11 @@ export default function Library() {
     canViewDjShared,
   ])
 
-  // Load DJ albums from backend when the user can manage dj-sold content.
-  useEffect(() => {
-    if (canViewDjSold) void fetchDjAlbums().catch(() => null)
-  }, [canViewDjSold, fetchDjAlbums])
-
-  // Remove deleted album from local navigation (the store does the API call).
-  const handleDeleteDjAlbum = async (albumId: string) => {
-    // If the deleted album's window is open it owns a history entry — consume it
-    // (the popstate handler performs the close) so back stays in sync.
-    if (activeAlbumId === albumId) window.history.back()
-    try {
-      await deleteDjAlbum(albumId)
-    } catch (error: any) {
-      showToast(error?.message || 'No se pudo eliminar el álbum')
-      void fetchDjAlbums().catch(() => null)
-    }
-  }
-
-  // Carpetas (djSold) not assigned to any album are shown under a "Sin álbum" bucket
-  // so existing pistas remain reachable.
-  const ungroupedDjSold = djSoldPlaylists.filter(
-    (pl) => !djAlbums.some((a) => a.playlistIds.map(String).includes(String(pl.id)))
-  )
-  const currentAlbum = activeAlbumId && activeAlbumId !== '__none__' ? djAlbums.find((a) => a.id === activeAlbumId) || null : null
-  const visibleDjSoldPlaylists = activeAlbumId === '__none__'
-    ? ungroupedDjSold
-    : currentAlbum
-      ? djSoldPlaylists.filter((pl) => currentAlbum.playlistIds.map(String).includes(String(pl.id)))
-      : []
-  const currentAlbumLabel = activeAlbumId === '__none__' ? 'Sin álbum' : currentAlbum?.name || ''
-
   // For instructors: group shared DJ playlists into Album → Carpetas. The album name
   // comes from the backend (`albumName`) when available; otherwise we group by DJ.
   const sharedAlbumLabel = (pl: { albumName?: string }) => {
     const a = String(pl.albumName || '').trim()
     return a || 'Sin álbum'
-  }
-  // Album name a carpeta belongs to (sent on share so the instructor sees the DJ's
-  // real album name). Prefer the album that contains the carpeta; if we're sharing
-  // from inside an open album window, fall back to that album's name.
-  const albumNameForCarpeta = (playlistId: string) => {
-    const byMembership = djAlbums.find((a) => a.playlistIds.map(String).includes(String(playlistId)))?.name
-    if (byMembership) return byMembership
-    if (currentAlbum && currentAlbum.id !== '__none__') return currentAlbum.name
-    return ''
   }
   // Albums (groups) for the instructor's shared DJ playlists.
   const sharedAlbumGroups = (() => {
@@ -950,9 +883,14 @@ export default function Library() {
     setTimeout(() => setToast(''), 2500)
   }
 
+  const activeDjSoldPlaylist =
+    activeCollection?.kind === 'shared' && activeCollection.id.startsWith('dj_sold_') && activeCollection.sourceId
+      ? djSoldPlaylists.find((p) => String(p.id) === String(activeCollection.sourceId))
+      : null
+
   const canEditCollectionTitle = !!activeCollection && (
     (activeCollection.kind === 'playlist' && canEditPlaylist) ||
-    (activeCollection.kind === 'shared' && activeCollection.id.startsWith('dj_sold_') && canEditFolder)
+    (activeCollection.kind === 'shared' && activeCollection.id.startsWith('dj_sold_') && canManageFolder(activeDjSoldPlaylist?.isPublic ?? false))
   )
 
   const startCollectionTitleEdit = () => {
@@ -1015,260 +953,6 @@ export default function Library() {
     })
     return map
   }, [myPromotions])
-
-  const toDateInputValue = (iso?: string | null) => {
-    if (!iso) return ''
-    const date = new Date(iso)
-    if (Number.isNaN(date.getTime())) return ''
-    return date.toISOString().slice(0, 10)
-  }
-
-  const toStartOfDay = (date: Date) => {
-    const d = new Date(date)
-    d.setHours(0, 0, 0, 0)
-    return d
-  }
-
-  const parseDateInputValue = (value?: string | null) => {
-    const raw = String(value || '').trim()
-    if (!raw) return null
-    const [yearRaw, monthRaw, dayRaw] = raw.split('-')
-    const year = Number(yearRaw)
-    const month = Number(monthRaw)
-    const day = Number(dayRaw)
-    if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return null
-    if (month < 1 || month > 12 || day < 1 || day > 31) return null
-    const date = new Date(year, month - 1, day)
-    if (Number.isNaN(date.getTime())) return null
-    return date
-  }
-
-  const formatDateInputValue = (date: Date | null) => {
-    if (!date || Number.isNaN(date.getTime())) return ''
-    const year = date.getFullYear()
-    const month = String(date.getMonth() + 1).padStart(2, '0')
-    const day = String(date.getDate()).padStart(2, '0')
-    return `${year}-${month}-${day}`
-  }
-
-  const todayDate = toStartOfDay(new Date())
-  const tomorrowDate = new Date(todayDate)
-  tomorrowDate.setDate(tomorrowDate.getDate() + 1)
-
-  const normalizePromotionPriceInput = (raw: string) => {
-    const cleaned = String(raw || '')
-      .replace(',', '.')
-      .replace(/[^0-9.]/g, '')
-    if (!cleaned) return ''
-
-    const parts = cleaned.split('.')
-    const integerPart = String(parts[0] || '0').replace(/^0+(?=\d)/, '')
-    const decimalPart = parts.slice(1).join('').slice(0, 2)
-    const hasDecimalPoint = cleaned.includes('.')
-
-    if (!hasDecimalPoint) return integerPart || '0'
-    return `${integerPart || '0'}.${decimalPart}`
-  }
-
-  const parsePromotionPrice = (value: string) => {
-    const normalized = normalizePromotionPriceInput(value)
-    if (!normalized) return 0
-    const parsed = Number(normalized)
-    if (!Number.isFinite(parsed)) return 0
-    return Math.max(0, parsed)
-  }
-
-  const formatPromotionPrice = (value: string) => parsePromotionPrice(value).toFixed(2)
-
-  const hasPromotionKeyChanges = (
-    original: {
-      title: string
-      releaseDate: string
-      endDate: string
-      priceNow: number
-    },
-    next: {
-      title: string
-      releaseDate: string
-      endDate: string
-      priceNow: number
-      coverFile: File | null
-    }
-  ) => {
-    const currentTitle = String(original.title || '').trim()
-    const currentReleaseDate = String(original.releaseDate || '').trim()
-    const currentEndDate = String(original.endDate || '').trim()
-    const currentPriceNow = Number(original.priceNow || 0)
-    const nextTitle = String(next.title || '').trim()
-    const nextReleaseDate = String(next.releaseDate || '').trim()
-    const nextEndDate = String(next.endDate || '').trim()
-    const nextPriceNow = Number(next.priceNow || 0)
-    const coverChanged = !!next.coverFile
-
-    return (
-      coverChanged ||
-      currentTitle !== nextTitle ||
-      currentReleaseDate !== nextReleaseDate ||
-      currentEndDate !== nextEndDate ||
-      Math.abs(currentPriceNow - nextPriceNow) > 0.0001
-    )
-  }
-
-  const compressPromotionCover = async (file: File): Promise<File> => {
-    const dataUrl = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader()
-      reader.onload = () => resolve(String(reader.result || ''))
-      reader.onerror = () => reject(new Error('No se pudo leer imagen'))
-      reader.readAsDataURL(file)
-    })
-    const image = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const img = new Image()
-      img.onload = () => resolve(img)
-      img.onerror = () => reject(new Error('No se pudo procesar imagen'))
-      img.src = dataUrl
-    })
-    const maxSize = 1200
-    const ratio = Math.min(1, maxSize / Math.max(image.width, image.height))
-    const width = Math.max(1, Math.round(image.width * ratio))
-    const height = Math.max(1, Math.round(image.height * ratio))
-    const canvas = document.createElement('canvas')
-    canvas.width = width
-    canvas.height = height
-    const ctx = canvas.getContext('2d')
-    if (!ctx) throw new Error('No se pudo comprimir imagen')
-    ctx.drawImage(image, 0, 0, width, height)
-    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/webp', 0.82))
-    if (!blob) throw new Error('No se pudo comprimir imagen')
-    const baseName = (file.name || 'cover').replace(/\.[^/.]+$/, '')
-    return new File([blob], `${baseName}.webp`, { type: 'image/webp' })
-  }
-
-  const openPromotionEditorForPlaylist = (playlistId?: string, tracks: Track[] = []) => {
-    if (!canManagePromotions) return
-    const normalizedPlaylistId = String(playlistId || '').trim()
-    if (!normalizedPlaylistId) {
-      showToast('No se detectó la pista para promocionar')
-      return
-    }
-    const djTrackId = String(tracks[0]?.trackId || '').trim()
-    if (!djTrackId) {
-      showToast('La pista debe estar sincronizada para promocionar')
-      return
-    }
-    // "Promocionar" siempre abre un formulario en blanco, aunque la pista ya tenga
-    // una promoción previa (activa o detenida) — mismo criterio que en DjProfile.tsx.
-    const today = new Date().toISOString().slice(0, 10)
-    setPromotionEditor({
-      mode: 'create',
-      promotionId: undefined,
-      djSoldTrackId: djTrackId,
-      djSoldPlaylistId: normalizedPlaylistId,
-      title: '',
-      releaseDate: today,
-      endDate: '',
-      propagate: false,
-      active: true,
-      priceNow: '0.00',
-      coverFile: null,
-      coverPreview: tracks[0]?.thumbnail || '',
-      originalTitle: '',
-      originalReleaseDate: today,
-      originalEndDate: '',
-      originalPriceNow: 0,
-    })
-    setOpenActionsMenuId(null)
-  }
-
-  const savePromotionEditor = async () => {
-    if (!promotionEditor) return
-    const title = promotionEditor.title.trim()
-    if (!title) return showToast('Título requerido')
-    if (!promotionEditor.releaseDate) return showToast('Fecha de lanzamiento requerida')
-    const releaseDateParsed = parseDateInputValue(promotionEditor.releaseDate)
-    if (!releaseDateParsed) return showToast('Fecha de lanzamiento inválida')
-    if (releaseDateParsed.getTime() < todayDate.getTime()) {
-      return showToast('La fecha de lanzamiento debe ser desde hoy')
-    }
-    const endDateRaw = promotionEditor.endDate.trim()
-    const endDateParsed = endDateRaw ? parseDateInputValue(endDateRaw) : null
-    if (endDateRaw && !endDateParsed) return showToast('Fecha de finalización inválida')
-    if (endDateParsed && endDateParsed.getTime() < tomorrowDate.getTime()) {
-      return showToast('La fecha de finalización debe ser desde mañana')
-    }
-    if (endDateParsed && endDateParsed.getTime() < releaseDateParsed.getTime()) {
-      return showToast('La fecha de finalización no puede ser menor que lanzamiento')
-    }
-
-    const coverPreview = String(promotionEditor.coverPreview || '').trim()
-    if (promotionEditor.mode === 'create' && !promotionEditor.coverFile) {
-      return showToast('El cover es obligatorio')
-    }
-    if (promotionEditor.mode === 'edit' && !promotionEditor.coverFile && !coverPreview) {
-      return showToast('El cover es obligatorio')
-    }
-
-    setPromotionEditorSaving(true)
-    try {
-      const payload = {
-        title,
-        releaseDate: promotionEditor.releaseDate,
-        endDate: endDateRaw,
-        propagate: !!promotionEditor.propagate,
-        active: !!promotionEditor.active,
-        priceNow: parsePromotionPrice(promotionEditor.priceNow),
-        coverFile: promotionEditor.coverFile,
-      }
-      let editedPromotionId: string | null = null
-      let shouldAskRebroadcast = false
-      if (promotionEditor.mode === 'edit' && promotionEditor.promotionId) {
-        shouldAskRebroadcast = hasPromotionKeyChanges(
-          {
-            title: promotionEditor.originalTitle,
-            releaseDate: promotionEditor.originalReleaseDate,
-            endDate: promotionEditor.originalEndDate,
-            priceNow: promotionEditor.originalPriceNow,
-          },
-          payload
-        )
-        await updatePromotion(promotionEditor.promotionId, payload)
-        editedPromotionId = promotionEditor.promotionId
-        showToast('Promoción actualizada')
-      } else {
-        await createPromotion({
-          ...payload,
-          djSoldPlaylistId: promotionEditor.djSoldPlaylistId,
-          djSoldTrackId: promotionEditor.djSoldTrackId,
-        })
-        showToast('Promoción creada')
-      }
-      setPromotionEditor(null)
-      if (editedPromotionId && shouldAskRebroadcast) {
-        setPromotionRebroadcastPrompt({ promotionId: editedPromotionId })
-      }
-      await Promise.allSettled([fetchMyPromotions(), fetchPromotionSales()])
-    } catch (error: any) {
-      showToast(error?.message || 'No se pudo guardar la promoción')
-    } finally {
-      setPromotionEditorSaving(false)
-    }
-  }
-
-  const handlePromotionRebroadcastDecision = async (confirm: boolean) => {
-    const prompt = promotionRebroadcastPrompt
-    setPromotionRebroadcastPrompt(null)
-    if (!confirm || !prompt?.promotionId) return
-
-    try {
-      setPromotionRebroadcastSubmitting(true)
-      await togglePromotionPropagate(prompt.promotionId, { propagate: true, active: true })
-      await Promise.all([fetchMyPromotions(), fetchPromotionSales()])
-      showToast('Promoción reenviada a los usuarios')
-    } catch (error: any) {
-      showToast(error?.message || 'No se pudo reenviar la promoción')
-    } finally {
-      setPromotionRebroadcastSubmitting(false)
-    }
-  }
 
   const deleteSavedMix = async (mixId: string) => {
     try {
@@ -1506,14 +1190,11 @@ export default function Library() {
   // leaving the Library. UI back buttons call history.back() so both paths agree.
   const activeCollectionRef = useRef(activeCollection)
   activeCollectionRef.current = activeCollection
-  const activeAlbumIdRef = useRef(activeAlbumId)
-  activeAlbumIdRef.current = activeAlbumId
   const activeSharedAlbumRef = useRef(activeSharedAlbum)
   activeSharedAlbumRef.current = activeSharedAlbum
 
   const countOpenLayers = () =>
     (activeCollectionRef.current ? 1 : 0) +
-    (activeAlbumIdRef.current ? 1 : 0) +
     (activeSharedAlbumRef.current ? 1 : 0)
 
   const pushLayerHistory = (depth: number, replace = false) => {
@@ -1536,9 +1217,6 @@ export default function Library() {
         } else if (activeSharedAlbumRef.current) {
           activeSharedAlbumRef.current = null
           setActiveSharedAlbum(null)
-        } else if (activeAlbumIdRef.current) {
-          activeAlbumIdRef.current = null
-          setActiveAlbumId(null)
         }
         open -= 1
       }
@@ -1565,13 +1243,6 @@ export default function Library() {
   const closeCollectionLayer = () => {
     if (!activeCollectionRef.current) return
     window.history.back()
-  }
-
-  const openAlbumWindow = (albumId: string) => {
-    const wasOpen = !!activeAlbumIdRef.current
-    activeAlbumIdRef.current = albumId
-    if (!wasOpen) pushLayerHistory(countOpenLayers())
-    setActiveAlbumId(albumId)
   }
 
   const openSharedAlbumWindow = (label: string) => {
@@ -1697,7 +1368,6 @@ export default function Library() {
     if (state.openCreateDjCarpeta && canManageDjSold) {
       clearRouteOpenState()
       setUploadTarget('dj_sold')
-      setDjCreateKind('carpeta')
       setDjPlaylistVisibility(state.openCreateDjCarpeta)
       setShowUpload(true)
       return
@@ -2122,7 +1792,6 @@ export default function Library() {
   }
   const openCreateCarpeta = () => {
     setUploadTarget('dj_sold')
-    setDjCreateKind('carpeta')
     setDjCreateSource('upload')
     setDjPlaylistVisibility('PUBLIC')
     setShowUpload(true)
@@ -2325,43 +1994,29 @@ export default function Library() {
     </div>
   ) : null
 
-  useEffect(() => {
-    if (!permissions.includes('dj_master_access') || !showUpload || uploadTarget !== 'dj_sold' || djCreateKind !== 'album') return
-    if (djUsersList.length > 0) return
-    void fetch(getAuthApiUrl('/admin/dj-users'), { headers: useAuthStore.getState().getHeaders() })
-      .then((r) => r.json())
-      .then((j) => { if (Array.isArray(j?.data)) setDjUsersList(j.data) })
-      .catch(() => null)
-  }, [permissions, showUpload, uploadTarget, djCreateKind])
-
   const saveUploadDraft = () => {
     if (uploadSubmitting) return
     if (uploadTarget === 'dj_sold') {
-      const isAlbum = djCreateKind === 'album'
-      if (!uploadName.trim()) return showToast(isAlbum ? 'Agrega nombre al álbum' : 'Agrega nombre a la carpeta')
+      if (!uploadName.trim()) return showToast('Agrega nombre a la carpeta')
       void (async () => {
         try {
           setUploadSubmitting(true)
-          if (isAlbum) {
-            // Album = backend container (name only). Carpetas (with cover) go inside.
-            await createDjAlbum(uploadName.trim(), permissions.includes('dj_master_access') && albumOwnerUserId ? albumOwnerUserId : undefined)
-            showToast('Álbum creado')
-          } else {
-            // Carpeta = djSold playlist (with optional cover); assign to active album.
-            const isPublic = djPlaylistVisibility === 'PUBLIC'
-            const newId = await createEmptyDjSoldPlaylist(uploadName.trim(), isPublic, albumCoverFile)
-            if (currentAlbum && newId) await assignPlaylistToAlbum(currentAlbum.id, newId)
-            showToast(isPublic ? 'Carpeta pública creada' : 'Carpeta creada')
-            await fetchDjSoldPlaylists()
+          const isPublic = djPlaylistVisibility === 'PUBLIC'
+          if (!canManageFolder(isPublic)) {
+            showToast(isPublic ? 'No tienes permiso para crear carpetas públicas' : 'No tienes permiso para crear carpetas privadas')
+            setUploadSubmitting(false)
+            return
           }
+          await createEmptyDjSoldPlaylist(uploadName.trim(), isPublic, albumCoverFile)
+          showToast(isPublic ? 'Carpeta pública creada' : 'Carpeta creada')
+          await fetchDjSoldPlaylists()
         } catch (error: any) {
-          showToast(error?.message || (isAlbum ? 'No se pudo crear el álbum' : 'No se pudo crear la carpeta'))
+          showToast(error?.message || 'No se pudo crear la carpeta')
         } finally {
           setUploadName('')
           setUploadFiles([])
           setAlbumCoverFile(null)
           setAlbumCoverPreview('')
-          setAlbumOwnerUserId('')
           setSelectedLibraryTrackIds([])
           setDjCreateSource('upload')
           setDjPlaylistVisibility('PRIVATE')
@@ -2596,7 +2251,7 @@ export default function Library() {
       } else if (shareTarget.type === 'uploaded') {
         await shareUploadedPlaylist(shareTarget.id, userId)
       } else if (shareTarget.type === 'dj_sold') {
-        await shareDjSoldPlaylist(shareTarget.id, [userId], albumNameForCarpeta(shareTarget.id))
+        await shareDjSoldPlaylist(shareTarget.id, [userId])
       } else {
         const headers = useAuthStore.getState().getHeaders()
         const res = await fetch(getApiUrl(`/mixer/${shareTarget.id}/share`), {
@@ -2624,7 +2279,7 @@ export default function Library() {
     }
     try {
       setShareSubmitting(true)
-      await shareDjSoldPlaylist(shareTarget.id, selectedShareUserIds, albumNameForCarpeta(shareTarget.id))
+      await shareDjSoldPlaylist(shareTarget.id, selectedShareUserIds)
       setShareTarget(null)
       setShareUserQuery('')
       setSelectedShareUserIds([])
@@ -2784,10 +2439,23 @@ export default function Library() {
         await fetchUploadedPlaylists()
       } else {
         setUploadingDjSoldPlaylistId(appendTarget.id)
-        await appendTracksToDjSoldPlaylist(appendTarget.id, selected, (percent) => {
+        const newTracks = await appendTracksToDjSoldPlaylist(appendTarget.id, selected, (percent) => {
           setAppendProgress(percent)
         })
-        await fetchDjSoldPlaylists()
+        // Merge the tracks returned by the upload itself right into the open
+        // view — don't rely solely on the refetches below, which read from
+        // djSoldPlaylists ("mis carpetas") and can miss the folder entirely
+        // when it's actually someone else's (a master managing another DJ's
+        // carpeta opens a dj_shared_ collection backed by djSharedPlaylists),
+        // or lose the update to an in-flight, out-of-order refetch.
+        if (newTracks.length) {
+          setActiveCollection((prev) =>
+            prev && prev.sourceId != null && String(prev.sourceId) === String(appendTarget.id)
+              ? { ...prev, groups: [{ ...prev.groups[0], tracks: [...(prev.groups[0]?.tracks || []), ...newTracks] }] }
+              : prev
+          )
+        }
+        await Promise.all([fetchDjSoldPlaylists(), fetchDjSharedPlaylists()])
       }
       showToast(`Se agregaron ${selected.length} canciones`)
     } catch (error: any) {
@@ -3174,15 +2842,6 @@ export default function Library() {
                   />
                 </button>
             )}
-            {canManagePromotions && activeCollection.kind === 'shared' && activeCollection.id.startsWith('dj_sold_') && (
-              <button
-                onClick={() => openPromotionEditorForPlaylist(activeCollection.sourceId, allTracks)}
-                className="w-12 h-12 rounded-full bg-xtreme-green text-black flex items-center justify-center shadow-[0_0_14px_rgba(164,212,108,0.24)]"
-                title="Promocionar"
-              >
-                <Icon name="campaign" className="text-[22px]" />
-              </button>
-            )}
             {canClipCurrentMix && (
               <button
                 onClick={() => {
@@ -3263,7 +2922,11 @@ export default function Library() {
                       openAppendFiles(activeCollection.sourceId)
                       return
                     }
-                    if (activeCollection.kind === 'shared' && activeCollection.sourceId && activeCollection.id.startsWith('dj_sold_')) {
+                    if (
+                      activeCollection.kind === 'shared' &&
+                      activeCollection.sourceId &&
+                      (activeCollection.id.startsWith('dj_sold_') || activeCollection.id.startsWith('dj_shared_'))
+                    ) {
                       openAppendFiles(activeCollection.sourceId, 'dj_sold')
                       return
                     }
@@ -3466,7 +3129,7 @@ export default function Library() {
                                         })}
                                         <span>Descargar</span>
                                       </button>
-                                      {canLike && activeCollection.kind !== 'draft' && !activeCollection.id.startsWith('dj_shared_') && (
+                                      {canLike && activeCollection.kind !== 'draft' && (!activeCollection.id.startsWith('dj_shared_') || song.canPlay) && (
                                         <button
                                           onClick={(e) => {
                                             e.preventDefault()
@@ -3951,184 +3614,6 @@ export default function Library() {
           )}
         </div>
 
-        {promotionEditor && (
-          <div className="fixed inset-0 z-[185] flex flex-col justify-end">
-            <div className="absolute inset-0 bg-black/70" onClick={() => setPromotionEditor(null)} />
-            <div
-              className="relative liquid-glass-strong rounded-t-2xl p-5 pb-[calc(max(env(safe-area-inset-bottom),12px)+95px)] max-h-[84vh] overflow-y-auto no-scrollbar overscroll-contain"
-              style={{ marginBottom: hasMiniPlayer ? 'calc(max(env(safe-area-inset-bottom),0px) + 65px)' : 'max(env(safe-area-inset-bottom), 0px)' }}
-            >
-              <h3 className="font-bold text-lg mb-1">{promotionEditor.mode === 'edit' ? 'Editar promoción' : 'Promocionar pista'}</h3>
-              <p className="text-xs text-gray-400 mb-4">Configura la promoción de tu pista.</p>
-              <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Título</label>
-              <input
-                value={promotionEditor.title}
-                onChange={(e) => setPromotionEditor((prev) => (prev ? { ...prev, title: e.target.value } : prev))}
-                placeholder="Título de la promoción"
-                className="w-full mt-1 mb-3 bg-[#222] rounded-lg px-4 py-3 border border-gray-700 focus:border-xtreme-green outline-none"
-              />
-              <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Cover (obligatorio)</label>
-              <input
-                type="file"
-                accept="image/*"
-                required
-                className="w-full mt-1 mb-2 text-sm text-gray-300"
-                onChange={async (e) => {
-                  const file = e.target.files?.[0]
-                  if (!file) return
-                  try {
-                    const compressed = await compressPromotionCover(file)
-                    const preview = URL.createObjectURL(compressed)
-                    setPromotionEditor((prev) => (prev ? { ...prev, coverFile: compressed, coverPreview: preview } : prev))
-                  } catch {
-                    showToast('No se pudo procesar imagen de cover')
-                  }
-                }}
-              />
-              {promotionEditor.coverPreview && (
-                <img src={promotionEditor.coverPreview} alt="Cover promoción" className="w-full h-32 rounded-xl object-cover mb-3 border border-white/10" />
-              )}
-              <div className="space-y-3">
-                <div>
-                  <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Fecha de lanzamiento</label>
-                  <DatePicker
-                    selected={parseDateInputValue(promotionEditor.releaseDate)}
-                    onChange={(date) => setPromotionEditor((prev) => (prev ? { ...prev, releaseDate: formatDateInputValue(date as Date | null) } : prev))}
-                    dateFormat="yyyy-MM-dd"
-                    minDate={todayDate}
-                    showMonthDropdown
-                    showYearDropdown
-                    dropdownMode="select"
-                    className="w-full mt-1 bg-[#222] rounded-lg px-3 py-2.5 border border-gray-700 focus:border-xtreme-green outline-none text-white"
-                    calendarClassName="xtm-datepicker theme-surface border border-white/10"
-                    popperClassName="z-[240]"
-                    autoComplete="off"
-                  />
-                </div>
-                <div>
-                  <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Fecha de finalización (opcional)</label>
-                  <p className="text-[11px] text-gray-500 mt-1">Déjalo vacío si no aplica.</p>
-                  <DatePicker
-                    selected={parseDateInputValue(promotionEditor.endDate)}
-                    onChange={(date) => setPromotionEditor((prev) => (prev ? { ...prev, endDate: formatDateInputValue(date as Date | null) } : prev))}
-                    dateFormat="yyyy-MM-dd"
-                    minDate={tomorrowDate}
-                    showMonthDropdown
-                    showYearDropdown
-                    dropdownMode="select"
-                    isClearable
-                    placeholderText="Sin fecha de finalización"
-                    className="w-full mt-1 bg-[#222] rounded-lg px-3 py-2.5 border border-gray-700 focus:border-xtreme-green outline-none text-white"
-                    calendarClassName="xtm-datepicker theme-surface border border-white/10"
-                    popperClassName="z-[240]"
-                    autoComplete="off"
-                  />
-                  {!!promotionEditor.endDate && (
-                    <button
-                      type="button"
-                      onClick={() => setPromotionEditor((prev) => (prev ? { ...prev, endDate: '' } : prev))}
-                      className="mt-1 inline-flex items-center gap-1 text-[11px] text-gray-400 hover:text-white"
-                    >
-                      <Icon name="event_busy" className="text-[14px]" />
-                      Limpiar fecha
-                    </button>
-                  )}
-                </div>
-              </div>
-              <div className="mt-4 space-y-2">
-                <label className="flex items-center justify-between rounded-xl border border-white/10 px-3 py-2.5 theme-soft">
-                  <span className="text-sm font-semibold">Propagar</span>
-                  <input
-                    type="checkbox"
-                    checked={promotionEditor.propagate}
-                    onChange={(e) => setPromotionEditor((prev) => (prev ? { ...prev, propagate: e.target.checked } : prev))}
-                    className="accent-xtreme-green w-4 h-4"
-                  />
-                </label>
-                {promotionEditor.mode === 'edit' && (
-                  <label className="flex items-center justify-between rounded-xl border border-white/10 px-3 py-2.5 theme-soft">
-                    <span className="text-sm font-semibold">Activa</span>
-                    <input
-                      type="checkbox"
-                      checked={promotionEditor.active}
-                      onChange={(e) => setPromotionEditor((prev) => (prev ? { ...prev, active: e.target.checked } : prev))}
-                      className="accent-xtreme-green w-4 h-4"
-                    />
-                  </label>
-                )}
-                {promotionEditor.mode === 'edit' && (promotionEditor.propagate || promotionEditor.active) && promotionEditor.promotionId && (
-                  <button
-                    onClick={async () => {
-                      try {
-                        await togglePromotionPropagate(promotionEditor.promotionId!, { propagate: false, active: false })
-                        await Promise.all([fetchMyPromotions(), fetchPromotionSales()])
-                        setPromotionEditor((prev) => (prev ? { ...prev, propagate: false, active: false } : prev))
-                        showToast('Promoción detenida')
-                      } catch (error: any) {
-                        showToast(error?.message || 'No se pudo detener la promoción')
-                      }
-                    }}
-                    className="w-full rounded-xl border border-red-400/40 bg-red-500/10 text-red-200 text-sm font-bold py-2.5"
-                  >
-                    Dejar de promocionar pista
-                  </button>
-                )}
-              </div>
-              <div className="mt-4 grid grid-cols-2 gap-2">
-                <button
-                  onClick={() => setPromotionEditor(null)}
-                  className="w-full theme-soft text-white font-bold py-3 rounded-xl"
-                >
-                  Cerrar
-                </button>
-                <button
-                  onClick={() => void savePromotionEditor()}
-                  disabled={promotionEditorSaving}
-                  className="w-full bg-xtreme-green text-black font-bold py-3 rounded-xl disabled:opacity-60"
-                >
-                  {promotionEditorSaving ? 'Guardando...' : 'Guardar'}
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {promotionRebroadcastPrompt && (
-          <div className="fixed inset-0 z-[230] flex items-center justify-center px-4">
-            <div
-              className="absolute inset-0 bg-black/70"
-              onClick={() => {
-                if (promotionRebroadcastSubmitting) return
-                setPromotionRebroadcastPrompt(null)
-              }}
-            />
-            <div className="relative w-full max-w-md rounded-2xl border border-white/10 theme-modal-panel p-5">
-              <h3 className="font-bold text-lg">¿Volver a promocionar?</h3>
-              <p className="text-sm text-gray-300 mt-2">
-                La promoción fue actualizada. ¿Deseas reenviar esta promoción a los demás usuarios?
-              </p>
-              <div className="mt-4 grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => void handlePromotionRebroadcastDecision(false)}
-                  disabled={promotionRebroadcastSubmitting}
-                  className="w-full rounded-xl theme-soft text-white font-bold py-2.5 disabled:opacity-60"
-                >
-                  No
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handlePromotionRebroadcastDecision(true)}
-                  disabled={promotionRebroadcastSubmitting}
-                  className="w-full rounded-xl bg-xtreme-green text-black font-bold py-2.5 disabled:opacity-60"
-                >
-                  {promotionRebroadcastSubmitting ? 'Enviando...' : 'Sí, reenviar'}
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
         {toast && (
           <div className="fixed bottom-36 left-1/2 -translate-x-1/2 theme-soft text-white text-sm font-semibold px-5 py-2.5 rounded-full shadow-xl z-[70] fade-in-up">
             {toast}
@@ -4241,151 +3726,6 @@ export default function Library() {
       </div>
     )
   }
-
-  // ── Dedicated album window (overlay): all the carpetas of the selected album.
-  // Rendered as an overlay (not an early return) so the create/share modals at the
-  // bottom of the main return stay mounted and work from here. ──
-  const albumWindow = activeAlbumId ? (
-      <div className="fixed inset-x-0 bottom-0 top-[56px] z-30 theme-app-bg overflow-y-auto pb-28">
-        <div className="sticky top-0 liquid-glass z-10 px-4 pt-3 pb-3 flex items-center gap-2">
-          <button
-            onClick={() => window.history.back()}
-            className="w-9 h-9 rounded-full theme-soft theme-pressable flex items-center justify-center shrink-0"
-            aria-label="Volver"
-          >
-            <Icon name="arrow_back" />
-          </button>
-          {albumTitleEditing && activeAlbumId !== '__none__' ? (
-            <div className="flex items-center gap-2 flex-1 min-w-0">
-              <input
-                value={albumTitleDraft}
-                onChange={(e) => setAlbumTitleDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') { renameDjAlbum(activeAlbumId, albumTitleDraft); setAlbumTitleEditing(false) }
-                  if (e.key === 'Escape') setAlbumTitleEditing(false)
-                }}
-                autoFocus
-                maxLength={80}
-                className="flex-1 min-w-0 bg-transparent border-b border-white/25 text-xl font-bold outline-none"
-              />
-              <button onClick={() => { renameDjAlbum(activeAlbumId, albumTitleDraft); setAlbumTitleEditing(false) }} className="w-8 h-8 rounded-full theme-soft flex items-center justify-center shrink-0" aria-label="Guardar">
-                <Icon name="check" className="text-xtreme-green text-[18px]" />
-              </button>
-              <button onClick={() => setAlbumTitleEditing(false)} className="w-8 h-8 rounded-full theme-soft flex items-center justify-center shrink-0" aria-label="Cancelar">
-                <Icon name="close" className="text-[18px]" />
-              </button>
-            </div>
-          ) : (
-            <div className="flex items-center gap-2 flex-1 min-w-0">
-              <h1 className="text-xl font-bold truncate">{currentAlbumLabel || 'Álbum'}</h1>
-              {canViewDjSold && activeAlbumId !== '__none__' && (
-                <button onClick={() => { setAlbumTitleDraft(currentAlbumLabel); setAlbumTitleEditing(true) }} className="shrink-0 p-1" aria-label="Editar nombre">
-                  <Icon name="edit" className="text-[16px] theme-text-secondary" />
-                </button>
-              )}
-            </div>
-          )}
-        </div>
-        <div className="px-4 mt-3">
-          {canViewDjSold && (
-            <button
-              onClick={openCreateCarpeta}
-              className="w-full mb-3 bg-xtreme-green text-black px-4 py-3 rounded-xl text-sm font-bold flex items-center justify-center gap-2"
-            >
-              <Icon name="create_new_folder" className="text-[18px]" />
-              Crear Carpeta
-            </button>
-          )}
-          {djSoldLoading && visibleDjSoldPlaylists.length === 0 ? (
-            <SkeletonTrackList count={5} />
-          ) : visibleDjSoldPlaylists.length === 0 ? (
-            <div className="py-6 flex flex-col items-center gap-3 text-center">
-              <p className="text-sm text-gray-500">Este álbum no tiene carpetas todavía.</p>
-            </div>
-          ) : (
-            <div className="space-y-1 list-end-safe">
-              {visibleDjSoldPlaylists.filter((pl) => collectionMatchesQuery(pl.name, pl.tracks)).map((pl) => {
-                const isBusy =
-                  uploadingDjSoldPlaylistId === pl.id ||
-                  syncingDjSoldPlaylistId === pl.id ||
-                  deletingDjSoldPlaylistId === pl.id
-                const openCarpeta = () =>
-                  openCollection({
-                    id: `dj_sold_${pl.id}`,
-                    kind: 'shared',
-                    sourceId: pl.id,
-                    title: pl.name,
-                    subtitle: `${pl.tracks.length} canciones · Mis pistas`,
-                    coverUrl: pl.coverUrl,
-                    groups: [{ id: pl.id, name: pl.name, tracks: pl.tracks }],
-                  })
-                return (
-                  <div key={pl.id} className="rounded-xl theme-pressable mb-1">
-                    <div className="flex items-center gap-3 p-3">
-                      <button onClick={openCarpeta} className="w-11 h-11 rounded-lg theme-soft overflow-hidden flex items-center justify-center shrink-0">
-                        {pl.coverUrl ? (
-                          <img src={pl.coverUrl} alt={pl.name} className="w-full h-full object-cover" />
-                        ) : (
-                          <Icon name="folder" className="text-xtreme-green text-xl" />
-                        )}
-                      </button>
-                      <button onClick={openCarpeta} className="flex-1 min-w-0 text-left">
-                        <p className="font-bold truncate">{pl.name}</p>
-                        <p className="text-xs text-gray-400">{pl.tracks.length} canciones · {pl.isPublic ? 'Pública' : 'Privada'}</p>
-                      </button>
-                      <button
-                        onClick={() => {
-                          if (isBusy || !pl.tracks.length) return
-                          currentTrack?.id === pl.tracks[0].id ? togglePlay() : playWithCrossfadeScope(`dj-sold:${pl.id}`, pl.tracks[0], pl.tracks)
-                        }}
-                        className="w-11 h-11 rounded-full bg-[#202226] hover:bg-[#2a2f38] text-white flex items-center justify-center transition-transform active:scale-95 shrink-0"
-                      >
-                        <Icon name={currentTrack?.id === pl.tracks[0]?.id && isPlaying ? 'pause' : 'play_arrow'} className="text-[22px]" />
-                      </button>
-                      {isBusy && <Icon name="autorenew" className="animate-spin text-xtreme-green text-[18px]" />}
-                      <ActionsDropdown
-                        open={openActionsMenuId === `dj-sold:${pl.id}`}
-                        onToggle={() => setOpenActionsMenuId((prev) => (prev === `dj-sold:${pl.id}` || isBusy ? null : `dj-sold:${pl.id}`))}
-                      >
-                        <button onClick={() => { setOpenActionsMenuId(null); if (isBusy) return; openAppendFiles(pl.id, 'dj_sold') }} className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2">
-                          <Icon name="add" className="text-white" /><span>Subir canciones</span>
-                        </button>
-                        {canEditFolder && (
-                          <button onClick={() => { setOpenActionsMenuId(null); if (isBusy) return; setRenameCarpetaError(''); setRenameCarpeta({ id: pl.id, value: pl.name }) }} className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2">
-                            <Icon name="edit" className="text-white" /><span>Editar nombre</span>
-                          </button>
-                        )}
-                        <button onClick={() => { setOpenActionsMenuId(null); if (isBusy) return; void syncDjSoldLibrary(pl.id) }} className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2">
-                          <Icon name="sync" className="text-xtreme-blue" /><span>Sincronizar</span>
-                        </button>
-                        {canSharePromotion && (
-                        <button onClick={() => { setOpenActionsMenuId(null); if (isBusy) return; setShareTarget({ type: 'dj_sold', id: pl.id, name: pl.name, ownerUserId: pl.djUser?.id || authUser?.id }) }} className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2">
-                          <Icon name="send" className="text-xtreme-green" /><span>Compartir</span>
-                        </button>
-                        )}
-                        <button onClick={() => { setOpenActionsMenuId(null); if (isBusy) return; void handleToggleDjSoldVisibility(pl.id, pl.name, !pl.isPublic) }} className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2">
-                          <Icon name={pl.isPublic ? 'lock' : 'public'} className={pl.isPublic ? 'text-gray-300' : 'text-xtreme-green'} /><span>{pl.isPublic ? 'Hacer privada' : 'Hacer pública'}</span>
-                        </button>
-                        {canSharePromotion && pl.isPublic && pl.tracks.length > 0 && (
-                          <button onClick={() => { setOpenActionsMenuId(null); if (isBusy) return; void handleBroadcastPublicDjSold(pl.id, pl.name) }} className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2">
-                            <Icon name="notification_important" className="text-amber-300" /><span>Notificar a todos</span>
-                          </button>
-                        )}
-                        {canDeleteFolder && (
-                          <button onClick={() => { setOpenActionsMenuId(null); if (isBusy) return; void handleDeleteDjSoldPlaylist(pl.id) }} className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2">
-                            <Icon name="delete" className="text-red-400" /><span>Eliminar</span>
-                          </button>
-                        )}
-                      </ActionsDropdown>
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
-          )}
-        </div>
-      </div>
-  ) : null
 
   // Instructor: dedicated window for a shared-DJ album → its carpetas (read-only:
   // play + download; per-song "Agregar a Playlist" lives inside each carpeta).
@@ -4752,7 +4092,6 @@ export default function Library() {
 
   return (
     <div className="theme-app-bg min-h-screen pb-28">
-      {albumWindow}
       {sharedAlbumWindow}
       <div className="sticky top-0 liquid-glass z-10 px-4 pt-4 pb-3 flex items-center">
         <h1 className="text-2xl font-bold">Tu Biblioteca</h1>
@@ -5727,7 +5066,7 @@ export default function Library() {
             <div className="mx-auto mb-2 h-1.5 w-10 rounded-full bg-white/25" />
             <div className="flex items-center justify-between mb-4">
               <h3 className="font-bold text-lg">
-                {uploadTarget === 'dj_sold' ? (djCreateKind === 'album' ? 'Crear Álbum' : 'Crear Carpeta') : 'Subir playlist'}
+                {uploadTarget === 'dj_sold' ? 'Crear Carpeta' : 'Subir playlist'}
               </h3>
               <button onClick={closeUploadModal} className="w-8 h-8 rounded-full theme-soft flex items-center justify-center shrink-0" aria-label="Cerrar">
                 <Icon name="close" className="text-[18px]" />
@@ -5736,34 +5075,17 @@ export default function Library() {
             {canViewDjSold && uploadTarget === 'dj_sold' && (
               <div className="flex items-center gap-2 mb-3">
                 <span className="px-3 py-1.5 rounded-full text-xs font-bold bg-xtreme-green text-black">
-                  {djCreateKind === 'album' ? 'Álbum DJ' : 'Carpeta DJ'}
+                  Carpeta DJ
                 </span>
               </div>
             )}
             <input
               value={uploadName}
               onChange={(e) => setUploadName(e.target.value)}
-              placeholder={uploadTarget === 'dj_sold' ? (djCreateKind === 'album' ? 'Nombre del álbum' : 'Nombre de la carpeta') : 'Nombre de la playlist'}
+              placeholder={uploadTarget === 'dj_sold' ? 'Nombre de la carpeta' : 'Nombre de la playlist'}
               className="w-full bg-[#222] rounded-lg px-4 py-3 border border-gray-700 focus:border-xtreme-green outline-none mb-3"
             />
-            {permissions.includes('dj_master_access') && uploadTarget === 'dj_sold' && djCreateKind === 'album' && (
-              <div className="mb-3">
-                <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider block mb-1">DJ propietario</label>
-                <select
-                  value={albumOwnerUserId}
-                  onChange={(e) => setAlbumOwnerUserId(e.target.value)}
-                  className="w-full bg-[#222] rounded-lg px-4 py-2 border border-gray-700 outline-none text-sm"
-                >
-                  <option value="">— Seleccionar DJ —</option>
-                  {djUsersList.map((u) => (
-                    <option key={u.id} value={String(u.id)}>
-                      {u.name} {u.lastName}{u.username ? ` (@${u.username})` : ''}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
-            {uploadTarget === 'dj_sold' && djCreateKind === 'carpeta' && (
+            {uploadTarget === 'dj_sold' && (
               <div className="flex items-center justify-between gap-3 mb-3 theme-soft rounded-xl px-3 py-2 border border-gray-800">
                 <span className="text-sm font-semibold text-gray-200">{djPlaylistVisibility === 'PUBLIC' ? 'Pública' : 'Privada'}</span>
                 <label className="relative inline-flex items-center cursor-pointer">
@@ -5778,7 +5100,7 @@ export default function Library() {
                 </label>
               </div>
             )}
-            {uploadTarget === 'dj_sold' && djCreateKind === 'carpeta' && (
+            {uploadTarget === 'dj_sold' && (
               <div className="mb-4">
                 <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Imagen de la carpeta (opcional)</label>
                 <div className="mt-2 flex items-center gap-3">
@@ -5845,151 +5167,9 @@ export default function Library() {
                 {uploadSubmitting ? (
                   <span className="inline-flex items-center justify-center gap-2">
                     <Icon name="autorenew" className="animate-spin text-[18px]" />
-                    <span>{uploadTarget === 'dj_sold' ? (djCreateKind === 'album' ? 'Creando álbum...' : 'Creando carpeta...') : 'Subiendo...'}</span>
+                    <span>{uploadTarget === 'dj_sold' ? 'Creando carpeta...' : 'Subiendo...'}</span>
                   </span>
-                ) : uploadTarget === 'dj_sold' ? (djCreateKind === 'album' ? 'Crear Álbum' : 'Crear Carpeta') : 'Guardar localmente'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {promotionEditor && (
-        <div className="fixed inset-0 z-[210] flex flex-col justify-end">
-          <div className="absolute inset-0 bg-black/70" onClick={() => setPromotionEditor(null)} />
-          <div
-            className="relative liquid-glass-strong rounded-t-2xl p-5 pb-[calc(max(env(safe-area-inset-bottom),12px)+95px)] max-h-[84vh] overflow-y-auto no-scrollbar overscroll-contain"
-            style={{ marginBottom: hasMiniPlayer ? 'calc(max(env(safe-area-inset-bottom),0px) + 65px)' : 'max(env(safe-area-inset-bottom), 0px)' }}
-          >
-            <h3 className="font-bold text-lg mb-1">{promotionEditor.mode === 'edit' ? 'Editar promoción' : 'Promocionar pista'}</h3>
-            <p className="text-xs text-gray-400 mb-4">Configura la promoción de tu pista.</p>
-            <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Título</label>
-            <input
-              value={promotionEditor.title}
-              onChange={(e) => setPromotionEditor((prev) => (prev ? { ...prev, title: e.target.value } : prev))}
-              placeholder="Título de la promoción"
-              className="w-full mt-1 mb-3 bg-[#222] rounded-lg px-4 py-3 border border-gray-700 focus:border-xtreme-green outline-none"
-            />
-            <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Cover (obligatorio)</label>
-            <input
-              type="file"
-              accept="image/*"
-              required
-              className="w-full mt-1 mb-2 text-sm text-gray-300"
-              onChange={async (e) => {
-                const file = e.target.files?.[0]
-                if (!file) return
-                try {
-                  const compressed = await compressPromotionCover(file)
-                  const preview = URL.createObjectURL(compressed)
-                  setPromotionEditor((prev) => (prev ? { ...prev, coverFile: compressed, coverPreview: preview } : prev))
-                } catch {
-                  showToast('No se pudo procesar imagen de cover')
-                }
-              }}
-            />
-            {promotionEditor.coverPreview && (
-              <img src={promotionEditor.coverPreview} alt="Cover promoción" className="w-full h-32 rounded-xl object-cover mb-3 border border-white/10" />
-            )}
-            <div className="space-y-3">
-              <div>
-                <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Fecha de lanzamiento</label>
-                <DatePicker
-                  selected={parseDateInputValue(promotionEditor.releaseDate)}
-                  onChange={(date) => setPromotionEditor((prev) => (prev ? { ...prev, releaseDate: formatDateInputValue(date as Date | null) } : prev))}
-                  dateFormat="yyyy-MM-dd"
-                  minDate={todayDate}
-                  showMonthDropdown
-                  showYearDropdown
-                  dropdownMode="select"
-                  className="w-full mt-1 bg-[#222] rounded-lg px-3 py-2.5 border border-gray-700 focus:border-xtreme-green outline-none text-white"
-                  calendarClassName="xtm-datepicker theme-surface border border-white/10"
-                  popperClassName="z-[240]"
-                  autoComplete="off"
-                />
-              </div>
-              <div>
-                <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Fecha de finalización (opcional)</label>
-                <p className="text-[11px] text-gray-500 mt-1">Déjalo vacío si no aplica.</p>
-                <DatePicker
-                  selected={parseDateInputValue(promotionEditor.endDate)}
-                  onChange={(date) => setPromotionEditor((prev) => (prev ? { ...prev, endDate: formatDateInputValue(date as Date | null) } : prev))}
-                  dateFormat="yyyy-MM-dd"
-                  minDate={tomorrowDate}
-                  showMonthDropdown
-                  showYearDropdown
-                  dropdownMode="select"
-                  isClearable
-                  placeholderText="Sin fecha de finalización"
-                  className="w-full mt-1 bg-[#222] rounded-lg px-3 py-2.5 border border-gray-700 focus:border-xtreme-green outline-none text-white"
-                  calendarClassName="xtm-datepicker theme-surface border border-white/10"
-                  popperClassName="z-[240]"
-                  autoComplete="off"
-                />
-                {!!promotionEditor.endDate && (
-                  <button
-                    type="button"
-                    onClick={() => setPromotionEditor((prev) => (prev ? { ...prev, endDate: '' } : prev))}
-                    className="mt-1 inline-flex items-center gap-1 text-[11px] text-gray-400 hover:text-white"
-                  >
-                    <Icon name="event_busy" className="text-[14px]" />
-                    Limpiar fecha
-                  </button>
-                )}
-              </div>
-            </div>
-            <div className="mt-4 space-y-2">
-              <label className="flex items-center justify-between rounded-xl border border-white/10 px-3 py-2.5 theme-soft">
-                <span className="text-sm font-semibold">Propagar</span>
-                <input
-                  type="checkbox"
-                  checked={promotionEditor.propagate}
-                  onChange={(e) => setPromotionEditor((prev) => (prev ? { ...prev, propagate: e.target.checked } : prev))}
-                  className="accent-xtreme-green w-4 h-4"
-                />
-              </label>
-              {promotionEditor.mode === 'edit' && (
-                <label className="flex items-center justify-between rounded-xl border border-white/10 px-3 py-2.5 theme-soft">
-                  <span className="text-sm font-semibold">Activa</span>
-                  <input
-                    type="checkbox"
-                    checked={promotionEditor.active}
-                    onChange={(e) => setPromotionEditor((prev) => (prev ? { ...prev, active: e.target.checked } : prev))}
-                    className="accent-xtreme-green w-4 h-4"
-                  />
-                </label>
-              )}
-              {promotionEditor.mode === 'edit' && (promotionEditor.propagate || promotionEditor.active) && promotionEditor.promotionId && (
-                <button
-                  onClick={async () => {
-                    try {
-                      await togglePromotionPropagate(promotionEditor.promotionId!, { propagate: false, active: false })
-                      await Promise.all([fetchMyPromotions(), fetchPromotionSales()])
-                      setPromotionEditor((prev) => (prev ? { ...prev, propagate: false, active: false } : prev))
-                      showToast('Promoción detenida')
-                    } catch (error: any) {
-                      showToast(error?.message || 'No se pudo detener la promoción')
-                    }
-                  }}
-                  className="w-full rounded-xl border border-red-400/40 bg-red-500/10 text-red-200 text-sm font-bold py-2.5"
-                >
-                  Dejar de promocionar pista
-                </button>
-              )}
-            </div>
-            <div className="mt-4 grid grid-cols-2 gap-2">
-              <button
-                onClick={() => setPromotionEditor(null)}
-                className="w-full theme-soft text-white font-bold py-3 rounded-xl"
-              >
-                Cerrar
-              </button>
-              <button
-                onClick={() => void savePromotionEditor()}
-                disabled={promotionEditorSaving}
-                className="w-full bg-xtreme-green text-black font-bold py-3 rounded-xl disabled:opacity-60"
-              >
-                {promotionEditorSaving ? 'Guardando...' : 'Guardar'}
+                ) : uploadTarget === 'dj_sold' ? 'Crear Carpeta' : 'Guardar localmente'}
               </button>
             </div>
           </div>
@@ -6238,42 +5418,6 @@ export default function Library() {
                 )}
               </>
             )}
-          </div>
-        </div>
-      )}
-
-      {promotionRebroadcastPrompt && (
-        <div className="fixed inset-0 z-[230] flex items-center justify-center px-4">
-          <div
-            className="absolute inset-0 bg-black/70"
-            onClick={() => {
-              if (promotionRebroadcastSubmitting) return
-              setPromotionRebroadcastPrompt(null)
-            }}
-          />
-          <div className="relative w-full max-w-md rounded-2xl border border-white/10 theme-modal-panel p-5">
-            <h3 className="font-bold text-lg">¿Volver a promocionar?</h3>
-            <p className="text-sm text-gray-300 mt-2">
-              La promoción fue actualizada. ¿Deseas reenviar esta promoción a los demás usuarios?
-            </p>
-            <div className="mt-4 grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() => void handlePromotionRebroadcastDecision(false)}
-                disabled={promotionRebroadcastSubmitting}
-                className="w-full rounded-xl theme-soft text-white font-bold py-2.5 disabled:opacity-60"
-              >
-                No
-              </button>
-              <button
-                type="button"
-                onClick={() => void handlePromotionRebroadcastDecision(true)}
-                disabled={promotionRebroadcastSubmitting}
-                className="w-full rounded-xl bg-xtreme-green text-black font-bold py-2.5 disabled:opacity-60"
-              >
-                {promotionRebroadcastSubmitting ? 'Enviando...' : 'Sí, reenviar'}
-              </button>
-            </div>
           </div>
         </div>
       )}

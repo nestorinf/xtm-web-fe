@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { SkeletonCircle } from './Skeleton'
 import { hueOf, initialOf } from '../utils/avatarColor'
 
@@ -17,10 +17,20 @@ export default function Avatar({
 }) {
   const [loaded, setLoaded] = useState(false)
   const [failed, setFailed] = useState(false)
+  const imgRef = useRef<HTMLImageElement>(null)
 
   useEffect(() => {
     setLoaded(false)
     setFailed(false)
+    // A cached image (this endpoint sends Cache-Control: max-age=3600) can have
+    // the browser fire 'load' synchronously on mount, before React attaches the
+    // onLoad listener below — the event is lost and the skeleton sticks forever.
+    // Re-check img.complete once mounted to catch that case.
+    const img = imgRef.current
+    if (img?.complete) {
+      if (img.naturalWidth > 0) setLoaded(true)
+      else setFailed(true)
+    }
   }, [src])
 
   const showSkeleton = !!src && !loaded && !failed
@@ -39,6 +49,7 @@ export default function Avatar({
       )}
       {!!src && !failed && (
         <img
+          ref={imgRef}
           src={src}
           alt={label}
           className={`absolute inset-0 w-full h-full rounded-full object-cover transition-opacity duration-200 ${loaded ? 'opacity-100' : 'opacity-0'}`}

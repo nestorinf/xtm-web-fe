@@ -8,6 +8,8 @@ import { usePlayerStore } from '../stores/playerStore'
 import type { Track, TrackPromotionItem } from '../stores/libraryStore'
 import { Skeleton } from '../components/Skeleton'
 import PurchasePromotionSheet from '../components/PurchasePromotionSheet'
+import PromotionDetailSheet from '../components/PromotionDetailSheet'
+import { formatAmount, formatDateDisplay } from '../utils/promotionHelpers'
 
 const Icon = ({ name, className = '' }: { name: string; className?: string }) => (
   <span className={`material-icons ${className}`}>{name}</span>
@@ -32,7 +34,6 @@ export default function Home() {
   const fetchDjSharedPlaylists = useLibraryStore(s => s.fetchDjSharedPlaylists)
   const buyPromotionTrack = useLibraryStore(s => s.buyPromotionTrack)
   const authUser = useAuthStore(s => s.user)
-  const [activePromotionIndex, setActivePromotionIndex] = useState(0)
   const [promotionsSheetOpen, setPromotionsSheetOpen] = useState(false)
   const [detailPromotion, setDetailPromotion] = useState<TrackPromotionItem | null>(null)
   const [homeToast, setHomeToast] = useState('')
@@ -55,15 +56,13 @@ export default function Home() {
   const visibleTopTracks = topTracksDaily.slice(0, visibleTopTracksCount)
   const isAdmin = authUser?.role === 'ADMINISTRADOR' || authUser?.role === 'ROOT'
   const isInstructor = authUser?.role === 'INSTRUCTOR'
+  const isDj = authUser?.role === 'DJ'
   const permissions = authUser?.permissions ?? []
   // Solo quien tiene dj_master_access explícito ve el detalle completo de
   // cualquier promoción — ya no hay bypass automático por rol.
   const isMasterDj = permissions.includes('dj_master_access')
   const isMyPromotionsView = isAdmin && activePromotions.length === 0
   const promotionsView = isMyPromotionsView ? myPromotions : activePromotions
-  const activePromotion = promotionsView.length
-    ? promotionsView[activePromotionIndex % promotionsView.length]
-    : null
 
   // id usuario === djUserId de la promoción, comparado contra el objeto ya cargado
   // (su djUser.id siempre viene poblado desde el backend, sea /mine o /active).
@@ -90,38 +89,20 @@ export default function Home() {
     }
   }
 
-  // ─── Hero promotions: invisible swipe / edge navigation ──────────────
-  const promoTouchStartX = useRef<number | null>(null)
-  const promoCount = promotionsView.length
-  const goToPromotion = (dir: 1 | -1) => {
-    if (promoCount <= 1) return
-    setActivePromotionIndex((index) => (index + dir + promoCount) % promoCount)
-  }
-  const onPromoTouchStart = (e: React.TouchEvent) => {
-    promoTouchStartX.current = e.touches[0]?.clientX ?? null
-  }
-  const onPromoTouchEnd = (e: React.TouchEvent) => {
-    if (promoTouchStartX.current === null) return
-    const deltaX = (e.changedTouches[0]?.clientX ?? promoTouchStartX.current) - promoTouchStartX.current
-    promoTouchStartX.current = null
-    if (Math.abs(deltaX) < 40) return
-    goToPromotion(deltaX < 0 ? 1 : -1) // swipe left → next, swipe right → prev
-  }
-
   const openPromotionDetail = (promotion: TrackPromotionItem | null) => {
     if (!promotion) return
     setPromotionsSheetOpen(false)
     setDetailPromotion(promotion)
   }
 
-  // Buy/status action for a promotion row. Only the instructor's own view
-  // (activePromotions) carries `purchase` (their own purchase state) — the
-  // DJ's management view (myPromotions) has no buy action for itself.
+  // Buy/status action for a promotion row. Only el instructor y, si tiene el
+  // permiso gen_promotion_purchase, el DJ pueden comprar (a otro DJ, nunca a
+  // sí mismos) — admin/root solo ven/gestionan, no compran.
   const renderPurchaseAction = (promotion: TrackPromotionItem) => {
-    // Comprar es exclusivo del instructor; DJ/admin/root solo ven/gestionan, no compran.
-    if (!isInstructor) return null
+    if (!isInstructor && !isDj) return null
     if (!permissions.includes('gen_promotion_purchase')) return null
     if (isMyPromotionsView) return null
+    if (isDj && isOwnPromotion(promotion)) return null
     const status = promotion.purchase?.status
     if (status === 'RELEASED') {
       return (
@@ -144,6 +125,7 @@ export default function Home() {
         onClick={(e) => {
           e.stopPropagation()
           if (Number(promotion.priceNow || 0) > 0) {
+            setDetailPromotion(null)
             setPurchaseSheetPromotion(promotion)
           } else {
             void handleBuyPromotion(promotion)
@@ -152,7 +134,7 @@ export default function Home() {
         disabled={buyingPromotionId === promotion.id}
         className="btn-base btn-primary px-3 py-1.5 rounded-lg text-xs font-bold disabled:opacity-60"
       >
-        {buyingPromotionId === promotion.id ? 'Enviando...' : `Comprar · $${Number(promotion.priceNow || 0).toFixed(2)}`}
+        {buyingPromotionId === promotion.id ? 'Enviando...' : `Comprar · $${formatAmount(promotion.priceNow)}`}
       </button>
     )
   }
@@ -197,7 +179,6 @@ export default function Home() {
   } as const
   const hasMiniPlayer = !!currentTrack
   const listSheetRef = useRef<HTMLDivElement | null>(null)
-  const detailSheetRef = useRef<HTMLDivElement | null>(null)
 
   // Close the promotions list on any tap/click outside its panel — including the
   // bottom nav / drawer (which sits above the sheet and isn't covered by it).
@@ -215,22 +196,6 @@ export default function Home() {
       document.removeEventListener('touchstart', onOutside)
     }
   }, [promotionsSheetOpen])
-
-  // Same for the promotion detail sheet.
-  useEffect(() => {
-    if (!detailPromotion) return
-    const onOutside = (event: MouseEvent | TouchEvent) => {
-      const target = event.target as Node | null
-      if (target && detailSheetRef.current?.contains(target)) return
-      setDetailPromotion(null)
-    }
-    document.addEventListener('mousedown', onOutside)
-    document.addEventListener('touchstart', onOutside, { passive: true })
-    return () => {
-      document.removeEventListener('mousedown', onOutside)
-      document.removeEventListener('touchstart', onOutside)
-    }
-  }, [detailPromotion])
 
   const toPlayableTopTrack = (track: {
     trackId: string
@@ -260,34 +225,34 @@ export default function Home() {
         setTopTracks(parsed)
         setTopTracksLoading(false)
       }
-    } catch {}
+    } catch { }
   }, [])
 
   useEffect(() => {
     let cancelled = false
     const controller = new AbortController()
     const timer = window.setTimeout(() => controller.abort(), HOME_FETCH_TIMEOUT_MS)
-    ; (async () => {
-      if (typeof navigator !== 'undefined' && !navigator.onLine) return
-      try {
-        const res = await fetch(getApiUrl('/library/stats/top-tracks'), {
-          headers: getHeaders(),
-          signal: controller.signal,
-        })
-        const data = await res.json().catch(() => ({}))
-        if (!res.ok || cancelled) return
-        const next = Array.isArray(data.data) ? data.data : []
-        setTopTracks(next)
-        setVisibleTopTracksCount(4)
+      ; (async () => {
+        if (typeof navigator !== 'undefined' && !navigator.onLine) return
         try {
-          localStorage.setItem(HOME_TOP_TRACKS_CACHE_KEY, JSON.stringify(next))
-        } catch {}
-      } catch {
-        // keep cached snapshot when offline/network fails
-      } finally {
-        if (!cancelled) setTopTracksLoading(false)
-      }
-    })()
+          const res = await fetch(getApiUrl('/library/stats/top-tracks'), {
+            headers: getHeaders(),
+            signal: controller.signal,
+          })
+          const data = await res.json().catch(() => ({}))
+          if (!res.ok || cancelled) return
+          const next = Array.isArray(data.data) ? data.data : []
+          setTopTracks(next)
+          setVisibleTopTracksCount(4)
+          try {
+            localStorage.setItem(HOME_TOP_TRACKS_CACHE_KEY, JSON.stringify(next))
+          } catch { }
+        } catch {
+          // keep cached snapshot when offline/network fails
+        } finally {
+          if (!cancelled) setTopTracksLoading(false)
+        }
+      })()
     return () => {
       cancelled = true
       window.clearTimeout(timer)
@@ -305,14 +270,6 @@ export default function Home() {
   }, [isAdmin, fetchMyPromotions])
 
   useEffect(() => {
-    if (promotionsView.length <= 1) return
-    const timer = window.setInterval(() => {
-      setActivePromotionIndex((prev) => (prev + 1) % promotionsView.length)
-    }, 4300)
-    return () => window.clearInterval(timer)
-  }, [promotionsView.length])
-
-  useEffect(() => {
     if (!promotionsSheetOpen) return
     void fetchActivePromotions()
   }, [promotionsSheetOpen, fetchActivePromotions])
@@ -320,97 +277,70 @@ export default function Home() {
   return (
     <div className="theme-app-bg min-h-screen pb-28">
       <div className="px-4 pt-5">
-        {promotionsLoading && !activePromotion ? (
-          <div className="rounded-[28px] p-4 theme-hero relative overflow-hidden h-[148px] flex flex-col gap-3 justify-center">
-            <Skeleton className="h-3 w-24" />
-            <Skeleton className="h-7 w-40" />
-            <Skeleton className="h-9 w-32 rounded-full" />
-          </div>
-        ) : (
-        <div
-          className="group rounded-[28px] p-4 theme-hero relative overflow-hidden"
-          onTouchStart={promoCount > 1 ? onPromoTouchStart : undefined}
-          onTouchEnd={promoCount > 1 ? onPromoTouchEnd : undefined}
-          style={promoCount > 1 ? { touchAction: 'pan-y' } : undefined}
-        >
-          {activePromotion?.coverUrl && (
-            <>
-              <img
-                key={activePromotion.id}
-                src={activePromotion.coverUrl}
-                alt={activePromotion.title}
-                className="absolute inset-0 w-full h-full object-contain opacity-60 promo-slide-in"
-              />
-              <div className="absolute inset-0 bg-gradient-to-b from-black/15 via-black/35 to-black/55" />
-            </>
-          )}
-          <div
-            className={`relative z-[1] ${activePromotion ? 'cursor-pointer' : ''}`}
-            onClick={activePromotion ? () => openPromotionDetail(activePromotion) : undefined}
-          >
-            <p className="text-[11px] tracking-[0.2em] uppercase theme-text-muted mb-2">Playing now</p>
-            <h1 className="text-[30px] leading-none font-black">Inicio</h1>
-            <p className="text-sm theme-text-secondary mt-2">
-              {activePromotion
-                ? `${activePromotion.djUser.name} ${activePromotion.djUser.lastName}${activePromotion.djUser.username ? ` · @${activePromotion.djUser.username}` : ''}`
-                : 'Tu música, en cualquier momento.'}
-            </p>
-            {activePromotion && (
-              <p className="text-xs text-white/85 mt-1 font-semibold truncate">
-                {activePromotion.title}
-              </p>
-            )}
-            <div className="mt-4 flex items-center gap-3">
-              {activePromotion ? (
-                <>
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      void fetchActivePromotions()
-                      if (isAdmin) void fetchMyPromotions()
-                      setPromotionsSheetOpen(true)
-                    }}
-                    className="h-10 px-4 rounded-full bg-xtreme-green text-black text-sm font-bold shadow-[0_8px_20px_rgba(0,0,0,0.35)]"
-                  >
-                    Ver promociones
-                  </button>
-                </>
-              ) : (
-                <>
-                  <button className="w-11 h-11 rounded-full bg-[#0f1728] text-xtreme-green flex items-center justify-center shadow-[inset_0_1px_0_rgba(255,255,255,0.06),8px_8px_18px_rgba(0,0,0,0.35),-6px_-6px_14px_rgba(32,46,78,0.22)]">
-                    <Icon name="favorite" className="text-[18px]" />
-                  </button>
-                  <button className="w-11 h-11 rounded-full bg-[#0f1728] text-xtreme-blue flex items-center justify-center shadow-[inset_0_1px_0_rgba(255,255,255,0.06),8px_8px_18px_rgba(0,0,0,0.35),-6px_-6px_14px_rgba(32,46,78,0.22)]">
-                    <Icon name="library_music" className="text-[18px]" />
-                  </button>
-                </>
-              )}
-            </div>
-          </div>
+        <h1 className="text-[26px] leading-none font-black">Inicio</h1>
+      </div>
 
-          {/* Visible left/right arrows to move between promotions.
-              The whole hero is also swipeable on touch devices. */}
-          {promoCount > 1 && (
-            <>
-              <button
-                type="button"
-                aria-label="Promoción anterior"
-                onClick={(e) => { e.stopPropagation(); goToPromotion(-1) }}
-                className="absolute left-2 top-1/2 -translate-y-1/2 w-9 h-9 rounded-full bg-black/35 backdrop-blur-sm text-white flex items-center justify-center z-[3] active:scale-95 transition-opacity duration-200 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100"
-              >
-                <Icon name="chevron_left" className="text-[22px]" />
-              </button>
-              <button
-                type="button"
-                aria-label="Promoción siguiente"
-                onClick={(e) => { e.stopPropagation(); goToPromotion(1) }}
-                className="absolute right-2 top-1/2 -translate-y-1/2 w-9 h-9 rounded-full bg-black/35 backdrop-blur-sm text-white flex items-center justify-center z-[3] active:scale-95 transition-opacity duration-200 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100"
-              >
-                <Icon name="chevron_right" className="text-[22px]" />
-              </button>
-            </>
+      <div className="px-4 mt-5">
+        <div className="flex items-center justify-between mb-3">
+          <h2 className="text-lg font-bold">{isMyPromotionsView ? 'Mis promociones' : 'Promociones activas'}</h2>
+          {promotionsView.length > 0 && (
+            <button
+              onClick={() => {
+                void fetchActivePromotions()
+                if (isAdmin) void fetchMyPromotions()
+                setPromotionsSheetOpen(true)
+              }}
+              className="text-xs font-bold theme-soft rounded-full px-3 py-1.5 shrink-0"
+            >
+              Ver todas
+            </button>
           )}
         </div>
+        {promotionsLoading && promotionsView.length === 0 ? (
+          <div className="flex gap-3 overflow-x-hidden">
+            {[0, 1].map((i) => (
+              <div key={i} className="w-[150px] shrink-0">
+                <Skeleton className="w-full aspect-square rounded-2xl" />
+                <Skeleton className="h-3 w-[90%] mt-2" />
+                <Skeleton className="h-3 w-[60%] mt-1.5" />
+              </div>
+            ))}
+          </div>
+        ) : promotionsView.length === 0 ? (
+          <p className="text-sm text-gray-500">No hay promociones activas por ahora.</p>
+        ) : (
+          <div className="flex gap-3 overflow-x-auto no-scrollbar pb-1">
+            {promotionsView.map((promotion) => {
+              const trackCount = promotion.tracks?.length || 1
+              return (
+                <button
+                  key={promotion.id}
+                  onClick={() => openPromotionDetail(promotion)}
+                  className="w-[150px] shrink-0 text-left"
+                >
+                  <div className="w-full aspect-square rounded-2xl overflow-hidden bg-[#1f2937] flex items-center justify-center">
+                    {promotion.coverUrl ? (
+                      <img src={promotion.coverUrl} alt={promotion.title} className="w-full h-full object-cover" />
+                    ) : (
+                      <Icon name="album" className="text-3xl text-gray-600" />
+                    )}
+                  </div>
+                  <p className="text-sm font-bold mt-2 truncate">{promotion.title}</p>
+                  <p className="text-xs theme-text-secondary truncate">
+                    {promotion.djUser.name} {promotion.djUser.lastName} · {trackCount} {trackCount === 1 ? 'pista' : 'pistas'}
+                  </p>
+                  <p className="text-sm font-bold text-xtreme-green mt-0.5">
+                    ${formatAmount(promotion.priceNow)}
+                    {promotion.currencies.length > 0 && (
+                      <span className="text-xs theme-text-secondary font-normal">
+                        {' '}· {promotion.currencies.map((c) => c.currency.iso4217).join(', ')}
+                      </span>
+                    )}
+                  </p>
+                </button>
+              )
+            })}
+          </div>
         )}
       </div>
 
@@ -456,14 +386,14 @@ export default function Home() {
                     className={`marquee-row h-[82px] p-2 rounded-xl border border-white/10 shadow-[inset_0_1px_0_rgba(255,255,255,0.05),6px_6px_14px_rgba(0,0,0,0.28),-4px_-4px_10px_rgba(31,46,77,0.15)] ${isActive ? 'bg-[#13223e]' : 'bg-[#0f1728]'}`}
                   >
                     <div className="h-full grid grid-cols-[40px_minmax(0,1fr)_36px] items-center gap-2">
-                    {track.thumbnail ? (
+                      {track.thumbnail ? (
                         <img src={track.thumbnail} alt={track.title} className="w-10 h-10 rounded-lg object-cover flex-shrink-0" />
-                    ) : (
+                      ) : (
                         <div className="w-10 h-10 rounded-lg bg-[#1f2937] flex items-center justify-center flex-shrink-0">
                           <Icon name="music_note" className="text-xtreme-green text-sm" />
-                      </div>
-                    )}
-                    <div className="min-w-0 flex-1">
+                        </div>
+                      )}
+                      <div className="min-w-0 flex-1">
                         <p className="marquee-title text-xs font-bold text-white">
                           <span className={`marquee-title-track ${isLongTitle ? 'marquee-auto' : ''}`}>
                             <span>{track.title}</span>
@@ -471,22 +401,22 @@ export default function Home() {
                           </span>
                         </p>
                         <p className="text-[10px] text-gray-400 truncate">{track.channel || 'Sin canal'}{formatTrackMeta(track as any) ? ` · ${formatTrackMeta(track as any)}` : ''}</p>
-                    </div>
-                    <button
-                      onClick={() => {
-                        if (!song.url) return
-                        if (isActive) {
-                          togglePlay()
-                          return
-                        }
-                        play(song, queue)
-                      }}
-                      disabled={!song.url}
-                      className="w-9 h-9 rounded-full player-control flex items-center justify-center transition-transform active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed"
-                      title={!song.url ? 'Sin fuente de audio' : 'Reproducir'}
-                    >
-                      <Icon name={isActive && isPlaying ? 'pause' : 'play_arrow'} className="text-[22px]" />
-                    </button>
+                      </div>
+                      <button
+                        onClick={() => {
+                          if (!song.url) return
+                          if (isActive) {
+                            togglePlay()
+                            return
+                          }
+                          play(song, queue)
+                        }}
+                        disabled={!song.url}
+                        className="w-9 h-9 rounded-full player-control flex items-center justify-center transition-transform active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed"
+                        title={!song.url ? 'Sin fuente de audio' : 'Reproducir'}
+                      >
+                        <Icon name={isActive && isPlaying ? 'pause' : 'play_arrow'} className="text-[22px]" />
+                      </button>
                     </div>
                   </div>
                 )
@@ -532,7 +462,7 @@ export default function Home() {
         </div>
       ) : (
         <div className="mt-8 px-4 pb-4">
-          <h2 className="text-lg font-bold mb-3">Mis carpetas</h2>
+          <h2 className="text-lg font-bold mb-3">Mi Biblioteca</h2>
           <div className="space-y-2 list-end-safe">
             <button
               onClick={() => navigate('/library', { state: { openLikedCollection: true } })}
@@ -608,7 +538,7 @@ export default function Home() {
                           {promotion.djUser.name} {promotion.djUser.lastName}
                         </p>
                         <p className="text-[11px] text-gray-500 truncate">
-                          Desde {new Date(promotion.releaseDate).toLocaleDateString()}
+                          Desde {formatDateDisplay(promotion.releaseDate)}
                         </p>
                       </div>
                     </div>
@@ -619,7 +549,6 @@ export default function Home() {
                       >
                         Ver
                       </button>
-                      {renderPurchaseAction(promotion)}
                     </div>
                   </div>
                 ))}
@@ -629,65 +558,30 @@ export default function Home() {
         </div>
       )}
 
-      {/* Promotion detail modal — slides up from the bottom (from the menu) */}
+      {/* Detalle de promoción — pantalla completa, independiente de la lista */}
       {detailPromotion && (
-        <div className="fixed inset-0 z-[41] flex flex-col justify-end pointer-events-none">
-          <div
-            ref={detailSheetRef}
-            className={`relative pointer-events-auto liquid-glass-strong rounded-t-2xl px-4 pt-2 max-h-[calc(100dvh-140px)] overflow-y-auto no-scrollbar overscroll-contain promotion-sheet-in ${hasMiniPlayer ? 'pb-[calc(max(env(safe-area-inset-bottom),110px)+34px)]' : 'pb-[calc(max(env(safe-area-inset-bottom),60px)+14px)]'}`}
-            style={{ ...sheetSwipeStyle, marginBottom: 'max(env(safe-area-inset-bottom), 0px)' }}
-            onTouchStart={onSheetTouchStart}
-            onTouchMove={onSheetTouchMove}
-            onTouchEnd={() => endSheetSwipe(() => setDetailPromotion(null))}
-            onTouchCancel={() => endSheetSwipe(() => setDetailPromotion(null))}
-          >
-            <div className="mx-auto mb-2 h-1.5 w-10 rounded-full bg-white/25" />
-            <div className="flex items-center justify-between mb-3">
-              <h3 className="font-black text-lg truncate pr-2">{detailPromotion.title}</h3>
-              <button
-                className="w-9 h-9 rounded-full theme-soft flex items-center justify-center shrink-0"
-                onClick={() => setDetailPromotion(null)}
-              >
-                <Icon name="close" className="text-[18px]" />
-              </button>
-            </div>
-
-            {detailPromotion.coverUrl ? (
-              <img
-                src={detailPromotion.coverUrl}
-                alt={detailPromotion.title}
-                className="w-full max-h-[42dvh] object-contain rounded-xl bg-black/20"
-              />
-            ) : (
-              <div className="w-full h-40 rounded-xl theme-soft flex items-center justify-center">
-                <Icon name="campaign" className="text-xtreme-green text-3xl" />
-              </div>
-            )}
-
-            <div className="mt-3 space-y-1">
-              <p className="text-sm theme-text-secondary">
-                {detailPromotion.djUser.name} {detailPromotion.djUser.lastName}
-                {detailPromotion.djUser.username ? ` · @${detailPromotion.djUser.username}` : ''}
-              </p>
-              <p className="text-xs text-gray-400">
-                Desde {new Date(detailPromotion.releaseDate).toLocaleDateString()}
-              </p>
-            </div>
-
-            {/* Datos completos: solo si es mi promoción o tengo permiso master.
-                Promoción de otro DJ sin master → únicamente lo de arriba y las pistas. */}
-            {canSeeFullDetails(detailPromotion) && (
+        <PromotionDetailSheet
+          promotion={detailPromotion}
+          hasMiniPlayer={hasMiniPlayer}
+          onClose={() => setDetailPromotion(null)}
+          renderPurchaseAction={renderPurchaseAction}
+          showPurchaseBlock={!isMyPromotionsView}
+          onToast={showHomeToast}
+          extraInfo={
+            // Datos completos: solo si es mi promoción o tengo permiso master.
+            // Promoción de otro DJ sin master → únicamente lo básico y las pistas.
+            canSeeFullDetails(detailPromotion) ? (
               <div className="mt-3 rounded-xl theme-surface border border-white/10 p-3 space-y-1.5">
                 <div className="flex items-center justify-between">
                   <span className="text-xs text-gray-400">Precio</span>
                   <span className="text-sm font-semibold text-xtreme-green">
-                    ${Number(detailPromotion.priceNow || 0).toFixed(2)}
+                    ${formatAmount(detailPromotion.priceNow)}
                   </span>
                 </div>
                 <div className="flex items-center justify-between">
                   <span className="text-xs text-gray-400">Fecha de finalización</span>
                   <span className="text-sm font-semibold">
-                    {detailPromotion.endDate ? new Date(detailPromotion.endDate).toLocaleDateString() : 'Sin fecha'}
+                    {detailPromotion.endDate ? formatDateDisplay(detailPromotion.endDate) : 'Sin fecha'}
                   </span>
                 </div>
                 <div className="flex items-center justify-between">
@@ -697,58 +591,9 @@ export default function Home() {
                   </span>
                 </div>
               </div>
-            )}
-
-            {!isMyPromotionsView && (() => {
-              const average = detailPromotion.billingRate?.average || null
-              const convertedAmount = average ? detailPromotion.priceNow * average : null
-              return (
-                <div className="mt-3 rounded-xl theme-surface border border-white/10 p-3 space-y-1.5">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs text-gray-400">Precio</span>
-                    <span className="text-sm font-semibold text-xtreme-green">
-                      ${Number(detailPromotion.priceNow || 0).toFixed(2)}
-                    </span>
-                  </div>
-                  {average && (
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs text-gray-400">Monto en Bs (tasa {average})</span>
-                      <span className="text-sm font-semibold">{convertedAmount?.toFixed(2)}</span>
-                    </div>
-                  )}
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs text-gray-400">Fecha de lanzamiento</span>
-                    <span className="text-sm font-semibold">
-                      {new Date(detailPromotion.releaseDate).toLocaleDateString()}
-                    </span>
-                  </div>
-                  <div className="pt-1.5">{renderPurchaseAction(detailPromotion)}</div>
-                </div>
-              )
-            })()}
-
-            {!!(detailPromotion.tracks?.length || detailPromotion.track) && (
-              <div className="mt-4 space-y-2">
-                {(detailPromotion.tracks?.length ? detailPromotion.tracks : [detailPromotion.track]).map((t) => (
-                  <div key={t.id} className="flex items-center gap-3 rounded-xl theme-surface border border-white/10 p-2">
-                    {t.thumbnail ? (
-                      <img src={t.thumbnail} alt={t.title} className="w-10 h-10 rounded-lg object-cover shrink-0" />
-                    ) : (
-                      <div className="w-10 h-10 rounded-lg theme-soft flex items-center justify-center shrink-0">
-                        <Icon name="music_note" className="text-xtreme-green text-[18px]" />
-                      </div>
-                    )}
-                    <div className="min-w-0 flex-1">
-                      <p className="text-sm font-semibold truncate">{t.title}</p>
-                      {t.durationRaw && <p className="text-[11px] text-gray-500">{t.durationRaw}</p>}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-
-          </div>
-        </div>
+            ) : null
+          }
+        />
       )}
 
       {homeToast && (

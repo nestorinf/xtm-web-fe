@@ -35,6 +35,9 @@ type UserPermissionOverride = {
   userId: number
   permissionId: number
   active: boolean
+  // GRANT: le agrega un permiso que su rol no le da. DENY: le excluye uno
+  // que su rol SÍ le da (solo a este usuario, el rol no se toca).
+  type: 'GRANT' | 'DENY'
   permission: Permission
 }
 
@@ -71,6 +74,8 @@ const PERMISSION_CATEGORY: Record<string, string> = {
   dj_folder_edit: 'DJ — Gestión',
   dj_folder_delete: 'DJ — Gestión',
   dj_folder_share_private: 'DJ — Gestión',
+  dj_folder_private_manage: 'DJ — Gestión',
+  dj_folder_public_manage: 'DJ — Gestión',
   dj_album_create: 'DJ — Gestión',
   dj_promotion_create: 'DJ — Gestión',
   dj_promotion_manage: 'DJ — Gestión',
@@ -403,11 +408,10 @@ function TabPorRol() {
                           key={perm.id}
                           onClick={() => void toggle(role.code, role.id, perm.id, isAssigned)}
                           disabled={isBusy}
-                          className={`w-full flex items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-all ${
-                            isAssigned
+                          className={`w-full flex items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-all ${isAssigned
                               ? 'bg-xtreme-green/15 border border-xtreme-green/40'
                               : 'bg-white/5 border border-white/10'
-                          } ${isBusy ? 'opacity-50' : ''}`}
+                            } ${isBusy ? 'opacity-50' : ''}`}
                         >
                           <Icon
                             name={isBusy ? 'autorenew' : isAssigned ? 'check_circle' : 'radio_button_unchecked'}
@@ -447,10 +451,13 @@ function TabPorUsuario() {
   const [selectedUser, setSelectedUser] = useState<UserSummary | null>(null)
   const [allPermissions, setAllPermissions] = useState<Permission[]>([])
   const [overrides, setOverrides] = useState<UserPermissionOverride[]>([])
+  // Permisos que el usuario ya tiene por defecto vía su rol asignado — se
+  // muestran tildados aunque no exista override, y sirven para decidir si
+  // marcar/desmarcar crea un GRANT o un DENY.
+  const [rolePermissionIds, setRolePermissionIds] = useState<number[]>([])
   const [loadingUser, setLoadingUser] = useState(false)
   const [busy, setBusy] = useState<number | null>(null)
   const [toast, setToast] = useState('')
-  const [permsExpanded, setPermsExpanded] = useState(true)
 
   const headers = useAuthStore.getState().getHeaders()
 
@@ -475,7 +482,6 @@ function TabPorUsuario() {
   const selectUser = async (user: UserSummary) => {
     if (selectedUser?.id === user.id) { setSelectedUser(null); return }
     setSelectedUser(user)
-    setPermsExpanded(true)
     setLoadingUser(true)
     try {
       const res = await fetch(getAuthApiUrl(`/admin/user-permissions/${user.id}`), { headers })
@@ -483,30 +489,24 @@ function TabPorUsuario() {
       if (res.ok) {
         setAllPermissions(json.allPermissions ?? [])
         setOverrides(json.overrides ?? [])
+        setRolePermissionIds(json.rolePermissionIds ?? [])
       }
     } finally {
       setLoadingUser(false)
     }
   }
 
-  const toggleOverride = async (permId: number, hasOverride: boolean, isActive: boolean) => {
+  // Si hay override, siempre lo quitamos (vuelve al default de su rol). Si no
+  // hay override, creamos uno: DENY si el permiso venía por su rol (lo
+  // excluye solo para este usuario), GRANT si no (se lo agrega solo a él).
+  // El rol en sí nunca se modifica desde acá.
+  const toggleOverride = async (permId: number) => {
     if (busy === permId || !selectedUser) return
+    const existing = overrides.find((o) => o.permissionId === permId)
+    const comesFromRole = rolePermissionIds.includes(permId)
     setBusy(permId)
     try {
-      if (!hasOverride || !isActive) {
-        const res = await fetch(getAuthApiUrl(`/admin/user-permissions/${selectedUser.id}/${permId}`), {
-          method: 'POST', headers, body: '{}',
-        })
-        if (!res.ok) throw new Error()
-        setOverrides((prev) => {
-          const existing = prev.find((o) => o.permissionId === permId)
-          if (existing) return prev.map((o) => o.permissionId === permId ? { ...o, active: true } : o)
-          const perm = allPermissions.find((p) => p.id === permId)!
-          return [...prev, { userId: selectedUser.id, permissionId: permId, active: true, permission: perm }]
-        })
-        setDjUsers((prev) => prev.map((u) => u.id === selectedUser.id ? { ...u, hasOverrides: true } : u))
-        showToast('Permiso añadido')
-      } else {
+      if (existing) {
         const res = await fetch(getAuthApiUrl(`/admin/user-permissions/${selectedUser.id}/${permId}`), {
           method: 'DELETE', headers, body: '{}',
         })
@@ -514,7 +514,17 @@ function TabPorUsuario() {
         const next = overrides.filter((o) => o.permissionId !== permId)
         setOverrides(next)
         setDjUsers((prev) => prev.map((u) => u.id === selectedUser.id ? { ...u, hasOverrides: next.length > 0 } : u))
-        showToast('Permiso eliminado')
+        showToast(comesFromRole ? 'Restaurado al valor del rol' : 'Permiso quitado')
+      } else {
+        const type: 'GRANT' | 'DENY' = comesFromRole ? 'DENY' : 'GRANT'
+        const res = await fetch(getAuthApiUrl(`/admin/user-permissions/${selectedUser.id}/${permId}`), {
+          method: 'POST', headers, body: JSON.stringify({ type }),
+        })
+        if (!res.ok) throw new Error()
+        const perm = allPermissions.find((p) => p.id === permId)!
+        setOverrides((prev) => [...prev, { userId: selectedUser.id, permissionId: permId, active: true, type, permission: perm }])
+        setDjUsers((prev) => prev.map((u) => u.id === selectedUser.id ? { ...u, hasOverrides: true } : u))
+        showToast(type === 'DENY' ? 'Permiso excluido para este usuario' : 'Permiso añadido')
       }
     } catch {
       showToast('No se pudo actualizar')
@@ -536,93 +546,92 @@ function TabPorUsuario() {
             const label = `${u.name} ${u.lastName}`.trim()
             const isSelected = selectedUser?.id === u.id
             return (
-              <button
-                key={u.id}
-                onClick={() => void selectUser(u)}
-                className={`w-full flex items-center gap-3 rounded-2xl border p-3 text-left transition-all theme-pressable ${
-                  isSelected
-                    ? 'border-xtreme-green/60 bg-xtreme-green/5'
-                    : 'theme-surface border-white/10'
-                }`}
-              >
-                <div
-                  className="w-10 h-10 rounded-full flex items-center justify-center shrink-0"
-                  style={{ background: `hsl(${hueOf(label)},45%,32%)` }}
+              <div key={u.id}>
+                <button
+                  onClick={() => void selectUser(u)}
+                  className={`w-full flex items-center gap-3 rounded-2xl border p-3 text-left transition-all theme-pressable ${isSelected
+                      ? 'border-xtreme-green/60 bg-xtreme-green/5'
+                      : 'theme-surface border-white/10'
+                    }`}
                 >
-                  <span className="text-base font-bold text-white">{initialOf(label)}</span>
-                </div>
-                <div className="flex-1 min-w-0">
-                  <p className="text-sm font-bold truncate">{label}</p>
-                  {u.username && <p className="text-xs text-gray-400 truncate">@{u.username}</p>}
-                  {u.hasOverrides && (
-                    <p className="text-[11px] text-xtreme-green font-semibold mt-0.5">Este usuario tiene permisos asignados</p>
-                  )}
-                </div>
-              </button>
+                  <div
+                    className="w-10 h-10 rounded-full flex items-center justify-center shrink-0"
+                    style={{ background: `hsl(${hueOf(label)},45%,32%)` }}
+                  >
+                    <span className="text-base font-bold text-white">{initialOf(label)}</span>
+                  </div>
+                  <div className="flex-1 min-w-0">
+                    <p className="text-sm font-bold truncate">{label}</p>
+                    {u.username && <p className="text-xs text-gray-400 truncate">@{u.username}</p>}
+                    {u.hasOverrides && (
+                      <p className="text-[11px] text-xtreme-green font-semibold mt-0.5">Este usuario tiene permisos asignados</p>
+                    )}
+                  </div>
+                  <Icon name={isSelected ? 'expand_less' : 'expand_more'} className="text-xl text-gray-400 shrink-0" />
+                </button>
+
+                {/* Permisos del usuario — aparecen justo debajo de él, no al final de la lista */}
+                {isSelected && (
+                  <div className="theme-surface border border-white/10 rounded-2xl p-4 mt-2 space-y-3">
+                    {loadingUser ? (
+                      <p className="text-sm text-gray-500 text-center py-4">Cargando…</p>
+                    ) : (
+                      <>
+
+                        <div className="space-y-3">
+                          {groupByCategory(allPermissions).map(({ category, items }) => (
+                            <div key={category} className="space-y-1.5">
+                              <p className="text-xs font-bold text-gray-500 uppercase tracking-wide px-1">{category}</p>
+                              {items.map((perm) => {
+                                const override = overrides.find((o) => o.permissionId === perm.id)
+                                const comesFromRole = rolePermissionIds.includes(perm.id)
+                                const effectiveChecked = override ? override.type === 'GRANT' : comesFromRole
+                                const isBusy = busy === perm.id
+                                const badge = override
+                                  ? (override.type === 'DENY' ? 'Excluido' : 'Agregado')
+                                  : (comesFromRole ? 'Por rol' : null)
+                                return (
+                                  <button
+                                    key={perm.id}
+                                    onClick={() => void toggleOverride(perm.id)}
+                                    disabled={isBusy}
+                                    className={`w-full flex items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-all ${effectiveChecked
+                                        ? 'bg-xtreme-green/15 border border-xtreme-green/40'
+                                        : 'bg-white/5 border border-white/10'
+                                      } ${isBusy ? 'opacity-50' : ''}`}
+                                  >
+                                    <Icon
+                                      name={isBusy ? 'autorenew' : effectiveChecked ? 'check_circle' : 'radio_button_unchecked'}
+                                      className={`text-lg shrink-0 ${isBusy ? 'animate-spin' : effectiveChecked ? 'text-xtreme-green' : 'text-gray-500'}`}
+                                    />
+                                    <span className={`flex-1 min-w-0 text-sm ${effectiveChecked ? 'text-white font-semibold' : 'text-gray-400'}`}>
+                                      {perm.description || perm.name}
+                                    </span>
+                                    {badge && (
+                                      <span
+                                        className={`shrink-0 text-[10px] font-bold px-1.5 py-0.5 rounded-full ${override?.type === 'DENY'
+                                            ? 'bg-red-500/15 text-red-300'
+                                            : override?.type === 'GRANT'
+                                              ? 'bg-xtreme-green/15 text-xtreme-green'
+                                              : 'bg-white/10 text-gray-400'
+                                          }`}
+                                      >
+                                        {badge}
+                                      </span>
+                                    )}
+                                  </button>
+                                )
+                              })}
+                            </div>
+                          ))}
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
             )
           })}
-        </div>
-      )}
-
-      {/* Permisos del usuario seleccionado */}
-      {selectedUser && (
-        <div className="theme-surface border border-white/10 rounded-2xl p-4 space-y-3">
-          <button
-            type="button"
-            onClick={() => setPermsExpanded((v) => !v)}
-            className="w-full flex items-center justify-between gap-3 text-left"
-          >
-            <p className="text-sm font-bold">
-              {selectedUser.name} {selectedUser.lastName}
-              {overrides.length > 0 && (
-                <span className="text-gray-500 text-xs font-normal ml-2">{overrides.filter((o) => o.active).length} overrides</span>
-              )}
-            </p>
-            <Icon name={permsExpanded ? 'expand_less' : 'expand_more'} className="text-xl text-gray-400 shrink-0" />
-          </button>
-          {permsExpanded && (loadingUser ? (
-            <p className="text-sm text-gray-500 text-center py-4">Cargando…</p>
-          ) : (
-            <>
-              <p className="text-xs text-gray-400">
-                {overrides.length > 0
-                  ? 'Permisos individuales activos. Reemplazan los del rol.'
-                  : 'Sin overrides: hereda los permisos de su rol. Marca uno para personalizar.'}
-              </p>
-              <div className="space-y-3">
-                {groupByCategory(allPermissions).map(({ category, items }) => (
-                  <div key={category} className="space-y-1.5">
-                    <p className="text-xs font-bold text-gray-500 uppercase tracking-wide px-1">{category}</p>
-                    {items.map((perm) => {
-                      const override = overrides.find((o) => o.permissionId === perm.id)
-                      const hasThisOverride = !!override && override.active
-                      const isBusy = busy === perm.id
-                      return (
-                        <button
-                          key={perm.id}
-                          onClick={() => void toggleOverride(perm.id, !!override, override?.active ?? false)}
-                          disabled={isBusy}
-                          className={`w-full flex items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-all ${
-                            hasThisOverride
-                              ? 'bg-xtreme-green/15 border border-xtreme-green/40'
-                              : 'bg-white/5 border border-white/10'
-                          } ${isBusy ? 'opacity-50' : ''}`}
-                        >
-                          <Icon
-                            name={isBusy ? 'autorenew' : hasThisOverride ? 'check_circle' : 'radio_button_unchecked'}
-                            className={`text-lg shrink-0 ${isBusy ? 'animate-spin' : hasThisOverride ? 'text-xtreme-green' : 'text-gray-500'}`}
-                          />
-                          <span className={`text-sm ${hasThisOverride ? 'text-white font-semibold' : 'text-gray-400'}`}>
-                            {perm.description || perm.name}
-                          </span>
-                        </button>
-                      )
-                    })}
-                  </div>
-                ))}
-              </div>
-            </>
-          ))}
         </div>
       )}
 
@@ -669,11 +678,10 @@ export default function PermissionsAdmin() {
             <button
               key={t.id}
               onClick={() => setTab(t.id)}
-              className={`flex-1 py-1.5 rounded-lg text-xs font-bold transition-all ${
-                tab === t.id
+              className={`flex-1 py-1.5 rounded-lg text-xs font-bold transition-all ${tab === t.id
                   ? 'bg-xtreme-green text-black'
                   : 'theme-text-secondary'
-              }`}
+                }`}
             >
               {t.label}
             </button>

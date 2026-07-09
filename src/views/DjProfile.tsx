@@ -7,8 +7,9 @@ import type { DjSharedPlaylist, DjSoldPlaylist, TrackPromotionItem } from '../st
 import DjFolderPickerSheet from '../components/DjFolderPickerSheet'
 import PromotionEditorSheet, { type PromotionEditorErrors } from '../components/PromotionEditorSheet'
 import PurchasePromotionSheet from '../components/PurchasePromotionSheet'
+import PromotionDetailSheet from '../components/PromotionDetailSheet'
 import type { PromotionEditorState } from '../utils/promotionHelpers'
-import { toDateInputValue, parsePromotionPrice } from '../utils/promotionHelpers'
+import { toDateInputValue, parsePromotionPrice, formatAmount, formatDateDisplay } from '../utils/promotionHelpers'
 import { SkeletonCardGrid } from '../components/Skeleton'
 import { getApiUrl } from '../config'
 import Avatar from '../components/Avatar'
@@ -69,7 +70,6 @@ export default function DjProfile() {
   const rejectPromotionPurchase = useLibraryStore((s) => s.rejectPromotionPurchase)
 
   const createEmptyDjSoldPlaylist = useLibraryStore((s) => s.createEmptyDjSoldPlaylist)
-  const createDjAlbum = useLibraryStore((s) => s.createDjAlbum)
   const createPromotion = useLibraryStore((s) => s.createPromotion)
   const updatePromotion = useLibraryStore((s) => s.updatePromotion)
   const currencies = useLibraryStore((s) => s.currencies)
@@ -77,19 +77,17 @@ export default function DjProfile() {
   const togglePromotionPropagate = useLibraryStore((s) => s.togglePromotionPropagate)
 
   const permissions = authUser?.permissions ?? []
-  const activePermissionNames = useAuthStore((s) => s.activePermissionNames)
   const fetchActivePermissionNames = useAuthStore((s) => s.fetchActivePermissionNames)
-  // Catálogo global: si el permiso fue desactivado por completo, su botón se
-  // oculta para todos, incluso para Admin/Root (que de otro modo bypasean el
-  // check por rol más abajo).
-  const isPermActive = (name: string) => activePermissionNames.includes(name)
   const isAdminOrRoot = authUser?.role === 'ADMINISTRADOR' || authUser?.role === 'ROOT'
   // Sin bypass por rol: Admin/Root necesitan el permiso explícito igual que un DJ.
-  const canCreateCarpeta = isPermActive('dj_folder_create') && permissions.includes('dj_folder_create')
-  const canCreatePromotion = isPermActive('dj_promotion_create') && permissions.includes('dj_promotion_create')
-  const canSharePrivate = isPermActive('dj_folder_share_private') && permissions.includes('dj_folder_share_private')
-  const canCreateAlbum = isPermActive('dj_album_create') && permissions.includes('dj_album_create')
   const isMasterDj = permissions.includes('dj_master_access')
+  // Gestión de carpetas dividida por visibilidad — mismo permiso que enforce el backend.
+  const canCreateCarpetaPublic = isMasterDj || permissions.includes('dj_folder_public_manage')
+  const canCreateCarpetaPrivate = isMasterDj || permissions.includes('dj_folder_private_manage')
+  const canCreateCarpeta = canCreateCarpetaPublic || canCreateCarpetaPrivate
+  // dj_promotion_manage es el único permiso que el backend exige para crear/editar
+  // promociones (dj_promotion_create es legacy y nunca se aplicó server-side).
+  const canCreatePromotion = permissions.includes('dj_promotion_manage')
   // DJ viendo su propio perfil, o quien tenga dj_master_access gestionando el
   // de cualquier DJ: pueden ver y resolver compras pendientes de liberación.
   const canSeeReleaseTab = isOwnProfile || isMasterDj
@@ -100,9 +98,14 @@ export default function DjProfile() {
 
   const [buyingPromotionId, setBuyingPromotionId] = useState<string | null>(null)
   const [purchaseSheetPromotion, setPurchaseSheetPromotion] = useState<TrackPromotionItem | null>(null)
+  const [detailPromotion, setDetailPromotion] = useState<TrackPromotionItem | null>(null)
   const [workingPurchaseId, setWorkingPurchaseId] = useState<string | null>(null)
   const [toast, setToast] = useState('')
-  const [avatarVersion, setAvatarVersion] = useState(0)
+  // Solo se usa justo después de subir un avatar nuevo, para verlo al instante sin
+  // esperar a que se refresquen carpetas/promociones. El resto del tiempo se usa
+  // djUser.avatarUrl (ya viene versionado por el backend), así el navegador
+  // reutiliza el mismo cache HTTP que usan DjsList/FollowUsers para ese avatar.
+  const [avatarOverrideQuery, setAvatarOverrideQuery] = useState<string | null>(null)
   const [avatarUploading, setAvatarUploading] = useState(false)
   const avatarInputRef = useRef<HTMLInputElement | null>(null)
   const authToken = useAuthStore((s) => s.token)
@@ -112,7 +115,7 @@ export default function DjProfile() {
   const [expanded, setExpanded] = useState<Record<Tab, boolean>>({ public: false, private: false, promotions: false, purchased: false, release: false })
   const [createMenuOpen, setCreateMenuOpen] = useState(false)
 
-  type CreateKind = 'public' | 'private' | 'album'
+  type CreateKind = 'public' | 'private'
   const [createSheet, setCreateSheet] = useState<CreateKind | null>(null)
   const [createName, setCreateName] = useState('')
   const [createCoverFile, setCreateCoverFile] = useState<File | null>(null)
@@ -135,13 +138,10 @@ export default function DjProfile() {
     setContentLoading(true)
     const tasks: Promise<any>[] = [fetchActivePermissionNames()]
     if (isOwnProfile) {
+      // En el propio perfil siempre se ven solo los registros propios — incluso
+      // para un master, que gestiona el contenido de otros DJs entrando al
+      // perfil de ESE DJ (rama de abajo), no mezclándolo en el suyo.
       tasks.push(fetchDjSoldPlaylists(), fetchMyPromotions())
-      // Un DJ normal no necesita el contenido de otros DJs (solo ve lo propio). El
-      // master sí, para poder ver/gestionar carpetas y promociones de los demás
-      // dentro de su propio perfil.
-      if (isMasterDj) {
-        tasks.push(fetchDjSharedPlaylists(), fetchActivePromotions())
-      }
       // Garantiza que los permisos del JWT estén actualizados al abrir el perfil
       void refreshSession().catch(() => null)
     } else {
@@ -175,31 +175,11 @@ export default function DjProfile() {
     () => djSoldPlaylists.filter((pl) => pl.isPublic) as unknown as DjSharedPlaylist[],
     [djSoldPlaylists]
   )
-  // Un DJ normal solo ve sus propias carpetas públicas. El master ve además las
-  // de todos los demás DJs.
-  const othersPublicFolders = useMemo(() => {
-    if (!isMasterDj) return ownPublicFolders
-    const others = djSharedPlaylists.filter(
-      (pl) => pl.isPublic && String(pl.djUser.id) !== String(authUser?.id)
-    )
-    return [...ownPublicFolders, ...others]
-  }, [djSharedPlaylists, ownPublicFolders, isMasterDj, authUser?.id])
-  // Master DJ ve también las privadas de todos los demás DJs (no solo lo compartido).
-  const masterPrivateFolders = useMemo(() => {
-    if (!isMasterDj) return ownPrivateFolders
-    const othersPrivate = djSharedPlaylists.filter(
-      (pl) => !pl.isPublic && String(pl.djUser.id) !== String(authUser?.id)
-    ) as unknown as DjSoldPlaylist[]
-    return [...ownPrivateFolders, ...othersPrivate]
-  }, [ownPrivateFolders, djSharedPlaylists, isMasterDj, authUser?.id])
-  // Master DJ ve también las promociones de todos los demás DJs en su propio perfil.
-  const masterPromotions = useMemo(() => {
-    if (!isMasterDj) return myPromotions
-    const othersPromotions = activePromotions.filter(
-      (p) => String(p.djUser?.id || '') !== String(authUser?.id || '')
-    )
-    return [...myPromotions, ...othersPromotions]
-  }, [myPromotions, activePromotions, isMasterDj, authUser?.id])
+  // En el propio perfil siempre se ven solo los registros propios, sean de un
+  // DJ normal o de un master (que gestiona otros DJs entrando a SU perfil).
+  const othersPublicFolders = ownPublicFolders
+  const masterPrivateFolders = ownPrivateFolders
+  const masterPromotions = myPromotions
 
   // Datos para instructor/admin viendo perfil de un DJ
   const publicFolders = useMemo(
@@ -245,7 +225,7 @@ export default function DjProfile() {
 
   const djUser = isOwnProfile
     ? authUser
-      ? { id: Number(authUser.id), name: authUser.name, lastName: authUser.lastName, username: authUser.username }
+      ? { id: Number(authUser.id), name: authUser.name, lastName: authUser.lastName, username: authUser.username, avatarUrl: (authUser as any).avatarUrl }
       : null
     : publicFolders[0]?.djUser
       || privateFolders[0]?.djUser
@@ -267,7 +247,7 @@ export default function DjProfile() {
   }
 
   useEffect(() => {
-    setAvatarVersion(0)
+    setAvatarOverrideQuery(null)
   }, [id])
 
   const canEditAvatar = !isOwnProfile && !!djUser?.id && (permissions.includes('gen_users_edit') || isMasterDj)
@@ -285,7 +265,7 @@ export default function DjProfile() {
       })
       const data = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(data?.error || 'No se pudo subir el avatar')
-      setAvatarVersion((v) => v + 1)
+      setAvatarOverrideQuery(`?v=${Date.now()}`)
       showToast('Avatar actualizado')
     } catch (e: any) {
       showToast(e?.message || 'No se pudo subir el avatar')
@@ -316,28 +296,6 @@ export default function DjProfile() {
     setCreateSheet(kind)
   }
 
-  // DJs disponibles para crear contenido en su nombre (master DJ o Admin/Root).
-  // Incluye el directorio completo de DJs (para que Admin/Root puedan elegir
-  // cualquiera, incluso uno sin carpetas todavía) más los DJ vistos vía shares.
-  const availableDjs = useMemo(() => {
-    const map = new Map<string, { id: string; label: string }>()
-    djsDirectory.forEach((u) => {
-      const uid = String(u.id || '').trim()
-      if (!uid) return
-      const label = u.username ? `@${u.username}` : `${u.name} ${u.lastName || ''}`.trim() || uid
-      if (!map.has(uid)) map.set(uid, { id: uid, label })
-    })
-    djSharedPlaylists.forEach((pl) => {
-      const uid = String(pl.djUser?.id || '').trim()
-      if (!uid) return
-      const label = pl.djUser.username
-        ? `@${pl.djUser.username}`
-        : `${pl.djUser.name} ${(pl.djUser as any).lastName || ''}`.trim() || uid
-      if (!map.has(uid)) map.set(uid, { id: uid, label })
-    })
-    return Array.from(map.values()).sort((a, b) => a.label.localeCompare(b.label))
-  }, [djSharedPlaylists, djsDirectory])
-
   const onSheetTouchStart = (e: React.TouchEvent) => {
     sheetStartYRef.current = e.touches[0]?.clientY ?? null
     setSheetDragging(true)
@@ -366,21 +324,15 @@ export default function DjProfile() {
   const handleCreate = async () => {
     const name = createName.trim()
     if (!name || creating) return
-    const targetOwnerId = isMasterDj && createTargetDjId
-      ? createTargetDjId
-      : authUser?.id ? String(authUser.id) : undefined
-    const wasAlbum = createSheet === 'album'
+    // createTargetDjId ya viene fijado por openCreateSheet: el propio DJ en
+    // su perfil, o el DJ visitado si es master/admin gestionando el de otro.
+    const targetOwnerId = createTargetDjId || (authUser?.id ? String(authUser.id) : undefined)
     setCreating(true)
     try {
-      let newPlaylistId: string | null = null
-      if (wasAlbum) {
-        await createDjAlbum(name, targetOwnerId)
-      } else {
-        newPlaylistId = await createEmptyDjSoldPlaylist(name, createSheet === 'public', createCoverFile, targetOwnerId)
-      }
-      showToast(wasAlbum ? 'Álbum creado' : 'Carpeta creada')
+      const newPlaylistId = await createEmptyDjSoldPlaylist(name, createSheet === 'public', createCoverFile, targetOwnerId)
+      showToast('Carpeta creada')
       closeCreateSheet()
-      if (!wasAlbum && newPlaylistId && targetOwnerId) {
+      if (newPlaylistId && targetOwnerId) {
         const visibility = createSheet === 'public' ? 'public' : 'private'
         navigate(`/dj/${targetOwnerId}/folder/${visibility}/${newPlaylistId}`)
       }
@@ -418,7 +370,7 @@ export default function DjProfile() {
       propagate: isPublicFolder,
       active: true,
       priceNow: '0.00',
-      currencyId: '',
+      currencyIds: [],
       coverFile: null,
       coverPreview: folder.coverUrl || '',
       originalTitle: '',
@@ -444,8 +396,8 @@ export default function DjProfile() {
         ? 'El campo precio es obligatorio'
         : undefined,
       releaseDate: !promotionEditor.releaseDate ? 'La fecha de lanzamiento es obligatoria' : undefined,
-      currencyId: !promotionEditor.isPublicFolder && !promotionEditor.currencyId
-        ? 'Selecciona una moneda'
+      currencyIds: !promotionEditor.isPublicFolder && promotionEditor.currencyIds.length === 0
+        ? 'Selecciona al menos una moneda'
         : undefined,
     }
     setPromotionEditorErrors(nextErrors)
@@ -460,7 +412,7 @@ export default function DjProfile() {
         propagate: !!promotionEditor.propagate,
         active: !!promotionEditor.active,
         priceNow: promotionEditor.isPublicFolder ? 0 : parsePromotionPrice(promotionEditor.priceNow),
-        currencyId: promotionEditor.isPublicFolder ? undefined : (promotionEditor.currencyId || undefined),
+        currencyIds: promotionEditor.isPublicFolder ? [] : promotionEditor.currencyIds,
         coverFile: promotionEditor.coverFile,
       }
       if (promotionEditor.mode === 'edit' && promotionEditor.promotionId) {
@@ -497,21 +449,16 @@ export default function DjProfile() {
 
   // Carpetas disponibles para promover (con o sin pistas).
   const foldersForPromotion = useMemo(() => {
-    // Viendo el perfil de un DJ específico (incluye a Admin/Root, que nunca
-    // tienen isOwnProfile=true): solo las carpetas públicas y privadas de ESE DJ,
+    // Viendo el perfil de un DJ específico (incluye a Admin/Root y a un master
+    // gestionando a otro DJ): solo las carpetas públicas y privadas de ESE DJ,
     // deduplicadas (el feed combinado puede repetir la misma carpeta con ids distintos).
     if (!isOwnProfile) {
       return dedupeFoldersByRealId([...publicFolders, ...privateFolders]) as unknown as DjSoldPlaylist[]
     }
-    const own = djSoldPlaylists
-    if (!isMasterDj) return own
-    // Master DJ en su propio perfil: también ve carpetas de otros DJs (públicas y privadas).
-    const ownIds = new Set(own.map((f) => String(f.id)))
-    const others = dedupeFoldersByRealId(
-      djSharedPlaylists.filter((pl) => String(pl.djUser.id) !== String(authUser?.id))
-    ).filter((f) => !ownIds.has(String(f.id))) as unknown as DjSoldPlaylist[]
-    return [...own, ...others]
-  }, [isOwnProfile, publicFolders, privateFolders, djSoldPlaylists, djSharedPlaylists, isMasterDj, authUser?.id])
+    // En el propio perfil siempre son solo las carpetas propias — un master
+    // crea promociones para otro DJ entrando al perfil de ESE DJ (rama de arriba).
+    return djSoldPlaylists
+  }, [isOwnProfile, publicFolders, privateFolders, djSoldPlaylists])
 
   const openFolder = (folder: DjSharedPlaylist | DjSoldPlaylist) => {
     const isOwnFolder = djSoldPlaylists.some((pl) => String(pl.id) === String(folder.id))
@@ -521,10 +468,13 @@ export default function DjProfile() {
       return
     }
     const playlistId = (folder as DjSharedPlaylist).playlistId || folder.id
+    // Admin/Root y un master gestionando el perfil de este DJ pueden subir/editar
+    // ahí mismo; cualquier otro viewer (instructor, DJ sin master) solo escucha.
+    const canManageOthersFolder = isAdminOrRoot || isMasterDj
     navigate('/library', {
       state: {
         openDjPlaylistId: playlistId,
-        readOnly: true,
+        readOnly: !canManageOthersFolder,
         hidePlayback: isOwnProfile ? false : !(folder as DjSharedPlaylist).isPublic,
         fromSection: 'djs',
         backToDjProfileId: id,
@@ -534,33 +484,24 @@ export default function DjProfile() {
   }
 
   const openPromotion = (promotion: TrackPromotionItem) => {
-    // DJ/Admin/Root: siempre carga la pantalla de detalle de la promoción con su id,
-    // vía URL real (deep-link), nunca biblioteca. DjPromotions recalcula ahí mismo
-    // si el usuario puede ver los detalles completos (propia o permiso master) una
-    // vez carga la promoción — ya no depende de location.state, que se perdía al
-    // navegar entre rutas.
-    const isDjLikeViewer = isDj || authUser?.role === 'ADMINISTRADOR' || authUser?.role === 'ROOT'
-    if (isDjLikeViewer) {
+    // Admin/Root, y un DJ viendo su propio perfil o con permiso master: pantalla
+    // de gestión (`DjPromotions`, deep-link real vía URL, nunca biblioteca).
+    // Un DJ sin master navegando el perfil de OTRO DJ (gen_djs_directory_view)
+    // no gestiona esa promoción, solo la puede comprar si tiene el permiso —
+    // mismo flujo de vista previa/compra que un instructor.
+    const isManagementViewer =
+      authUser?.role === 'ADMINISTRADOR' ||
+      authUser?.role === 'ROOT' ||
+      (isDj && (isOwnProfile || isMasterDj))
+    if (isManagementViewer) {
       navigate(`/dj/promotions/${promotion.id}`, { state: { fromDjProfileId: id } })
       return
     }
-    // Instructor: flujo de vista previa/compra sobre la carpeta en biblioteca.
-    const carpetaId =
-      promotion.track?.djSoldPlaylistId ||
-      promotion.tracks?.find((t: any) => t.djSoldPlaylistId)?.djSoldPlaylistId
-    if (carpetaId) {
-      const released = promotion.purchase?.status === 'RELEASED'
-      navigate('/library', {
-        state: {
-          openDjPlaylistId: carpetaId,
-          readOnly: true,
-          hidePlayback: !released,
-          fromSection: 'djs',
-          backToDjProfileId: id,
-          backToDjProfileTab: tab,
-        },
-      })
-    }
+    // Instructor, o DJ comprando la promoción de otro DJ: vista previa (cover,
+    // precio, tasa y botón de compra), sin exponer el buscador/listado libre
+    // de la carpeta subyacente. Si la compra ya está liberada, el propio sheet
+    // habilita play/crossfade/acciones sobre las pistas.
+    setDetailPromotion(promotion)
   }
 
   const handleBuyPromotion = async (promotion: TrackPromotionItem) => {
@@ -614,12 +555,13 @@ export default function DjProfile() {
         </span>
       )
     }
-    if (authUser?.role === 'INSTRUCTOR' && permissions.includes('gen_promotion_purchase')) {
+    if ((authUser?.role === 'INSTRUCTOR' || authUser?.role === 'DJ') && permissions.includes('gen_promotion_purchase')) {
       return (
         <button
           onClick={(e) => {
             e.stopPropagation()
             if (Number(promotion.priceNow || 0) > 0) {
+              setDetailPromotion(null)
               setPurchaseSheetPromotion(promotion)
             } else {
               void handleBuyPromotion(promotion)
@@ -628,7 +570,7 @@ export default function DjProfile() {
           disabled={buyingPromotionId === promotion.id}
           className="btn-base btn-primary px-2 py-1 rounded-lg text-[10px] font-bold disabled:opacity-60 w-full"
         >
-          {buyingPromotionId === promotion.id ? 'Enviando...' : `Comprar · $${Number(promotion.priceNow || 0).toFixed(2)}`}
+          {buyingPromotionId === promotion.id ? 'Enviando...' : `Comprar · $${formatAmount(promotion.priceNow)}`}
         </button>
       )
     }
@@ -682,9 +624,7 @@ export default function DjProfile() {
       </div>
       <div className="flex flex-col gap-0.5 min-h-[28px]">
         <p className="text-[11px] font-bold truncate leading-tight">{promotion.title}</p>
-        {!isOwnProfile ? (
-          <div>{renderPurchaseAction(promotion)}</div>
-        ) : (
+        {isOwnProfile && (
           <p className="text-[9px] text-gray-400 leading-tight">{(promotion.tracks?.length || 0)} canciones</p>
         )}
       </div>
@@ -711,7 +651,7 @@ export default function DjProfile() {
                   {sale.instructorUser.name} {sale.instructorUser.lastName}
                   {sale.instructorUser.username ? ` · @${sale.instructorUser.username}` : ''}
                 </p>
-                <p className="text-[11px] text-gray-400 mt-0.5">{new Date(sale.createdAt).toLocaleDateString()}</p>
+                <p className="text-[11px] text-gray-400 mt-0.5">{formatDateDisplay(sale.createdAt)}</p>
                 {permissions.includes('dj_promotion_approve') && (
                 <div className="mt-2 flex gap-2">
                   <button
@@ -809,7 +749,15 @@ export default function DjProfile() {
       <div className="px-4 pt-4 flex items-center gap-4">
         <div className="relative w-20 h-20 shrink-0">
           <Avatar
-            src={djUser?.id ? getApiUrl(`/auth/users/${djUser.id}/avatar?v=${avatarVersion}`) : ''}
+            src={
+              djUser?.id
+                ? avatarOverrideQuery
+                  ? getApiUrl(`/auth/users/${djUser.id}/avatar${avatarOverrideQuery}`)
+                  : (djUser as any)?.avatarUrl
+                    ? getApiUrl((djUser as any).avatarUrl)
+                    : ''
+                : ''
+            }
             label={label}
             size={80}
             uploading={avatarUploading}
@@ -840,7 +788,7 @@ export default function DjProfile() {
           </p>
           {(djUser as any)?.username && <p className="text-sm text-gray-400 truncate">@{(djUser as any).username}</p>}
         </div>
-        {(isOwnProfile || isAdminOrRoot) && (canCreateCarpeta || canCreatePromotion || canCreateAlbum || isMasterDj) && (
+        {(isOwnProfile || isAdminOrRoot || isMasterDj) && (canCreateCarpeta || canCreatePromotion || isMasterDj) && (
           <button
             onClick={() => setCreateMenuOpen(true)}
             className="w-10 h-10 rounded-full bg-xtreme-green text-black flex items-center justify-center shrink-0 theme-pressable"
@@ -885,7 +833,7 @@ export default function DjProfile() {
           >
             <div className="w-10 h-1 rounded-full bg-white/20 mx-auto mb-3" />
             <p className="text-xs text-gray-400 font-semibold uppercase tracking-wider px-1 mb-1">Crear</p>
-            {canCreateCarpeta && (
+            {canCreateCarpetaPublic && (
               <button
                 onClick={() => openCreateSheet('public')}
                 className="flex items-center gap-3 px-3 py-3.5 rounded-xl theme-soft theme-pressable text-left"
@@ -899,7 +847,7 @@ export default function DjProfile() {
                 </div>
               </button>
             )}
-            {(canCreateCarpeta && canSharePrivate) && (
+            {canCreateCarpetaPrivate && (
               <button
                 onClick={() => openCreateSheet('private')}
                 className="flex items-center gap-3 px-3 py-3.5 rounded-xl theme-soft theme-pressable text-left"
@@ -910,20 +858,6 @@ export default function DjProfile() {
                 <div>
                   <p className="text-sm font-semibold">Crear carpeta de pistas privada</p>
                   <p className="text-[11px] text-gray-400">Solo visible para instructores que autorices</p>
-                </div>
-              </button>
-            )}
-            {canCreateAlbum && (
-              <button
-                onClick={() => openCreateSheet('album')}
-                className="flex items-center gap-3 px-3 py-3.5 rounded-xl theme-soft theme-pressable text-left"
-              >
-                <span className="w-9 h-9 rounded-full bg-purple-500/15 flex items-center justify-center shrink-0">
-                  <Icon name="album" className="text-purple-400 text-lg" />
-                </span>
-                <div>
-                  <p className="text-sm font-semibold">Crear álbum</p>
-                  <p className="text-[11px] text-gray-400">Agrupa carpetas en un álbum</p>
                 </div>
               </button>
             )}
@@ -966,7 +900,7 @@ export default function DjProfile() {
             <div className="mx-auto mb-2 h-1.5 w-10 rounded-full bg-white/25" />
             <div className="flex items-center justify-between mb-4">
               <h3 className="font-bold text-lg">
-                {createSheet === 'public' ? 'Crear carpeta pública' : createSheet === 'private' ? 'Crear carpeta privada' : 'Crear álbum'}
+                {createSheet === 'public' ? 'Crear carpeta pública' : 'Crear carpeta privada'}
               </h3>
               <button onClick={closeCreateSheet} className="w-8 h-8 rounded-full theme-soft flex items-center justify-center shrink-0" aria-label="Cerrar">
                 <Icon name="close" className="text-[18px]" />
@@ -974,75 +908,55 @@ export default function DjProfile() {
             </div>
             <div className="flex items-center gap-2 mb-3">
               <span className="px-3 py-1.5 rounded-full text-xs font-bold bg-xtreme-green text-black">
-                {createSheet === 'album' ? 'Álbum DJ' : createSheet === 'public' ? 'Carpeta pública' : 'Carpeta privada'}
+                {createSheet === 'public' ? 'Carpeta pública' : 'Carpeta privada'}
               </span>
             </div>
-            {isMasterDj && availableDjs.length > 0 && (
-              <div className="mb-3">
-                <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">DJ propietario</label>
-                <select
-                  value={createTargetDjId}
-                  onChange={(e) => setCreateTargetDjId(e.target.value)}
-                  disabled={creating}
-                  className="mt-1 w-full bg-[#222] rounded-lg px-3 py-2.5 border border-gray-700 focus:border-xtreme-green outline-none text-white"
-                >
-                  <option value={authUser?.id ? String(authUser.id) : ''}>Yo (por defecto)</option>
-                  {availableDjs
-                    .filter((d) => d.id !== String(authUser?.id))
-                    .map((d) => (
-                      <option key={d.id} value={d.id}>{d.label}</option>
-                    ))}
-                </select>
-              </div>
-            )}
             <input
               autoFocus
               value={createName}
               onChange={(e) => setCreateName(e.target.value)}
               onKeyDown={(e) => { if (e.key === 'Enter') void handleCreate() }}
-              placeholder={createSheet === 'album' ? 'Nombre del álbum' : 'Nombre de la carpeta'}
+              placeholder="Nombre de la carpeta"
               className="w-full bg-[#222] rounded-lg px-4 py-3 border border-gray-700 focus:border-xtreme-green outline-none mb-3"
               disabled={creating}
             />
-            {createSheet !== 'album' && (
-              <div className="mb-4">
-                <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Imagen de la carpeta (opcional)</label>
-                <div className="mt-2 flex items-center gap-3">
-                  <div className="w-16 h-16 rounded-lg overflow-hidden theme-soft border border-gray-800 flex items-center justify-center shrink-0">
-                    {createCoverPreview ? (
-                      <img src={createCoverPreview} alt="Portada" className="w-full h-full object-cover" />
-                    ) : (
-                      <Icon name="folder" className="text-xtreme-green text-2xl" />
-                    )}
-                  </div>
-                  <label className="px-3 py-2 rounded-lg theme-soft border border-gray-800 text-sm cursor-pointer">
-                    {createCoverPreview ? 'Cambiar imagen' : 'Elegir imagen'}
-                    <input
-                      type="file"
-                      accept="image/*"
-                      className="hidden"
-                      onChange={(e) => {
-                        const file = e.target.files?.[0] || null
-                        setCreateCoverFile(file)
-                        setCreateCoverPreview(file ? URL.createObjectURL(file) : '')
-                      }}
-                    />
-                  </label>
-                  {createCoverPreview && (
-                    <button type="button" onClick={() => { setCreateCoverFile(null); setCreateCoverPreview('') }} className="text-gray-500 text-sm">
-                      Quitar
-                    </button>
+            <div className="mb-4">
+              <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Imagen de la carpeta (opcional)</label>
+              <div className="mt-2 flex items-center gap-3">
+                <div className="w-16 h-16 rounded-lg overflow-hidden theme-soft border border-gray-800 flex items-center justify-center shrink-0">
+                  {createCoverPreview ? (
+                    <img src={createCoverPreview} alt="Portada" className="w-full h-full object-cover" />
+                  ) : (
+                    <Icon name="folder" className="text-xtreme-green text-2xl" />
                   )}
                 </div>
-                <p className="text-[11px] text-gray-500 mt-2">Si no eliges una, se usará una por defecto.</p>
+                <label className="px-3 py-2 rounded-lg theme-soft border border-gray-800 text-sm cursor-pointer">
+                  {createCoverPreview ? 'Cambiar imagen' : 'Elegir imagen'}
+                  <input
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0] || null
+                      setCreateCoverFile(file)
+                      setCreateCoverPreview(file ? URL.createObjectURL(file) : '')
+                    }}
+                  />
+                </label>
+                {createCoverPreview && (
+                  <button type="button" onClick={() => { setCreateCoverFile(null); setCreateCoverPreview('') }} className="text-gray-500 text-sm">
+                    Quitar
+                  </button>
+                )}
               </div>
-            )}
+              <p className="text-[11px] text-gray-500 mt-2">Si no eliges una, se usará una por defecto.</p>
+            </div>
             <button
               onClick={() => void handleCreate()}
               disabled={creating || !createName.trim()}
               className="w-full bg-xtreme-green text-black font-bold py-3 rounded-xl disabled:opacity-50"
             >
-              {creating ? 'Creando...' : createSheet === 'album' ? 'Crear álbum' : 'Crear carpeta'}
+              {creating ? 'Creando...' : 'Crear carpeta'}
             </button>
           </div>
         </div>
@@ -1075,7 +989,7 @@ export default function DjProfile() {
               cover: 'coverFile' in patch || 'coverPreview' in patch ? undefined : prev.cover,
               price: 'priceNow' in patch ? undefined : prev.price,
               releaseDate: 'releaseDate' in patch ? undefined : prev.releaseDate,
-              currencyId: 'currencyId' in patch ? undefined : prev.currencyId,
+              currencyIds: 'currencyIds' in patch ? undefined : prev.currencyIds,
             }))
           }}
           onSave={() => void savePromotionEditor()}
@@ -1095,6 +1009,17 @@ export default function DjProfile() {
             setTab('purchased')
           }}
           onToast={showToast}
+        />
+      )}
+
+      {detailPromotion && (
+        <PromotionDetailSheet
+          promotion={detailPromotion}
+          hasMiniPlayer={hasMiniPlayer}
+          onClose={() => setDetailPromotion(null)}
+          renderPurchaseAction={renderPurchaseAction}
+          onToast={showToast}
+          queuePromotions={purchasedPromotions}
         />
       )}
     </div>

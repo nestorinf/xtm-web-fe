@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { useAuthStore } from '../stores/authStore'
 import { getApiUrl } from '../config'
 
@@ -16,6 +17,7 @@ type AppVersionRow = {
 }
 
 export default function AppVersions() {
+  const navigate = useNavigate()
   const user = useAuthStore((s) => s.user)
   const getHeaders = useAuthStore((s) => s.getHeaders)
   const hasPermission = useAuthStore((s) => s.hasPermission)
@@ -79,9 +81,14 @@ export default function AppVersions() {
   if (!canView) {
     return (
       <div className="p-4">
+        <div className="flex items-center gap-3 mb-4">
+          <button onClick={() => navigate(-1)} className="w-9 h-9 rounded-full theme-surface flex items-center justify-center theme-text-secondary shrink-0">
+            <Icon name="arrow_back" />
+          </button>
+          <h1 className="text-lg font-bold truncate flex-1">Versiones de App</h1>
+        </div>
         <div className="theme-surface rounded-2xl p-4 border border-white/10">
-          <h1 className="text-xl font-black">Versiones de App</h1>
-          <p className="text-sm theme-text-secondary mt-1">No tienes acceso a esta sección.</p>
+          <p className="text-sm theme-text-secondary">No tienes acceso a esta sección.</p>
         </div>
       </div>
     )
@@ -89,9 +96,14 @@ export default function AppVersions() {
 
   return (
     <div className="p-4 pb-32">
+      <div className="flex items-center gap-3 mb-4">
+        <button onClick={() => navigate(-1)} className="w-9 h-9 rounded-full theme-surface flex items-center justify-center theme-text-secondary shrink-0">
+          <Icon name="arrow_back" />
+        </button>
+        <h1 className="text-lg font-bold truncate flex-1">Versiones de App</h1>
+      </div>
       <div className="theme-surface rounded-2xl p-4 border border-white/10">
-        <h1 className="text-xl font-black">Versiones de App</h1>
-        <p className="text-sm theme-text-secondary mt-1">Solo ROOT puede publicar y notificar versiones.</p>
+        <p className="text-sm theme-text-secondary">Solo ROOT puede publicar y notificar versiones.</p>
 
         {canPublish && (
         <div className="mt-4 rounded-xl border border-white/10 p-3 theme-soft">

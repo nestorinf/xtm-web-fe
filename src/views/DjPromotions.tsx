@@ -1,7 +1,10 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useLocation, useNavigate, useParams } from 'react-router-dom'
 import { useAuthStore } from '../stores/authStore'
-import { useLibraryStore, type TrackPromotionItem } from '../stores/libraryStore'
+import { useLibraryStore, type TrackPromotionItem, type PromotionPaymentInfo, type Track } from '../stores/libraryStore'
+import { usePlayerStore } from '../stores/playerStore'
+import { formatAmount, formatDateDisplay, parsePromotionPrice, type PromotionEditorState } from '../utils/promotionHelpers'
+import PromotionEditorSheet, { type PromotionEditorErrors } from '../components/PromotionEditorSheet'
 
 const Icon = ({ name, className = '' }: { name: string; className?: string }) => (
   <span className={`material-icons ${className}`}>{name}</span>
@@ -19,7 +22,7 @@ const isPromotionCurrentlyActive = (promotion: TrackPromotionItem) => {
   return true
 }
 
-type DetailTab = 'tracks' | 'sold' | 'pending'
+type DetailTab = 'tracks' | 'sold' | 'pending' | 'rejected'
 
 export default function DjPromotions() {
   const navigate = useNavigate()
@@ -35,9 +38,22 @@ export default function DjPromotions() {
   const promotionSales = useLibraryStore((s) => s.promotionSales)
   const releasePromotionPurchase = useLibraryStore((s) => s.releasePromotionPurchase)
   const rejectPromotionPurchase = useLibraryStore((s) => s.rejectPromotionPurchase)
+  const updatePromotion = useLibraryStore((s) => s.updatePromotion)
+  const currencies = useLibraryStore((s) => s.currencies)
+  const fetchCurrencies = useLibraryStore((s) => s.fetchCurrencies)
+  const currentTrack = usePlayerStore((s) => s.currentTrack)
+  const isPlaying = usePlayerStore((s) => s.isPlaying)
+  const play = usePlayerStore((s) => s.play)
+  const togglePlay = usePlayerStore((s) => s.togglePlay)
   const [loading, setLoading] = useState(false)
   const [workingPurchaseId, setWorkingPurchaseId] = useState<string | null>(null)
   const [toast, setToast] = useState('')
+  const [promotionEditor, setPromotionEditor] = useState<PromotionEditorState | null>(null)
+  const [promotionEditorSaving, setPromotionEditorSaving] = useState(false)
+  const [promotionEditorErrors, setPromotionEditorErrors] = useState<PromotionEditorErrors>({})
+  const [selectedPendingIds, setSelectedPendingIds] = useState<string[]>([])
+  const [bulkWorking, setBulkWorking] = useState(false)
+  const [expandedPaymentId, setExpandedPaymentId] = useState<string | null>(null)
 
   // Detalle por promoción — la fuente de verdad es el param de la URL, igual que
   // las carpetas DJ (/dj/:userId/folder/...). Así el detalle es un deep-link real
@@ -61,9 +77,14 @@ export default function DjPromotions() {
     if (!canAccess) return
     setLoading(true)
     try {
+      // Con dj_master_access (incluye a Admin/Root, que lo tienen por rol) se
+      // pide scope=all para ver vendidas/pendientes/rechazadas de TODOS los
+      // DJs, no solo las propias — es el sentido de este Centro de Promociones
+      // como panel de gestión, a diferencia del perfil propio de un DJ.
+      const scope = isMasterDj ? 'all' : undefined
       // fetchActivePromotions trae también promociones de otros DJs, necesarias para
       // poder cargar el detalle de una promoción ajena (por id) aunque no sea propia.
-      await Promise.all([fetchMyPromotions(), fetchPromotionSales(), fetchActivePromotions()])
+      await Promise.all([fetchMyPromotions(scope), fetchPromotionSales(scope), fetchActivePromotions(), fetchCurrencies()])
     } finally {
       setLoading(false)
     }
@@ -73,9 +94,11 @@ export default function DjPromotions() {
     void refresh()
   }, [canAccess])
 
-  // Resetea la pestaña del detalle cada vez que cambia la promoción abierta por URL.
+  // Resetea la pestaña del detalle (y la selección múltiple) cada vez que
+  // cambia la promoción abierta por URL.
   useEffect(() => {
     setDetailTab('tracks')
+    setSelectedPendingIds([])
   }, [selectedPromotionId])
 
   const selectedPromotion = useMemo(
@@ -132,6 +155,147 @@ export default function DjPromotions() {
     }
   }
 
+  const togglePendingSelection = (saleId: string) => {
+    setSelectedPendingIds((prev) => (prev.includes(saleId) ? prev.filter((id) => id !== saleId) : [...prev, saleId]))
+  }
+
+  const handleBulkDecision = async (action: 'release' | 'reject', ids: string[]) => {
+    if (!ids.length || bulkWorking) return
+    setBulkWorking(true)
+    try {
+      const results = await Promise.allSettled(
+        ids.map((id) => (action === 'release' ? releasePromotionPurchase(id) : rejectPromotionPurchase(id)))
+      )
+      const failed = results.filter((r) => r.status === 'rejected').length
+      const ok = ids.length - failed
+      showToast(
+        failed === 0
+          ? `${ok} compra(s) ${action === 'release' ? 'liberadas' : 'rechazadas'}`
+          : `${ok} de ${ids.length} procesadas (${failed} falló)`
+      )
+      setSelectedPendingIds([])
+      await refresh()
+    } finally {
+      setBulkWorking(false)
+    }
+  }
+
+  // Edición acotada: admin, root, y el DJ dueño (o con dj_master_access) pueden
+  // modificar precio, fecha de lanzamiento y monedas aceptadas — nada más.
+  // canSeeFullDetails ya cubre exactamente ese conjunto (isMasterDj incluye a
+  // Admin/Root, que tienen dj_master_access asignado por rol).
+  const openEditPromotion = (promotion: TrackPromotionItem) => {
+    setPromotionEditorErrors({})
+    setPromotionEditor({
+      mode: 'edit',
+      promotionId: promotion.id,
+      djSoldPlaylistId: '',
+      djSoldTrackId: undefined,
+      isPublicFolder: !!promotion.isPublic,
+      title: promotion.title,
+      releaseDate: promotion.releaseDate ? promotion.releaseDate.slice(0, 10) : '',
+      endDate: promotion.endDate ? promotion.endDate.slice(0, 10) : '',
+      propagate: !!promotion.propagate,
+      active: !!promotion.active,
+      priceNow: Number(promotion.priceNow || 0).toFixed(2),
+      currencyIds: promotion.currencies.map((c) => c.currency.id),
+      coverFile: null,
+      coverPreview: promotion.coverUrl || '',
+      originalTitle: promotion.title,
+      originalReleaseDate: promotion.releaseDate || '',
+      originalEndDate: promotion.endDate || '',
+      originalPriceNow: Number(promotion.priceNow || 0),
+    })
+  }
+
+  const savePromotionEdit = async () => {
+    if (!promotionEditor?.promotionId) return
+    const title = promotionEditor.title.trim()
+    const nextErrors: PromotionEditorErrors = {
+      title: !title ? 'El campo título es obligatorio' : undefined,
+      price: !promotionEditor.isPublicFolder && parsePromotionPrice(promotionEditor.priceNow) <= 0
+        ? 'El campo precio es obligatorio'
+        : undefined,
+      releaseDate: !promotionEditor.releaseDate ? 'La fecha de lanzamiento es obligatoria' : undefined,
+      currencyIds: !promotionEditor.isPublicFolder && promotionEditor.currencyIds.length === 0
+        ? 'Selecciona al menos una moneda'
+        : undefined,
+    }
+    setPromotionEditorErrors(nextErrors)
+    if (Object.values(nextErrors).some(Boolean)) return
+
+    setPromotionEditorSaving(true)
+    try {
+      await updatePromotion(promotionEditor.promotionId, {
+        // Fin, propagar y activa viajan sin cambios: esta edición solo toca
+        // título, precio, fecha de lanzamiento y monedas.
+        title,
+        releaseDate: promotionEditor.releaseDate,
+        endDate: promotionEditor.endDate,
+        propagate: promotionEditor.propagate,
+        active: promotionEditor.active,
+        priceNow: promotionEditor.isPublicFolder ? 0 : parsePromotionPrice(promotionEditor.priceNow),
+        currencyIds: promotionEditor.isPublicFolder ? [] : promotionEditor.currencyIds,
+      })
+      showToast('Promoción actualizada')
+      setPromotionEditor(null)
+      await refresh()
+    } catch (e: any) {
+      showToast(e?.message || 'No se pudo actualizar la promoción')
+    } finally {
+      setPromotionEditorSaving(false)
+    }
+  }
+
+  // Card colapsable con los datos que declaró el comprador al pagar — para
+  // que el DJ/master pueda verificarlos antes de aprobar o rechazar.
+  const renderPaymentInfo = (sale: { id: string; payment?: PromotionPaymentInfo | null }) => {
+    if (!sale.payment) return null
+    const expanded = expandedPaymentId === sale.id
+    return (
+      <div className="mt-1.5">
+        <button
+          type="button"
+          onClick={() => setExpandedPaymentId(expanded ? null : sale.id)}
+          className="text-[11px] font-semibold text-xtreme-blue flex items-center gap-1"
+        >
+          <Icon name={expanded ? 'expand_less' : 'payments'} className="text-[13px]" />
+          {expanded ? 'Ocultar datos de pago' : 'Ver datos de pago'}
+        </button>
+        {expanded && (
+          <div className="mt-1.5 rounded-lg theme-soft border border-white/10 p-2.5 space-y-1">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] text-gray-400">Monto</span>
+              <span className="text-xs font-semibold text-xtreme-green">
+                {sale.payment.bankAccount?.currency?.iso4217 || '$'} {formatAmount(sale.payment.amount)}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] text-gray-400">Banco</span>
+              <span className="text-xs font-semibold text-right truncate max-w-[60%]">
+                {sale.payment.bankAccount?.bankName || sale.payment.payerBank || '—'}
+              </span>
+            </div>
+            {sale.payment.payerBank && (
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] text-gray-400">Banco emisor</span>
+                <span className="text-xs font-semibold text-right truncate max-w-[60%]">{sale.payment.payerBank}</span>
+              </div>
+            )}
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] text-gray-400">Referencia</span>
+              <span className="text-xs font-semibold">{sale.payment.referenceNo}</span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] text-gray-400">Fecha de pago</span>
+              <span className="text-xs font-semibold">{formatDateDisplay(sale.payment.paymentDate)}</span>
+            </div>
+          </div>
+        )}
+      </div>
+    )
+  }
+
   const openPromotion = (promotion: TrackPromotionItem) => {
     navigate(`/dj/promotions/${promotion.id}`)
   }
@@ -148,12 +312,25 @@ export default function DjPromotions() {
   if (selectedPromotion) {
     const soldSales = selectedSales.filter((s) => s.status === 'RELEASED')
     const pendingSales = selectedSales.filter((s) => s.status === 'PENDING')
+    const rejectedSales = selectedSales.filter((s) => s.status === 'REJECTED')
     const tracks = selectedPromotion.tracks?.length
       ? selectedPromotion.tracks
       : [selectedPromotion.track]
+    // Quien gestiona la promoción (dueño, admin, root o master) puede escuchar
+    // la pista para verificarla — solo reproducir, sin descarga/Me Gusta/playlist.
+    const playableTracks: Track[] = canSeeFullDetails
+      ? tracks.map((t) => ({
+          id: t.id,
+          title: t.title,
+          channel: `${selectedPromotion.djUser.name} ${selectedPromotion.djUser.lastName}`.trim(),
+          thumbnail: t.thumbnail || selectedPromotion.coverUrl || '',
+          url: t.previewUrl || '',
+          durationRaw: t.durationRaw,
+        }))
+      : []
 
     // Las carpetas públicas se entregan gratis a todos: no hay venta que gestionar,
-    // así que Vendidas/Pendientes solo aplica a promociones de carpeta privada.
+    // así que Vendidas/Pendientes/Rechazadas solo aplica a promociones de carpeta privada.
     const canSeeSalesTabs = canSeeFullDetails && !selectedPromotion.isPublic
     const DETAIL_TABS: Array<{ key: DetailTab; label: string; count?: number }> = [
       { key: 'tracks', label: 'Pistas', count: tracks.length },
@@ -161,10 +338,12 @@ export default function DjPromotions() {
         ? ([
             { key: 'sold', label: 'Vendidas', count: soldSales.length },
             { key: 'pending', label: 'Pendientes', count: pendingSales.length },
+            { key: 'rejected', label: 'Rechazadas', count: rejectedSales.length },
           ] as Array<{ key: DetailTab; label: string; count?: number }>)
         : []),
     ]
     const activeDetailTab = canSeeSalesTabs ? detailTab : 'tracks'
+    const allPendingSelected = pendingSales.length > 0 && pendingSales.every((s) => selectedPendingIds.includes(s.id))
 
     return (
       <div className="theme-app-bg min-h-screen pb-28">
@@ -184,7 +363,7 @@ export default function DjPromotions() {
             <h1 className="text-base font-bold truncate">{selectedPromotion.title}</h1>
             {canSeeFullDetails && (
               <p className="text-[11px] text-gray-400">
-                {isPromotionCurrentlyActive(selectedPromotion) ? 'Activa' : 'Inactiva'} · ${Number(selectedPromotion.priceNow || 0).toFixed(2)}
+                {isPromotionCurrentlyActive(selectedPromotion) ? 'Activa' : 'Inactiva'} · ${formatAmount(selectedPromotion.priceNow)}
               </p>
             )}
           </div>
@@ -209,16 +388,16 @@ export default function DjPromotions() {
               </div>
               <div className="flex items-center justify-between">
                 <span className="text-xs text-gray-400">Precio</span>
-                <span className="text-sm font-semibold text-xtreme-green">${Number(selectedPromotion.priceNow || 0).toFixed(2)}</span>
+                <span className="text-sm font-semibold text-xtreme-green">${formatAmount(selectedPromotion.priceNow)}</span>
               </div>
               <div className="flex items-center justify-between">
                 <span className="text-xs text-gray-400">Fecha de lanzamiento</span>
-                <span className="text-sm font-semibold">{new Date(selectedPromotion.releaseDate).toLocaleDateString()}</span>
+                <span className="text-sm font-semibold">{formatDateDisplay(selectedPromotion.releaseDate)}</span>
               </div>
               <div className="flex items-center justify-between">
                 <span className="text-xs text-gray-400">Fecha de finalización</span>
                 <span className="text-sm font-semibold">
-                  {selectedPromotion.endDate ? new Date(selectedPromotion.endDate).toLocaleDateString() : 'Sin fecha'}
+                  {selectedPromotion.endDate ? formatDateDisplay(selectedPromotion.endDate) : 'Sin fecha'}
                 </span>
               </div>
               <div className="flex items-center justify-between">
@@ -227,7 +406,31 @@ export default function DjPromotions() {
                   {selectedPromotion.propagate ? 'Sí' : 'No'}
                 </span>
               </div>
+              {!selectedPromotion.isPublic && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs text-gray-400 shrink-0">Monedas</span>
+                  <span className="flex flex-wrap justify-end gap-1">
+                    {selectedPromotion.currencies.length === 0 ? (
+                      <span className="text-xs text-amber-300">Sin monedas</span>
+                    ) : (
+                      selectedPromotion.currencies.map((c) => (
+                        <span key={c.currency.id} className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-xtreme-green/15 border border-xtreme-green/30 text-xtreme-green">
+                          {c.currency.iso4217}
+                        </span>
+                      ))
+                    )}
+                  </span>
+                </div>
+              )}
             </div>
+            <button
+              type="button"
+              onClick={() => openEditPromotion(selectedPromotion)}
+              className="w-full mt-3 rounded-xl border border-white/10 theme-soft text-sm font-bold py-2.5 flex items-center justify-center gap-2"
+            >
+              <Icon name="edit" className="text-[16px] text-xtreme-green" />
+              Editar promoción
+            </button>
           </div>
         )}
 
@@ -251,17 +454,31 @@ export default function DjPromotions() {
           {activeDetailTab === 'tracks' && (
             tracks.length === 0
               ? <p className="text-sm text-gray-500">Sin pistas.</p>
-              : tracks.map((track: any, idx: number) => (
+              : tracks.map((track: any, idx: number) => {
+                const playable = playableTracks[idx]
+                return (
                 <div key={track.id || idx} className="rounded-xl theme-surface border border-white/10 p-3 flex items-center gap-3">
                   <div className="w-8 h-8 rounded-full theme-soft flex items-center justify-center shrink-0">
                     <Icon name="music_note" className="text-sm text-xtreme-green" />
                   </div>
                   <div className="flex-1 min-w-0">
-                    <p className="text-sm font-semibold truncate">{track.title}</p>
+                    <p className={`text-sm font-semibold truncate ${playable && currentTrack?.id === playable.id ? 'text-xtreme-green' : ''}`}>{track.title}</p>
                     {track.durationRaw && <p className="text-[11px] text-gray-400">{track.durationRaw}</p>}
                   </div>
+                  {playable && (
+                    <button
+                      onClick={() => {
+                        currentTrack?.id === playable.id ? togglePlay() : play(playable, playableTracks)
+                      }}
+                      className="w-9 h-9 rounded-full bg-[#202226] hover:bg-[#2a2f38] text-white flex items-center justify-center shrink-0"
+                      title="Reproducir / Pausar"
+                    >
+                      <Icon name={currentTrack?.id === playable.id && isPlaying ? 'pause' : 'play_arrow'} className="text-[18px]" />
+                    </button>
+                  )}
                 </div>
-              ))
+                )
+              })
           )}
 
           {/* Vendidas */}
@@ -274,8 +491,9 @@ export default function DjPromotions() {
                     {sale.instructorUser.name} {sale.instructorUser.lastName}
                     {sale.instructorUser.username ? ` · @${sale.instructorUser.username}` : ''}
                   </p>
-                  <p className="text-[11px] text-gray-400 mt-0.5">{new Date(sale.createdAt).toLocaleDateString()}</p>
+                  <p className="text-[11px] text-gray-400 mt-0.5">{formatDateDisplay(sale.createdAt)}</p>
                   <p className="text-[11px] font-semibold text-xtreme-green mt-0.5">Liberada</p>
+                  {renderPaymentInfo(sale)}
                 </div>
               ))
           )}
@@ -284,35 +502,111 @@ export default function DjPromotions() {
           {activeDetailTab === 'pending' && (
             pendingSales.length === 0
               ? <p className="text-sm text-gray-500">Sin compras pendientes para esta promoción.</p>
-              : pendingSales.map((sale) => (
+              : <>
+                {canApprove && pendingSales.length > 1 && (
+                  <div className="flex items-center justify-between gap-2 rounded-xl theme-soft border border-white/10 p-2.5 mb-1">
+                    <label className="flex items-center gap-2 text-xs font-semibold">
+                      <input
+                        type="checkbox"
+                        checked={allPendingSelected}
+                        onChange={(e) => setSelectedPendingIds(e.target.checked ? pendingSales.map((s) => s.id) : [])}
+                      />
+                      Seleccionar todas ({pendingSales.length})
+                    </label>
+                    {selectedPendingIds.length > 0 && (
+                      <div className="flex gap-2">
+                        <button
+                          disabled={bulkWorking}
+                          onClick={() => void handleBulkDecision('release', selectedPendingIds)}
+                          className="btn-base btn-primary px-2.5 py-1 rounded-lg text-[11px] font-bold disabled:opacity-60"
+                        >
+                          {bulkWorking ? 'Procesando...' : `Liberar (${selectedPendingIds.length})`}
+                        </button>
+                        <button
+                          disabled={bulkWorking}
+                          onClick={() => void handleBulkDecision('reject', selectedPendingIds)}
+                          className="px-2.5 py-1 rounded-lg bg-red-500/20 text-red-300 text-[11px] font-bold disabled:opacity-60"
+                        >
+                          Rechazar ({selectedPendingIds.length})
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+                {pendingSales.map((sale) => (
+                  <div key={sale.id} className="rounded-xl theme-surface border border-white/10 p-3">
+                    <div className="flex items-start gap-2">
+                      {canApprove && pendingSales.length > 1 && (
+                        <input
+                          type="checkbox"
+                          className="mt-1 shrink-0"
+                          checked={selectedPendingIds.includes(sale.id)}
+                          onChange={() => togglePendingSelection(sale.id)}
+                        />
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <p className="font-semibold truncate">
+                          {sale.instructorUser.name} {sale.instructorUser.lastName}
+                          {sale.instructorUser.username ? ` · @${sale.instructorUser.username}` : ''}
+                        </p>
+                        <p className="text-[11px] text-gray-400 mt-0.5">{formatDateDisplay(sale.createdAt)}</p>
+                        {renderPaymentInfo(sale)}
+                        {canApprove && (
+                          <div className="mt-2 flex gap-2">
+                            <button
+                              disabled={workingPurchaseId === sale.id}
+                              onClick={() => void handleDecision(sale.id, 'release')}
+                              className="btn-base btn-primary px-3 py-1.5 rounded-lg text-xs font-bold disabled:opacity-60"
+                            >
+                              {workingPurchaseId === sale.id ? 'Procesando...' : 'Liberar'}
+                            </button>
+                            <button
+                              disabled={workingPurchaseId === sale.id}
+                              onClick={() => void handleDecision(sale.id, 'reject')}
+                              className="px-3 py-1.5 rounded-lg bg-red-500/20 text-red-300 text-xs font-bold disabled:opacity-60"
+                            >
+                              Rechazar
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </>
+          )}
+
+          {/* Rechazadas */}
+          {activeDetailTab === 'rejected' && (
+            rejectedSales.length === 0
+              ? <p className="text-sm text-gray-500">Sin compras rechazadas para esta promoción.</p>
+              : rejectedSales.map((sale) => (
                 <div key={sale.id} className="rounded-xl theme-surface border border-white/10 p-3">
                   <p className="font-semibold truncate">
                     {sale.instructorUser.name} {sale.instructorUser.lastName}
                     {sale.instructorUser.username ? ` · @${sale.instructorUser.username}` : ''}
                   </p>
-                  <p className="text-[11px] text-gray-400 mt-0.5">{new Date(sale.createdAt).toLocaleDateString()}</p>
-                  {canApprove && (
-                  <div className="mt-2 flex gap-2">
-                    <button
-                      disabled={workingPurchaseId === sale.id}
-                      onClick={() => void handleDecision(sale.id, 'release')}
-                      className="btn-base btn-primary px-3 py-1.5 rounded-lg text-xs font-bold disabled:opacity-60"
-                    >
-                      {workingPurchaseId === sale.id ? 'Procesando...' : 'Liberar'}
-                    </button>
-                    <button
-                      disabled={workingPurchaseId === sale.id}
-                      onClick={() => void handleDecision(sale.id, 'reject')}
-                      className="px-3 py-1.5 rounded-lg bg-red-500/20 text-red-300 text-xs font-bold disabled:opacity-60"
-                    >
-                      Rechazar
-                    </button>
-                  </div>
-                  )}
+                  <p className="text-[11px] text-gray-400 mt-0.5">{formatDateDisplay(sale.createdAt)}</p>
+                  <p className="text-[11px] font-semibold text-red-400 mt-0.5">Rechazada</p>
+                  {renderPaymentInfo(sale)}
                 </div>
               ))
           )}
         </div>
+
+        {promotionEditor && (
+          <PromotionEditorSheet
+            editor={promotionEditor}
+            saving={promotionEditorSaving}
+            errors={promotionEditorErrors}
+            currencies={currencies}
+            restrictToPricing
+            onClose={() => setPromotionEditor(null)}
+            onChange={(patch) => setPromotionEditor((prev) => (prev ? { ...prev, ...patch } : prev))}
+            onSave={() => void savePromotionEdit()}
+            onToast={showToast}
+          />
+        )}
 
         {toast && (
           <div className="fixed bottom-36 left-1/2 -translate-x-1/2 bg-[#282828] text-white text-sm font-semibold px-5 py-2.5 rounded-full shadow-xl z-[120] fade-in-up">
@@ -325,13 +619,24 @@ export default function DjPromotions() {
 
   // ─── Lista de promociones ────────────────────────────────────────────────────
   return (
-    <div className="px-4 py-4 pb-28 space-y-4">
+    <div className="pb-28">
+      <div className="sticky top-0 liquid-glass z-10 px-4 pt-3 pb-3 flex items-center gap-2">
+        <button
+          onClick={() => navigate(-1)}
+          className="w-9 h-9 rounded-full theme-soft theme-pressable flex items-center justify-center shrink-0"
+          aria-label="Volver"
+        >
+          <Icon name="arrow_back" />
+        </button>
+        <h1 className="text-lg font-bold truncate flex-1">Centro de Promociones</h1>
+      </div>
+
+      <div className="px-4 pt-4 space-y-4">
       {/* KPI */}
       <div className="theme-surface rounded-2xl border border-white/10 p-4">
         <div className="flex items-center justify-between gap-2">
           <div>
-            <h1 className="text-xl font-black">Centro de Promociones</h1>
-            <p className="text-xs theme-text-secondary mt-1">Gestiona tus promociones y compras.</p>
+            <p className="text-xs theme-text-secondary">Gestiona tus promociones y compras.</p>
           </div>
           <button
             type="button"
@@ -346,15 +651,17 @@ export default function DjPromotions() {
           <div className="theme-soft rounded-xl p-2.5">Activas: <span className="font-bold text-xtreme-green">{kpi.active}</span></div>
           <div className="theme-soft rounded-xl p-2.5">Inactivas: <span className="font-bold text-amber-300">{kpi.inactive}</span></div>
           <div className="theme-soft rounded-xl p-2.5">Vendidas: <span className="font-bold text-xtreme-blue">{kpi.soldCount}</span></div>
-          <div className="theme-soft rounded-xl p-2.5">Acumulado: <span className="font-bold text-xtreme-green">${kpi.totalRevenue.toFixed(2)}</span></div>
+          <div className="theme-soft rounded-xl p-2.5">Acumulado: <span className="font-bold text-xtreme-green">${formatAmount(kpi.totalRevenue)}</span></div>
         </div>
       </div>
 
       {/* Lista de promociones */}
       <div className="theme-surface rounded-2xl border border-white/10 p-4">
-        <h2 className="text-sm font-bold uppercase tracking-wider text-gray-400 mb-2">Mis promociones</h2>
+        <h2 className="text-sm font-bold uppercase tracking-wider text-gray-400 mb-2">
+          {isMasterDj ? 'Todas las promociones' : 'Mis promociones'}
+        </h2>
         {myPromotions.length === 0 ? (
-          <p className="text-sm text-gray-500">Aún no tienes promociones registradas.</p>
+          <p className="text-sm text-gray-500">Aún no {isMasterDj ? 'hay' : 'tienes'} promociones registradas.</p>
         ) : (
           <div className="space-y-2 list-end-safe">
             {myPromotions.map((promotion) => {
@@ -379,8 +686,14 @@ export default function DjPromotions() {
                     )}
                     <div className="min-w-0 flex-1">
                       <p className="font-semibold truncate">{promotion.title}</p>
+                      {isMasterDj && (
+                        <p className="text-[11px] text-xtreme-blue truncate">
+                          DJ: {promotion.djUser.name} {promotion.djUser.lastName}
+                          {promotion.djUser.username ? ` · @${promotion.djUser.username}` : ''}
+                        </p>
+                      )}
                       <p className="text-xs text-gray-400 truncate">
-                        {promotion.tracks?.length || 0} canciones · ${Number(promotion.priceNow || 0).toFixed(2)}
+                        {promotion.tracks?.length || 0} canciones · ${formatAmount(promotion.priceNow)}
                       </p>
                       <p className={`text-[11px] mt-0.5 font-semibold ${isActive ? 'text-xtreme-green' : 'text-amber-300'}`}>
                         {isActive ? 'Activa' : 'Inactiva'}
@@ -406,6 +719,7 @@ export default function DjPromotions() {
           {toast}
         </div>
       )}
+      </div>
     </div>
   )
 }

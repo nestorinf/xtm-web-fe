@@ -412,6 +412,9 @@ const assignAudioSource = async (engine: 'A' | 'B', track: Track) => {
     URL.revokeObjectURL(existingObjectUrl)
   }
 
+  if (engine === 'A') srcAssignedAtMsA = Date.now()
+  else srcAssignedAtMsB = Date.now()
+
   const streamUrl = getTrackStreamUrl(track)
   let cachedObjectUrl: string | null = null
   const isBackground = typeof document !== 'undefined' && document.hidden
@@ -480,6 +483,8 @@ const assignDirectStreamSource = (engine: 'A' | 'B', track: Track) => {
     if (engine === 'A') activeObjectUrlA = null
     else activeObjectUrlB = null
   }
+  if (engine === 'A') srcAssignedAtMsA = Date.now()
+  else srcAssignedAtMsB = Date.now()
   audio.src = getTrackStreamUrl(track)
 }
 
@@ -895,6 +900,14 @@ let recoveryInFlight = false
 let playbackWatchdogTimer: ReturnType<typeof setInterval> | null = null
 let watchdogLastTime = -1
 let watchdogStalledTicks = 0
+// Timestamp of the last audio.src (re)assignment per engine — used by the watchdog to
+// give a live YouTube stream time to buffer on startup before treating it as stalled.
+// Without this, a slow ffmpeg/yt-dlp warmup gets misread as a stall, the watchdog calls
+// active.load() to "recover", and that reload itself cuts off the stream that was still
+// buffering (visible as a repeated GET /api/stream right before playback drops).
+let srcAssignedAtMsA = 0
+let srcAssignedAtMsB = 0
+const STARTUP_GRACE_MS = 8000
 let suppressCrossfadeUntil = 0
 let mediaSessionRefreshTimer: ReturnType<typeof setTimeout> | null = null
 let lastPositionStateSyncAt = 0
@@ -1460,6 +1473,8 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
       set({ isBuffering: true })
       active.pause()
       active.load()
+      if (activeEngine === 'A') srcAssignedAtMsA = Date.now()
+      else srcAssignedAtMsB = Date.now()
       try {
         active.currentTime = safeTime
       } catch {}
@@ -1976,16 +1991,22 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
     if (typeof document !== 'undefined' && document.hidden) return
     void recoverActivePlayback('emptied')
   })
+  // 'suspend' also fires when the browser simply stops fetching because the media
+  // is fully buffered (a live stream delivers the whole file quickly, then closes).
+  // Recovering there would pause+load() a perfectly playing track — an audible cut
+  // plus a duplicate GET /api/stream. Only recover when playback actually halted.
   audioA.addEventListener('suspend', () => {
     if (!allowAggressiveRecovery) return
     if (activeEngine !== 'A') return
     if (typeof document !== 'undefined' && document.hidden) return
+    if (!audioA.paused) return
     void recoverActivePlayback('suspend')
   })
   audioB.addEventListener('suspend', () => {
     if (!allowAggressiveRecovery) return
     if (activeEngine !== 'B') return
     if (typeof document !== 'undefined' && document.hidden) return
+    if (!audioB.paused) return
     void recoverActivePlayback('suspend')
   })
 
@@ -2036,6 +2057,15 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
       }
       watchdogLastTime = now
       if (watchdogStalledTicks >= 3) {
+        // Still within the startup grace window and never reached a playable buffer yet:
+        // this is a slow stream warmup (e.g. ffmpeg/yt-dlp still transcoding), not a stall.
+        // Forcing a reload here would cancel the in-flight GET and restart the wait.
+        const srcAssignedAtMs = activeEngine === 'A' ? srcAssignedAtMsA : srcAssignedAtMsB
+        const withinStartupGrace = Date.now() - srcAssignedAtMs < STARTUP_GRACE_MS
+        if (withinStartupGrace && active.readyState < 3) {
+          watchdogStalledTicks = 0
+          return
+        }
         if (!allowAggressiveRecovery) return
         watchdogStalledTicks = 0
         void recoverActivePlayback('watchdog-stalled')

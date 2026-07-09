@@ -152,13 +152,17 @@ export interface CurrencyItem {
   rate: string
   iso4217: string
   active: boolean
+  isCheckRateApi: boolean
+  currencyToId: string | null
 }
 
 export interface BillingRateItem {
   id: string
+  rateName: string
   average: number
-  dateRate: string
+  dateRate: string | null
   available: boolean
+  active: boolean
   currency?: CurrencyItem
 }
 
@@ -168,6 +172,11 @@ export interface BankItem {
   bankCode: string
   active: boolean
 }
+
+// PROMOTION: cuenta donde el instructor paga al comprar una promoción de
+// pista DJ. MEMBERSHIP: cuenta donde el usuario paga su membresía. Una sola
+// tabla/tipo para ambos flujos, distinguidos por `classification`.
+export type BankAccountClassification = 'PROMOTION' | 'MEMBERSHIP'
 
 export interface BankAccountItem {
   id: string
@@ -186,10 +195,78 @@ export interface BankAccountItem {
   currencyId?: string
   currency?: CurrencyItem
   createdAt?: string
+  classification: BankAccountClassification
+  paymentTypes: MembershipPaymentTypeItem[]
 }
 
 export const formatCurrencySelectorLabel = (currency: { rate: string; iso4217: string }) =>
   `(${currency.rate}) - ${currency.iso4217}`
+
+export interface MembershipSettingsItem {
+  id: string
+  graceDaysBusiness: number
+  billingCycleDays: number
+}
+
+export interface MembershipPriceConfigItem {
+  id: string
+  currencyId: string
+  amount: number
+  active: boolean
+  currency?: CurrencyItem
+}
+
+export interface MembershipPaymentTypeItem {
+  id: string
+  name: string
+  type: string
+  active: boolean
+}
+
+export interface MembershipPaymentRequestItem {
+  id: string
+  paymentDate: string
+  bankName: string
+  amount: number
+  referenceNo: string
+  status: 'PENDING' | 'APPROVED' | 'REJECTED'
+  reviewedAt?: string | null
+  createdAt: string
+  currency?: CurrencyItem | null
+  bankAccount?: BankAccountItem | null
+  paymentType?: MembershipPaymentTypeItem | null
+  payerBank?: string | null
+  configuredAmount?: number | null
+  billingRate?: BillingRateItem | null
+  user?: UserSummary & { subscriptionActive?: boolean; subscriptionStartedAt?: string | null; membershipSubscription?: { currentDueDate?: string | null; firstPaymentDate?: string | null } }
+}
+
+// Moneda válida para pagar una promoción, con la tasa activa resuelta en
+// vivo al momento de leer (no una tasa congelada al crear la promoción).
+export interface PromotionCurrencyOption {
+  currency: CurrencyItem
+  activeBillingRate: { average: number; dateRate: string | null; rateName: string } | null
+}
+
+// Cómo pagó el comprador — declarado al comprar (PurchasePromotionSheet), se
+// muestra tanto al comprador (su propio recibo) como al DJ/master revisando
+// una venta (para verificarla antes de aprobar/rechazar).
+export interface PromotionPaymentInfo {
+  amount: number
+  referenceNo: string
+  payerBank: string
+  paymentDate: string
+  createdAt: string
+  bankAccount: {
+    isDigital: boolean
+    isForeign: boolean
+    bankName: string | null
+    accountType: string
+    accountNumber: string | null
+    companyName: string
+    currency: { id: string; iso4217: string } | null
+  } | null
+}
 
 export interface TrackPromotionItem {
   id: string
@@ -202,8 +279,7 @@ export interface TrackPromotionItem {
   priceNow: number
   // Carpeta pública: la promoción se entrega gratis y no tiene Vendidas/Pendientes.
   isPublic?: boolean
-  currency?: CurrencyItem | null
-  billingRate?: BillingRateItem | null
+  currencies: PromotionCurrencyOption[]
   createdAt?: string
   updatedAt?: string
   track: TrackPromotionTrackRef
@@ -213,6 +289,7 @@ export interface TrackPromotionItem {
     id: string
     status: 'PENDING' | 'RELEASED' | 'REJECTED'
     releasedAt?: string | null
+    payment?: PromotionPaymentInfo | null
   } | null
   purchases?: Array<{
     id: string
@@ -220,6 +297,7 @@ export interface TrackPromotionItem {
     createdAt: string
     releasedAt?: string | null
     instructorUser: UserSummary
+    payment?: PromotionPaymentInfo | null
   }>
 }
 
@@ -229,6 +307,7 @@ export interface PromotionSaleItem {
   createdAt: string
   releasedAt?: string | null
   instructorUser: UserSummary
+  payment?: PromotionPaymentInfo | null
   promotion: {
     id: string
     title: string
@@ -236,8 +315,8 @@ export interface PromotionSaleItem {
     propagate: boolean
     active: boolean
     priceNow: number
-    currency?: CurrencyItem | null
-    billingRate?: BillingRateItem | null
+    currencies: PromotionCurrencyOption[]
+    djUser?: UserSummary
     track: TrackPromotionTrackRef
     tracks?: TrackPromotionTrackRef[]
   }
@@ -278,13 +357,6 @@ const mapDjSoldPlaylistFromApi = (item: any): DjSoldPlaylist => ({
   tracks: Array.isArray(item?.tracks) ? item.tracks.map((t: any) => mapDjSoldTrackFromApi(t, !!item?.isPublic)) : [],
 })
 
-export interface DjAlbum {
-  id: string
-  name: string
-  cover?: string
-  playlistIds: string[]
-}
-
 // The instructor groups shared carpetas by album name. The backend may expose it
 // under several shapes; read all known ones so grouping works regardless.
 const extractAlbumName = (item: any): string => {
@@ -314,22 +386,6 @@ const mapDjSharedFromApi = (item: any): DjSharedPlaylist => ({
   coverUrl: resolveBackendAssetUrl(item?.coverUrl) || undefined,
   albumCreatedAt: item?.albumCreatedAt || item?.album_created_at || item?.album?.createdAt || item?.playlist?.albumCreatedAt || item?.playlist?.createdAt || null,
 })
-
-const mapDjAlbumFromApi = (item: any): DjAlbum => {
-  const fromPlaylists = Array.isArray(item?.playlists)
-    ? item.playlists.map((p: any) => String(p?.id ?? p ?? ''))
-    : []
-  const fromIds = Array.isArray(item?.playlistIds)
-    ? item.playlistIds.map((x: any) => String(x ?? ''))
-    : []
-  const playlistIds = Array.from(new Set([...fromPlaylists, ...fromIds].filter(Boolean)))
-  return {
-    id: String(item?.id || ''),
-    name: String(item?.name || ''),
-    cover: resolveBackendAssetUrl(item?.coverUrl) || undefined,
-    playlistIds,
-  }
-}
 
 export interface Playlist {
   id: string
@@ -377,7 +433,6 @@ interface LibraryState {
   uploadedPlaylists: UploadedPlaylist[]
   uploadDrafts: UploadDraft[]
   djSoldPlaylists: DjSoldPlaylist[]
-  djAlbums: DjAlbum[]
   djSharedPlaylists: DjSharedPlaylist[]
   activePromotions: TrackPromotionItem[]
   myPromotions: TrackPromotionItem[]
@@ -387,6 +442,11 @@ interface LibraryState {
   billingRates: BillingRateItem[]
   bankAccounts: BankAccountItem[]
   banks: BankItem[]
+  membershipSettings: MembershipSettingsItem | null
+  membershipPriceConfigs: MembershipPriceConfigItem[]
+  membershipPaymentTypes: MembershipPaymentTypeItem[]
+  myMembershipPaymentRequests: MembershipPaymentRequestItem[]
+  allMembershipPaymentRequests: MembershipPaymentRequestItem[]
   users: UserSummary[]
   djsDirectory: UserSummary[]
   notifications: NotificationItem[]
@@ -412,29 +472,26 @@ interface LibraryState {
   removeSharedPlaylist: (shareId: string) => Promise<void>
   fetchUploadedPlaylists: () => Promise<void>
   fetchDjSoldPlaylists: () => Promise<void>
-  fetchDjAlbums: () => Promise<void>
-  createDjAlbum: (name: string, ownerUserId?: string) => Promise<string>
-  renameDjAlbum: (albumId: string, name: string) => Promise<void>
-  deleteDjAlbum: (albumId: string) => Promise<void>
-  assignPlaylistToAlbum: (albumId: string, playlistId: string) => Promise<void>
-  removePlaylistFromAlbum: (albumId: string, playlistId: string) => Promise<void>
   fetchDjSharedPlaylists: () => Promise<void>
   removeDjSharedPlaylist: (shareId: string) => Promise<void>
   fetchActivePromotions: () => Promise<void>
-  fetchMyPromotions: () => Promise<void>
+  // scope='all' solo tiene efecto si el usuario tiene dj_master_access (el
+  // backend lo re-verifica igual); un DJ normal siempre ve solo lo suyo.
+  fetchMyPromotions: (scope?: 'all') => Promise<void>
   fetchPurchasedPromotions: () => Promise<void>
-  fetchPromotionSales: () => Promise<void>
+  fetchPromotionSales: (scope?: 'all') => Promise<void>
   fetchCurrencies: () => Promise<void>
-  createCurrency: (payload: { currency: string; rate: string; iso4217: string; active?: boolean }) => Promise<CurrencyItem>
-  updateCurrency: (currencyId: string, payload: { currency?: string; rate?: string; iso4217?: string; active?: boolean }) => Promise<CurrencyItem>
+  createCurrency: (payload: { currency: string; rate: string; iso4217: string; active?: boolean; isCheckRateApi?: boolean; currencyToId?: string | null }) => Promise<CurrencyItem>
+  updateCurrency: (currencyId: string, payload: { currency?: string; rate?: string; iso4217?: string; active?: boolean; isCheckRateApi?: boolean; currencyToId?: string | null }) => Promise<CurrencyItem>
+  fetchDolarApiUrl: () => Promise<string>
   fetchBillingRates: () => Promise<void>
   previewBillingRate: (currencyId: string) => Promise<{ average: number | null; dateRate: string | null }>
-  createBillingRate: (payload: { currencyId: string; average: number; dateRate: string; available?: boolean }) => Promise<BillingRateItem>
-  updateBillingRate: (rateId: string, payload: { average?: number; dateRate?: string; available?: boolean }) => Promise<BillingRateItem>
+  createBillingRate: (payload: { currencyId: string; rateName: string; average: number; dateRate?: string }) => Promise<BillingRateItem>
+  updateBillingRate: (rateId: string, payload: { rateName?: string; average?: number; dateRate?: string | null; available?: boolean; active?: boolean }) => Promise<BillingRateItem>
   fetchBanks: () => Promise<void>
   createBank: (payload: { bankName: string; bankCode: string; active?: boolean }) => Promise<BankItem>
   updateBank: (bankId: string, payload: { bankName?: string; bankCode?: string; active?: boolean }) => Promise<BankItem>
-  fetchBankAccounts: () => Promise<void>
+  fetchBankAccounts: (filters?: { classification?: BankAccountClassification; currencyId?: string; paymentTypeId?: string }) => Promise<void>
   createBankAccount: (payload: {
     bankId?: string
     accountType: string
@@ -448,6 +505,8 @@ interface LibraryState {
     providerName?: string
     currencyId?: string
     active?: boolean
+    classification: BankAccountClassification
+    paymentTypeIds?: string[]
   }) => Promise<BankAccountItem>
   updateBankAccount: (accountId: string, payload: {
     bankId?: string
@@ -462,7 +521,40 @@ interface LibraryState {
     providerName?: string
     currencyId?: string
     active?: boolean
+    classification?: BankAccountClassification
+    paymentTypeIds?: string[]
   }) => Promise<BankAccountItem>
+  fetchMembershipSettings: () => Promise<void>
+  updateMembershipSettings: (payload: { graceDaysBusiness?: number; billingCycleDays?: number }) => Promise<MembershipSettingsItem>
+  fetchMembershipPriceConfigs: () => Promise<void>
+  upsertMembershipPriceConfig: (payload: { currencyId: string; amount: number; active?: boolean }) => Promise<MembershipPriceConfigItem>
+  updateMembershipPriceConfig: (id: string, payload: { amount?: number; active?: boolean }) => Promise<MembershipPriceConfigItem>
+  fetchMembershipPaymentTypes: () => Promise<void>
+  createMembershipPaymentType: (payload: { name: string; type: string; active?: boolean }) => Promise<MembershipPaymentTypeItem>
+  updateMembershipPaymentType: (id: string, payload: { name?: string; type?: string; active?: boolean }) => Promise<MembershipPaymentTypeItem>
+  previewMembershipAmount: (currencyId: string) => Promise<{ configuredAmount: number; billingRateId: string | null; billingRateAverage: number | null; totalAmount: number }>
+  submitMembershipPayment: (payload: {
+    paymentDate: string
+    referenceNo: string
+    currencyId: string
+    bankAccountId: string
+    paymentTypeId: string
+    payerBank?: string
+  }) => Promise<void>
+  fetchMyMembershipPayments: () => Promise<void>
+  fetchAllMembershipPaymentRequests: (status?: 'PENDING' | 'APPROVED' | 'REJECTED') => Promise<void>
+  reviewMembershipPaymentRequest: (requestId: string, action: 'APPROVE' | 'REJECT') => Promise<void>
+  updateMembershipDueDate: (userId: string, currentDueDate: string) => Promise<void>
+  registerMembershipPaymentManual: (userId: string, payload: {
+    paymentDate: string
+    referenceNo: string
+    bankName: string
+    amount: number
+    currencyId?: string
+    bankAccountId?: string
+    paymentTypeId?: string
+    payerBank?: string
+  }) => Promise<void>
   fetchDiscoverUsers: (query?: string) => Promise<void>
   fetchSocialProfile: (userId: string) => Promise<void>
   followUser: (userId: string) => Promise<void>
@@ -477,7 +569,7 @@ interface LibraryState {
     endDate?: string | null
     propagate: boolean
     priceNow: number
-    currencyId?: string
+    currencyIds?: string[]
     coverFile?: File | null
   }) => Promise<TrackPromotionItem>
   updatePromotion: (promotionId: string, payload: {
@@ -487,7 +579,7 @@ interface LibraryState {
     propagate: boolean
     active: boolean
     priceNow: number
-    currencyId?: string
+    currencyIds?: string[]
     coverFile?: File | null
   }) => Promise<TrackPromotionItem>
   togglePromotionPropagate: (promotionId: string, payload: { propagate: boolean; active?: boolean }) => Promise<void>
@@ -514,7 +606,7 @@ interface LibraryState {
   ) => Promise<void>
   fetchDjSoldPlaylistShares: (playlistId: string) => Promise<DjSoldShareItem[]>
   revokeDjSoldShare: (shareId: string) => Promise<void>
-  appendTracksToDjSoldPlaylist: (playlistId: string, files: File[], onProgress?: (percent: number) => void) => Promise<void>
+  appendTracksToDjSoldPlaylist: (playlistId: string, files: File[], onProgress?: (percent: number) => void) => Promise<Track[]>
   deleteDjSoldPlaylist: (playlistId: string) => Promise<void>
   deleteDjSoldTrack: (playlistId: string, trackId: string) => Promise<void>
   reorderDjSoldTracks: (playlistId: string, trackIds: string[]) => Promise<void>
@@ -734,6 +826,8 @@ const mapCurrencyFromApi = (item: any): CurrencyItem | null =>
       rate: String(item?.rate || ''),
       iso4217: String(item?.iso4217 || ''),
       active: item?.active !== false,
+      isCheckRateApi: !!item?.isCheckRateApi,
+      currencyToId: item?.currencyToId != null ? String(item.currencyToId) : null,
     }
     : null
 
@@ -751,10 +845,22 @@ const mapBillingRateFromApi = (item: any): BillingRateItem | null =>
   item
     ? {
       id: String(item?.id || ''),
+      rateName: String(item?.rateName || ''),
       average: Number(item?.average || 0),
-      dateRate: String(item?.dateRate || ''),
+      dateRate: item?.dateRate ? String(item.dateRate) : null,
       available: item?.available !== false,
+      active: item?.active !== false,
       currency: mapCurrencyFromApi(item?.currency) || undefined,
+    }
+    : null
+
+const mapMembershipPaymentTypeFromApi = (item: any): MembershipPaymentTypeItem | null =>
+  item
+    ? {
+      id: String(item?.id || ''),
+      name: String(item?.name || ''),
+      type: String(item?.type || ''),
+      active: item?.active !== false,
     }
     : null
 
@@ -775,7 +881,109 @@ const mapBankAccountFromApi = (item: any): BankAccountItem => ({
   currencyId: item?.currencyId ? String(item.currencyId) : undefined,
   currency: mapCurrencyFromApi(item?.currency) || undefined,
   createdAt: item?.createdAt ? String(item.createdAt) : undefined,
+  classification: (item?.classification === 'MEMBERSHIP' ? 'MEMBERSHIP' : 'PROMOTION'),
+  paymentTypes: Array.isArray(item?.paymentTypes)
+    ? (item.paymentTypes.map((pt: any) => mapMembershipPaymentTypeFromApi(pt?.paymentType || pt)).filter(Boolean) as MembershipPaymentTypeItem[])
+    : [],
 })
+
+const mapMembershipSettingsFromApi = (item: any): MembershipSettingsItem | null =>
+  item
+    ? {
+      id: String(item?.id || ''),
+      graceDaysBusiness: Number(item?.graceDaysBusiness ?? 3),
+      billingCycleDays: Number(item?.billingCycleDays ?? 30),
+    }
+    : null
+
+const mapMembershipPriceConfigFromApi = (item: any): MembershipPriceConfigItem | null =>
+  item
+    ? {
+      id: String(item?.id || ''),
+      currencyId: String(item?.currencyId || ''),
+      amount: Number(item?.amount || 0),
+      active: item?.active !== false,
+      currency: mapCurrencyFromApi(item?.currency) || undefined,
+    }
+    : null
+
+const mapMembershipPaymentRequestFromApi = (item: any): MembershipPaymentRequestItem => ({
+  id: String(item?.id || ''),
+  paymentDate: String(item?.paymentDate || ''),
+  bankName: String(item?.bankName || ''),
+  amount: Number(item?.amount || 0),
+  referenceNo: String(item?.referenceNo || ''),
+  status: (item?.status || 'PENDING') as 'PENDING' | 'APPROVED' | 'REJECTED',
+  reviewedAt: item?.reviewedAt || null,
+  createdAt: String(item?.createdAt || ''),
+  currency: mapCurrencyFromApi(item?.currency),
+  bankAccount: item?.bankAccount ? mapBankAccountFromApi(item.bankAccount) : null,
+  paymentType: mapMembershipPaymentTypeFromApi(item?.paymentType),
+  payerBank: item?.payerBank || null,
+  configuredAmount: item?.configuredAmount !== undefined && item?.configuredAmount !== null ? Number(item.configuredAmount) : null,
+  billingRate: mapBillingRateFromApi(item?.billingRate),
+  user: item?.user
+    ? {
+      id: String(item.user.id || ''),
+      name: String(item.user.name || ''),
+      lastName: String(item.user.lastName || ''),
+      email: String(item.user.email || ''),
+      username: item.user.username || null,
+      subscriptionActive: item.user.subscriptionActive,
+      subscriptionStartedAt: item.user.subscriptionStartedAt || null,
+      membershipSubscription: item.user.membershipSubscription
+        ? {
+          currentDueDate: item.user.membershipSubscription.currentDueDate || null,
+          firstPaymentDate: item.user.membershipSubscription.firstPaymentDate || null,
+        }
+        : undefined,
+    }
+    : undefined,
+})
+
+const mapPromotionCurrenciesFromApi = (raw: any): PromotionCurrencyOption[] =>
+  Array.isArray(raw)
+    ? raw
+      .map((c: any) => {
+        const currency = mapCurrencyFromApi(c?.currency)
+        if (!currency) return null
+        return {
+          currency,
+          activeBillingRate: c?.activeBillingRate
+            ? {
+              average: Number(c.activeBillingRate.average || 0),
+              dateRate: c.activeBillingRate.dateRate ? String(c.activeBillingRate.dateRate) : null,
+              rateName: String(c.activeBillingRate.rateName || ''),
+            }
+            : null,
+        }
+      })
+      .filter(Boolean) as PromotionCurrencyOption[]
+    : []
+
+const mapPaymentInfoFromApi = (raw: any): PromotionPaymentInfo | null =>
+  raw
+    ? {
+      amount: Number(raw.amount || 0),
+      referenceNo: String(raw.referenceNo || ''),
+      payerBank: String(raw.payerBank || ''),
+      paymentDate: String(raw.paymentDate || ''),
+      createdAt: String(raw.createdAt || ''),
+      bankAccount: raw.bankAccount
+        ? {
+          isDigital: !!raw.bankAccount.isDigital,
+          isForeign: !!raw.bankAccount.isForeign,
+          bankName: raw.bankAccount.bankName || null,
+          accountType: String(raw.bankAccount.accountType || ''),
+          accountNumber: raw.bankAccount.accountNumber || null,
+          companyName: String(raw.bankAccount.companyName || ''),
+          currency: raw.bankAccount.currency
+            ? { id: String(raw.bankAccount.currency.id), iso4217: String(raw.bankAccount.currency.iso4217 || '') }
+            : null,
+        }
+        : null,
+    }
+    : null
 
 const mapPromotionFromApi = (item: any): TrackPromotionItem => ({
   // Covers can come as relative backend path; always resolve against API base
@@ -794,8 +1002,7 @@ const mapPromotionFromApi = (item: any): TrackPromotionItem => ({
   active: item?.active !== false,
   priceNow: Number(item?.priceNow || 0),
   isPublic: !!item?.isPublic,
-  currency: mapCurrencyFromApi(item?.currency),
-  billingRate: mapBillingRateFromApi(item?.billingRate),
+  currencies: mapPromotionCurrenciesFromApi(item?.currencies),
   createdAt: item?.createdAt,
   updatedAt: item?.updatedAt,
   djUser: {
@@ -804,6 +1011,7 @@ const mapPromotionFromApi = (item: any): TrackPromotionItem => ({
     lastName: String(item?.djUser?.lastName || ''),
     email: String(item?.djUser?.email || ''),
     username: item?.djUser?.username || null,
+    avatarUrl: item?.djUser?.avatarUrl || null,
   },
   track: {
     id: String(item?.track?.id || ''),
@@ -828,6 +1036,7 @@ const mapPromotionFromApi = (item: any): TrackPromotionItem => ({
       id: String(item.purchase.id),
       status: item.purchase.status,
       releasedAt: item.purchase.releasedAt || null,
+      payment: mapPaymentInfoFromApi(item.purchase.payment),
     }
     : null,
   purchases: Array.isArray(item?.purchases)
@@ -843,6 +1052,7 @@ const mapPromotionFromApi = (item: any): TrackPromotionItem => ({
         email: String(purchase?.instructorUser?.email || ''),
         username: purchase?.instructorUser?.username || null,
       },
+      payment: mapPaymentInfoFromApi(purchase?.payment),
     }))
     : [],
 })
@@ -890,7 +1100,6 @@ export const useLibraryStore = create<LibraryState>()(
       uploadedPlaylists: [],
       uploadDrafts: [],
       djSoldPlaylists: [],
-      djAlbums: [],
       djSharedPlaylists: [],
       activePromotions: [],
       myPromotions: [],
@@ -900,6 +1109,11 @@ export const useLibraryStore = create<LibraryState>()(
       billingRates: [],
       bankAccounts: [],
       banks: [],
+      membershipSettings: null,
+      membershipPriceConfigs: [],
+      membershipPaymentTypes: [],
+      myMembershipPaymentRequests: [],
+      allMembershipPaymentRequests: [],
       users: [],
       djsDirectory: [],
       notifications: [],
@@ -941,7 +1155,6 @@ export const useLibraryStore = create<LibraryState>()(
           })
           if (canFetchOwnedDjSoldPlaylists()) {
             await get().fetchDjSoldPlaylists()
-            await get().fetchDjAlbums()
           }
           if (useAuthStore.getState().hasPermission('dj_promotion_view')) await get().fetchDjSharedPlaylists()
         } catch (e) {
@@ -1131,107 +1344,6 @@ export const useLibraryStore = create<LibraryState>()(
         if (res.ok) set({ djSoldPlaylists: sortPinnedFirst((data.data || []).map(mapDjSoldPlaylistFromApi)) })
       },
 
-      fetchDjAlbums: async () => {
-        if (isOfflineMode()) return
-        if (!hasActiveSession()) return
-        if (!canFetchOwnedDjSoldPlaylists()) {
-          set({ djAlbums: [] })
-          return
-        }
-        const headers = useAuthStore.getState().getHeaders()
-        const res = await fetchWithTimeout(getApiUrl('/library/dj-sold/albums'), { headers })
-        const data = await res.json().catch(() => ({}))
-        if (res.ok) set({ djAlbums: (data.data || []).map(mapDjAlbumFromApi) })
-      },
-
-      createDjAlbum: async (name, ownerUserId) => {
-        const headers = useAuthStore.getState().getHeaders()
-        const body: Record<string, string> = { name }
-        if (ownerUserId) body.ownerUserId = ownerUserId
-        const res = await fetch(getApiUrl('/library/dj-sold/albums'), {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(body),
-        })
-        const data = await res.json().catch(() => ({}))
-        if (!res.ok) throw new Error(data?.error || 'No se pudo crear el álbum')
-        const id = String(data?.id ?? data?.data?.id ?? '')
-        await get().fetchDjAlbums()
-        return id
-      },
-
-      renameDjAlbum: async (albumId, name) => {
-        const next = name.trim()
-        if (!next) return
-        const headers = useAuthStore.getState().getHeaders()
-        const res = await fetch(getApiUrl(`/library/dj-sold/albums/${albumId}`), {
-          method: 'PATCH',
-          headers,
-          body: JSON.stringify({ name: next }),
-        })
-        const data = await res.json().catch(() => ({}))
-        if (!res.ok) throw new Error(data?.error || 'No se pudo renombrar el álbum')
-        set((s) => ({
-          djAlbums: s.djAlbums.map((a) => (String(a.id) === String(albumId) ? { ...a, name: next } : a)),
-        }))
-      },
-
-      deleteDjAlbum: async (albumId) => {
-        const headers = useAuthStore.getState().getHeaders()
-        const res = await fetch(getApiUrl(`/library/dj-sold/albums/${albumId}`), {
-          method: 'DELETE',
-          headers,
-        })
-        if (!res.ok) {
-          const data = await res.json().catch(() => ({}))
-          throw new Error(data?.error || 'No se pudo eliminar el álbum')
-        }
-        set((s) => ({ djAlbums: s.djAlbums.filter((a) => String(a.id) !== String(albumId)) }))
-      },
-
-      assignPlaylistToAlbum: async (albumId, playlistId) => {
-        const headers = useAuthStore.getState().getHeaders()
-        const pid = /^\d+$/.test(String(playlistId)) ? Number(playlistId) : playlistId
-        const res = await fetch(getApiUrl(`/library/dj-sold/albums/${albumId}/playlists`), {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({ playlistId: pid }),
-        })
-        const data = await res.json().catch(() => ({}))
-        if (!res.ok) throw new Error(data?.error || 'No se pudo asignar la carpeta al álbum')
-        set((s) => ({
-          djAlbums: s.djAlbums.map((a) =>
-            String(a.id) === String(albumId)
-              ? {
-                ...a,
-                playlistIds: a.playlistIds.map(String).includes(String(playlistId))
-                  ? a.playlistIds
-                  : [...a.playlistIds, String(playlistId)],
-              }
-              : a
-          ),
-        }))
-      },
-
-      removePlaylistFromAlbum: async (albumId, playlistId) => {
-        const headers = useAuthStore.getState().getHeaders()
-        const res = await fetch(getApiUrl(`/library/dj-sold/albums/${albumId}/playlists/${playlistId}`), {
-          method: 'DELETE',
-          headers,
-        })
-        if (!res.ok) {
-          const data = await res.json().catch(() => ({}))
-          throw new Error(data?.error || 'No se pudo quitar la carpeta del álbum')
-        }
-        set((s) => ({
-          djAlbums: s.djAlbums.map((a) =>
-            String(a.id) === String(albumId)
-              ? { ...a, playlistIds: a.playlistIds.filter((id) => String(id) !== String(playlistId)) }
-              : a
-          ),
-        }))
-      },
-
       fetchDjSharedPlaylists: async () => {
         if (isOfflineMode()) return
         const headers = useAuthStore.getState().getHeaders()
@@ -1276,11 +1388,12 @@ export const useLibraryStore = create<LibraryState>()(
         set({ activePromotions: promotions })
       },
 
-      fetchMyPromotions: async () => {
+      fetchMyPromotions: async (scope) => {
         if (isOfflineMode()) return
         if (!hasActiveSession()) return
         const headers = useAuthStore.getState().getHeaders()
-        const res = await fetchWithTimeout(getApiUrl('/library/promotions/mine'), { headers })
+        const url = scope === 'all' ? '/library/promotions/mine?scope=all' : '/library/promotions/mine'
+        const res = await fetchWithTimeout(getApiUrl(url), { headers })
         const data = await res.json().catch(() => ({}))
         if (!res.ok) return
         const promotions = Array.isArray(data?.data) ? data.data.map(mapPromotionFromApi) : []
@@ -1298,11 +1411,12 @@ export const useLibraryStore = create<LibraryState>()(
         set({ purchasedPromotions: promotions })
       },
 
-      fetchPromotionSales: async () => {
+      fetchPromotionSales: async (scope) => {
         if (isOfflineMode()) return
         if (!hasActiveSession()) return
         const headers = useAuthStore.getState().getHeaders()
-        const res = await fetchWithTimeout(getApiUrl('/library/promotions/sales'), { headers })
+        const url = scope === 'all' ? '/library/promotions/sales?scope=all' : '/library/promotions/sales'
+        const res = await fetchWithTimeout(getApiUrl(url), { headers })
         const data = await res.json().catch(() => ({}))
         if (!res.ok) return
         const sales: PromotionSaleItem[] = Array.isArray(data?.data)
@@ -1311,6 +1425,7 @@ export const useLibraryStore = create<LibraryState>()(
             status: row?.status || 'PENDING',
             createdAt: String(row?.createdAt || ''),
             releasedAt: row?.releasedAt || null,
+            payment: mapPaymentInfoFromApi(row?.payment),
             instructorUser: {
               id: String(row?.instructorUser?.id || ''),
               name: String(row?.instructorUser?.name || ''),
@@ -1330,8 +1445,17 @@ export const useLibraryStore = create<LibraryState>()(
               propagate: !!row?.promotion?.propagate,
               active: row?.promotion?.active !== false,
               priceNow: Number(row?.promotion?.priceNow || 0),
-              currency: mapCurrencyFromApi(row?.promotion?.currency),
-              billingRate: mapBillingRateFromApi(row?.promotion?.billingRate),
+              currencies: mapPromotionCurrenciesFromApi(row?.promotion?.currencies),
+              djUser: row?.promotion?.djUser
+                ? {
+                  id: String(row.promotion.djUser.id || ''),
+                  name: String(row.promotion.djUser.name || ''),
+                  lastName: String(row.promotion.djUser.lastName || ''),
+                  email: String(row.promotion.djUser.email || ''),
+                  username: row.promotion.djUser.username || null,
+                  avatarUrl: row.promotion.djUser.avatarUrl || null,
+                }
+                : undefined,
               track: {
                 id: String(row?.promotion?.track?.id || ''),
                 title: String(row?.promotion?.track?.title || ''),
@@ -1391,6 +1515,14 @@ export const useLibraryStore = create<LibraryState>()(
         const currency = mapCurrencyFromApi(data.data)!
         await get().fetchCurrencies()
         return currency
+      },
+
+      fetchDolarApiUrl: async () => {
+        const headers = useAuthStore.getState().getHeaders()
+        const res = await fetch(getApiUrl('/billing/dolarapi-url'), { headers })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) return ''
+        return String(data?.data?.url || '')
       },
 
       fetchBillingRates: async () => {
@@ -1482,11 +1614,16 @@ export const useLibraryStore = create<LibraryState>()(
         return bank
       },
 
-      fetchBankAccounts: async () => {
+      fetchBankAccounts: async (filters) => {
         if (isOfflineMode()) return
         if (!hasActiveSession()) return
         const headers = useAuthStore.getState().getHeaders()
-        const res = await fetchWithTimeout(getApiUrl('/billing/bank-accounts'), { headers })
+        const params = new URLSearchParams()
+        if (filters?.classification) params.set('classification', filters.classification)
+        if (filters?.currencyId) params.set('currencyId', filters.currencyId)
+        if (filters?.paymentTypeId) params.set('paymentTypeId', filters.paymentTypeId)
+        const qs = params.toString()
+        const res = await fetchWithTimeout(getApiUrl(`/billing/bank-accounts${qs ? `?${qs}` : ''}`), { headers })
         const data = await res.json().catch(() => ({}))
         if (!res.ok) return
         const accounts = Array.isArray(data?.data) ? data.data.map(mapBankAccountFromApi) : []
@@ -1519,6 +1656,190 @@ export const useLibraryStore = create<LibraryState>()(
         const account = mapBankAccountFromApi(data.data)
         await get().fetchBankAccounts()
         return account
+      },
+
+      fetchMembershipSettings: async () => {
+        if (isOfflineMode()) return
+        if (!hasActiveSession()) return
+        const headers = useAuthStore.getState().getHeaders()
+        const res = await fetchWithTimeout(getApiUrl('/membership/settings'), { headers })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) return
+        set({ membershipSettings: mapMembershipSettingsFromApi(data?.data) })
+      },
+
+      updateMembershipSettings: async (payload) => {
+        const headers = useAuthStore.getState().getHeaders()
+        const res = await fetch(getApiUrl('/membership/settings'), {
+          method: 'PATCH',
+          headers,
+          body: JSON.stringify(payload),
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok || !data?.data) throw new Error(data?.error || 'No se pudo actualizar la configuración de membresía')
+        const settings = mapMembershipSettingsFromApi(data.data)!
+        set({ membershipSettings: settings })
+        return settings
+      },
+
+      fetchMembershipPriceConfigs: async () => {
+        if (isOfflineMode()) return
+        if (!hasActiveSession()) return
+        const headers = useAuthStore.getState().getHeaders()
+        const res = await fetchWithTimeout(getApiUrl('/membership/prices'), { headers })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) return
+        const configs = Array.isArray(data?.data) ? data.data.map(mapMembershipPriceConfigFromApi).filter(Boolean) as MembershipPriceConfigItem[] : []
+        set({ membershipPriceConfigs: configs })
+      },
+
+      upsertMembershipPriceConfig: async (payload) => {
+        const headers = useAuthStore.getState().getHeaders()
+        const res = await fetch(getApiUrl('/membership/prices'), {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payload),
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok || !data?.data) throw new Error(data?.error || 'No se pudo guardar el precio de membresía')
+        const config = mapMembershipPriceConfigFromApi(data.data)!
+        await get().fetchMembershipPriceConfigs()
+        return config
+      },
+
+      updateMembershipPriceConfig: async (id, payload) => {
+        const headers = useAuthStore.getState().getHeaders()
+        const res = await fetch(getApiUrl(`/membership/prices/${id}`), {
+          method: 'PATCH',
+          headers,
+          body: JSON.stringify(payload),
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok || !data?.data) throw new Error(data?.error || 'No se pudo actualizar el precio de membresía')
+        const config = mapMembershipPriceConfigFromApi(data.data)!
+        await get().fetchMembershipPriceConfigs()
+        return config
+      },
+
+      fetchMembershipPaymentTypes: async () => {
+        if (isOfflineMode()) return
+        if (!hasActiveSession()) return
+        const headers = useAuthStore.getState().getHeaders()
+        const res = await fetchWithTimeout(getApiUrl('/membership/payment-types'), { headers })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) return
+        const types = Array.isArray(data?.data) ? data.data.map(mapMembershipPaymentTypeFromApi).filter(Boolean) as MembershipPaymentTypeItem[] : []
+        set({ membershipPaymentTypes: types })
+      },
+
+      createMembershipPaymentType: async (payload) => {
+        const headers = useAuthStore.getState().getHeaders()
+        const res = await fetch(getApiUrl('/membership/payment-types'), {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payload),
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok || !data?.data) throw new Error(data?.error || 'No se pudo crear el tipo de pago')
+        const type = mapMembershipPaymentTypeFromApi(data.data)!
+        await get().fetchMembershipPaymentTypes()
+        return type
+      },
+
+      updateMembershipPaymentType: async (id, payload) => {
+        const headers = useAuthStore.getState().getHeaders()
+        const res = await fetch(getApiUrl(`/membership/payment-types/${id}`), {
+          method: 'PATCH',
+          headers,
+          body: JSON.stringify(payload),
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok || !data?.data) throw new Error(data?.error || 'No se pudo actualizar el tipo de pago')
+        const type = mapMembershipPaymentTypeFromApi(data.data)!
+        await get().fetchMembershipPaymentTypes()
+        return type
+      },
+
+      previewMembershipAmount: async (currencyId) => {
+        const headers = useAuthStore.getState().getHeaders()
+        const res = await fetchWithTimeout(getApiUrl(`/membership/preview?currencyId=${currencyId}`), { headers }, 12_000)
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok || !data?.data) throw new Error(data?.error || 'No se pudo calcular el monto de membresía')
+        return {
+          configuredAmount: Number(data.data.configuredAmount || 0),
+          billingRateId: data.data.billingRateId ? String(data.data.billingRateId) : null,
+          billingRateAverage: typeof data.data.billingRateAverage === 'number' ? data.data.billingRateAverage : null,
+          totalAmount: Number(data.data.totalAmount || 0),
+        }
+      },
+
+      submitMembershipPayment: async (payload) => {
+        const headers = useAuthStore.getState().getHeaders()
+        const res = await fetch(getApiUrl('/auth/membership/payment-request'), {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payload),
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) throw new Error(data?.error || 'No se pudo enviar el pago de membresía')
+        await get().fetchMyMembershipPayments()
+      },
+
+      fetchMyMembershipPayments: async () => {
+        if (isOfflineMode()) return
+        if (!hasActiveSession()) return
+        const headers = useAuthStore.getState().getHeaders()
+        const res = await fetchWithTimeout(getApiUrl('/auth/membership/payment-requests'), { headers })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) return
+        const requests = Array.isArray(data?.data) ? data.data.map(mapMembershipPaymentRequestFromApi) : []
+        set({ myMembershipPaymentRequests: requests })
+      },
+
+      fetchAllMembershipPaymentRequests: async (status) => {
+        if (isOfflineMode()) return
+        if (!hasActiveSession()) return
+        const headers = useAuthStore.getState().getHeaders()
+        const qs = status ? `?status=${status}` : ''
+        const res = await fetchWithTimeout(getApiUrl(`/auth/admin/membership/payment-requests${qs}`), { headers })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) return
+        const requests = Array.isArray(data?.data) ? data.data.map(mapMembershipPaymentRequestFromApi) : []
+        set({ allMembershipPaymentRequests: requests })
+      },
+
+      reviewMembershipPaymentRequest: async (requestId, action) => {
+        const headers = useAuthStore.getState().getHeaders()
+        const res = await fetch(getApiUrl(`/auth/admin/membership/payment-requests/${requestId}/review`), {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ action }),
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) throw new Error(data?.error || 'No se pudo procesar la solicitud')
+        await get().fetchAllMembershipPaymentRequests()
+      },
+
+      updateMembershipDueDate: async (userId, currentDueDate) => {
+        const headers = useAuthStore.getState().getHeaders()
+        const res = await fetch(getApiUrl(`/auth/admin/users/${userId}/membership-due-date`), {
+          method: 'PATCH',
+          headers,
+          body: JSON.stringify({ currentDueDate }),
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) throw new Error(data?.error || 'No se pudo actualizar la fecha de vencimiento')
+      },
+
+      registerMembershipPaymentManual: async (userId, payload) => {
+        const headers = useAuthStore.getState().getHeaders()
+        const res = await fetch(getApiUrl(`/auth/admin/users/${userId}/payment`), {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payload),
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) throw new Error(data?.error || 'No se pudo registrar el pago')
       },
 
       fetchDiscoverUsers: async (query) => {
@@ -1648,7 +1969,7 @@ export const useLibraryStore = create<LibraryState>()(
         form.append('endDate', payload.endDate ?? '')
         form.append('propagate', String(!!payload.propagate))
         form.append('priceNow', String(Number(payload.priceNow || 0)))
-        if (payload.currencyId) form.append('currencyId', payload.currencyId)
+        if (payload.currencyIds?.length) form.append('currencyIds', JSON.stringify(payload.currencyIds))
         if (payload.coverFile) form.append('cover', payload.coverFile)
         const res = await fetch(getApiUrl('/library/promotions'), {
           method: 'POST',
@@ -1673,7 +1994,7 @@ export const useLibraryStore = create<LibraryState>()(
         form.append('propagate', String(!!payload.propagate))
         form.append('active', String(!!payload.active))
         form.append('priceNow', String(Number(payload.priceNow || 0)))
-        if (payload.currencyId) form.append('currencyId', payload.currencyId)
+        if (payload.currencyIds) form.append('currencyIds', JSON.stringify(payload.currencyIds))
         if (payload.coverFile) form.append('cover', payload.coverFile)
         const res = await fetch(getApiUrl(`/library/promotions/${promotionId}`), {
           method: 'PATCH',
@@ -1942,6 +2263,7 @@ export const useLibraryStore = create<LibraryState>()(
         set((s) => ({
           djSoldPlaylists: s.djSoldPlaylists.map((p) => (String(p.id) === String(playlistId) ? { ...p, tracks: [...p.tracks, ...tracks] } : p)),
         }))
+        return tracks
       },
 
       deleteDjSoldPlaylist: async (playlistId) => {
@@ -2595,7 +2917,6 @@ export const useLibraryStore = create<LibraryState>()(
           uploadedPlaylists: [],
           uploadDrafts: [],
           djSoldPlaylists: [],
-          djAlbums: [],
           djSharedPlaylists: [],
           activePromotions: [],
           myPromotions: [],
@@ -2625,7 +2946,6 @@ export const useLibraryStore = create<LibraryState>()(
         libraryCategories: state.libraryCategories,
         uploadedPlaylists: state.uploadedPlaylists,
         djSoldPlaylists: state.djSoldPlaylists,
-        djAlbums: state.djAlbums,
         djSharedPlaylists: state.djSharedPlaylists,
         activePromotions: state.activePromotions,
         myPromotions: state.myPromotions,

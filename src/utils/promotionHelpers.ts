@@ -13,7 +13,7 @@ export type PromotionEditorState = {
   propagate: boolean
   active: boolean
   priceNow: string
-  currencyId: string
+  currencyIds: string[]
   coverFile: File | null
   coverPreview: string
   originalTitle: string
@@ -76,6 +76,34 @@ export const parsePromotionPrice = (value: string): number => {
 }
 
 export const formatPromotionPrice = (value: string): string => parsePromotionPrice(value).toFixed(2)
+
+// Formato venezolano para montos mostrados en pantalla (punto de miles, coma
+// decimal): 6258.05 -> "6.258,05". No usar en inputs editables tipo number,
+// que requieren punto decimal.
+const AMOUNT_DISPLAY_FORMATTER = new Intl.NumberFormat('es-VE', {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+})
+
+export const formatAmount = (value: number | string | null | undefined): string => {
+  const num = typeof value === 'number' ? value : Number(value || 0)
+  return AMOUNT_DISPLAY_FORMATTER.format(Number.isFinite(num) ? num : 0)
+}
+
+// DD/MM/YYYY para fechas mostradas en pantalla (ej. dateRate de una tasa de
+// cambio) — evita depender de toLocaleDateString(), cuyo formato varía según
+// el locale del navegador. Usa getters UTC: estos valores llegan del backend
+// como medianoche UTC (fecha pura, sin hora significativa); leerlos con los
+// getters en hora local desplaza el día en cualquier timezone detrás de UTC
+// (ej. "2026-07-02T00:00:00.000Z" se leía como 1 de julio en Venezuela, UTC-4).
+export const formatDateDisplay = (value: string | Date | null | undefined): string => {
+  const date = value instanceof Date ? value : new Date(String(value || ''))
+  if (Number.isNaN(date.getTime())) return ''
+  const day = String(date.getUTCDate()).padStart(2, '0')
+  const month = String(date.getUTCMonth() + 1).padStart(2, '0')
+  const year = date.getUTCFullYear()
+  return `${day}/${month}/${year}`
+}
 
 export const hasPromotionKeyChanges = (
   original: { title: string; releaseDate: string; endDate: string; priceNow: number },

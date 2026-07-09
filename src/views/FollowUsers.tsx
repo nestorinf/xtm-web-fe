@@ -12,6 +12,54 @@ const Icon = ({ name, className = '' }: { name: string; className?: string }) =>
 
 const PAGE_SIZE = 5
 
+// Defined at module scope (not inside FollowUsers) so its identity stays stable
+// across re-renders — otherwise every re-render (e.g. the player progress tick
+// while a song is playing) would create a new component type here, forcing
+// React to unmount/remount each row (and its Avatar, resetting its skeleton).
+function FollowUserRow({
+  user,
+  workingId,
+  onOpen,
+  onToggleFollow,
+}: {
+  user: SocialUser
+  workingId: string | null
+  onOpen: (id: string) => void
+  onToggleFollow: (user: SocialUser) => void
+}) {
+  const label = user.username || `${user.name} ${user.lastName}`.trim() || '?'
+  return (
+    <div className="w-full flex items-center gap-3 rounded-2xl theme-surface border border-white/10 p-3">
+      <button
+        onClick={() => onOpen(user.id)}
+        className="flex items-center gap-3 flex-1 min-w-0 text-left theme-pressable"
+      >
+        <Avatar src={user.avatarUrl ? getApiUrl(user.avatarUrl) : ''} label={label} size={56} />
+        <div className="flex-1 min-w-0">
+          <p className="font-bold truncate flex items-center gap-1">
+            {user.name} {user.lastName}
+            <Icon
+              name="verified"
+              className={`text-[15px] ${user.subscriptionActive ? 'text-blue-500' : 'text-gray-500'}`}
+            />
+          </p>
+          {user.username && <p className="text-xs text-gray-400 truncate">@{user.username}</p>}
+        </div>
+      </button>
+      <button
+        type="button"
+        disabled={workingId === user.id}
+        onClick={() => onToggleFollow(user)}
+        className={`shrink-0 px-4 py-2 rounded-full text-xs font-bold transition-colors disabled:opacity-60 ${
+          user.isFollowing ? 'theme-soft text-gray-200' : 'bg-xtreme-green text-black'
+        }`}
+      >
+        {workingId === user.id ? '...' : user.isFollowing ? 'Siguiendo' : 'Seguir'}
+      </button>
+    </div>
+  )
+}
+
 export default function FollowUsers() {
   const navigate = useNavigate()
   const discoverUsers = useLibraryStore((s) => s.discoverUsers)
@@ -57,40 +105,6 @@ export default function FollowUsers() {
     } finally {
       setWorkingId(null)
     }
-  }
-
-  const UserRow = ({ user }: { user: SocialUser }) => {
-    const label = user.username || `${user.name} ${user.lastName}`.trim() || '?'
-    return (
-      <div className="w-full flex items-center gap-3 rounded-2xl theme-surface border border-white/10 p-3">
-        <button
-          onClick={() => navigate(`/people/${user.id}`)}
-          className="flex items-center gap-3 flex-1 min-w-0 text-left theme-pressable"
-        >
-          <Avatar src={user.avatarUrl ? getApiUrl(user.avatarUrl) : ''} label={label} size={56} />
-          <div className="flex-1 min-w-0">
-            <p className="font-bold truncate flex items-center gap-1">
-              {user.name} {user.lastName}
-              <Icon
-                name="verified"
-                className={`text-[15px] ${user.subscriptionActive ? 'text-blue-500' : 'text-gray-500'}`}
-              />
-            </p>
-            {user.username && <p className="text-xs text-gray-400 truncate">@{user.username}</p>}
-          </div>
-        </button>
-        <button
-          type="button"
-          disabled={workingId === user.id}
-          onClick={() => void handleToggleFollow(user)}
-          className={`shrink-0 px-4 py-2 rounded-full text-xs font-bold transition-colors disabled:opacity-60 ${
-            user.isFollowing ? 'theme-soft text-gray-200' : 'bg-xtreme-green text-black'
-          }`}
-        >
-          {workingId === user.id ? '...' : user.isFollowing ? 'Siguiendo' : 'Seguir'}
-        </button>
-      </div>
-    )
   }
 
   return (
@@ -139,7 +153,13 @@ export default function FollowUsers() {
           <>
             <div className="space-y-2 list-end-safe">
               {discoverUsers.slice(0, visibleCount).map((user) => (
-                <UserRow key={user.id} user={user} />
+                <FollowUserRow
+                  key={user.id}
+                  user={user}
+                  workingId={workingId}
+                  onOpen={(id) => navigate(`/people/${id}`)}
+                  onToggleFollow={handleToggleFollow}
+                />
               ))}
             </div>
             {visibleCount < discoverUsers.length && (

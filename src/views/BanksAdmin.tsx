@@ -13,6 +13,11 @@ type BankForm = {
   active: boolean
 }
 
+type FieldErrors = {
+  bankName?: string
+  bankCode?: string
+}
+
 const EMPTY_FORM: BankForm = { bankName: '', bankCode: '', active: true }
 
 export default function BanksAdmin() {
@@ -31,6 +36,7 @@ export default function BanksAdmin() {
   const [form, setForm] = useState<BankForm>(EMPTY_FORM)
   const [submitting, setSubmitting] = useState(false)
   const [formError, setFormError] = useState('')
+  const [fieldErrors, setFieldErrors] = useState<FieldErrors>({})
   const [toast, setToast] = useState('')
 
   const showToast = (msg: string) => {
@@ -51,10 +57,15 @@ export default function BanksAdmin() {
     })()
   }, [])
 
+  // La lista solo muestra bancos activos — "Eliminar" es un soft-delete
+  // (active:false) en el backend, pero desaparece de este listado.
+  const visibleBanks = banks.filter((b) => b.active)
+
   const resetForm = () => {
     setEditing(null)
     setForm(EMPTY_FORM)
     setFormError('')
+    setFieldErrors({})
   }
 
   const openEdit = (bank: BankItem) => {
@@ -62,13 +73,33 @@ export default function BanksAdmin() {
     setEditing(bank)
     setForm({ bankName: bank.bankName, bankCode: bank.bankCode, active: bank.active })
     setFormError('')
+    setFieldErrors({})
     window.scrollTo({ top: 0, behavior: 'smooth' })
+  }
+
+  const handleDelete = async () => {
+    if (!editing) return
+    if (!window.confirm('¿Eliminar este banco? Dejará de estar disponible.')) return
+    setSubmitting(true)
+    try {
+      await updateBank(editing.id, { active: false })
+      showToast('Banco eliminado')
+      resetForm()
+    } catch (e: any) {
+      setFormError(e?.message || 'No se pudo eliminar el banco')
+    } finally {
+      setSubmitting(false)
+    }
   }
 
   const handleSubmit = async () => {
     setFormError('')
-    if (!form.bankName.trim()) return setFormError('El nombre del banco es requerido')
-    if (!form.bankCode.trim()) return setFormError('El código del banco es requerido')
+    const errors: FieldErrors = {
+      bankName: !form.bankName.trim() ? 'El nombre del banco es requerido' : undefined,
+      bankCode: !form.bankCode.trim() ? 'El código del banco es requerido' : undefined,
+    }
+    setFieldErrors(errors)
+    if (Object.values(errors).some(Boolean)) return
     setSubmitting(true)
     try {
       const payload = { bankName: form.bankName.trim(), bankCode: form.bankCode.trim(), active: form.active }
@@ -107,24 +138,32 @@ export default function BanksAdmin() {
           <p className="text-sm font-bold">{editing ? 'Editar banco' : 'Nuevo banco'}</p>
           {formError && <p className="text-xs text-red-400">{formError}</p>}
 
-          <input
-            className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
-            placeholder="Nombre del banco"
-            value={form.bankName}
-            onChange={(e) => setForm((prev) => ({ ...prev, bankName: e.target.value }))}
-          />
-          <input
-            className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
-            placeholder="Código del banco"
-            value={form.bankCode}
-            onChange={(e) => setForm((prev) => ({ ...prev, bankCode: e.target.value }))}
-          />
-          <label className="flex items-center gap-2 py-1">
+          <div>
             <input
-              type="checkbox"
-              checked={form.active}
-              onChange={(e) => setForm((prev) => ({ ...prev, active: e.target.checked }))}
+              className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
+              placeholder="Nombre del banco"
+              value={form.bankName}
+              onChange={(e) => {
+                setForm((prev) => ({ ...prev, bankName: e.target.value }))
+                setFieldErrors((prev) => ({ ...prev, bankName: undefined }))
+              }}
             />
+            {fieldErrors.bankName && <p className="text-xs text-red-400 mt-1">{fieldErrors.bankName}</p>}
+          </div>
+          <div>
+            <input
+              className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
+              placeholder="Código del banco"
+              value={form.bankCode}
+              onChange={(e) => {
+                setForm((prev) => ({ ...prev, bankCode: e.target.value }))
+                setFieldErrors((prev) => ({ ...prev, bankCode: undefined }))
+              }}
+            />
+            {fieldErrors.bankCode && <p className="text-xs text-red-400 mt-1">{fieldErrors.bankCode}</p>}
+          </div>
+          <label className="flex items-center gap-2 py-1 opacity-60">
+            <input type="checkbox" checked={form.active} disabled />
             <span className="text-sm">Activo</span>
           </label>
 
@@ -145,6 +184,15 @@ export default function BanksAdmin() {
               {submitting ? (editing ? 'Guardando…' : 'Creando…') : (editing ? 'Editar banco' : 'Crear banco')}
             </button>
           </div>
+          {editing && (
+            <button
+              onClick={() => void handleDelete()}
+              disabled={submitting}
+              className="w-full py-2 rounded-xl bg-red-500/10 border border-red-400/30 text-red-300 text-sm font-bold transition-opacity disabled:opacity-50"
+            >
+              Eliminar banco
+            </button>
+          )}
         </div>
         )}
 
@@ -156,12 +204,12 @@ export default function BanksAdmin() {
             ))}
           </div>
         )}
-        {!loading && banks.length === 0 && (
+        {!loading && visibleBanks.length === 0 && (
           <p className="text-sm theme-text-secondary text-center py-6">Aún no hay bancos registrados.</p>
         )}
 
         <div className="space-y-2">
-          {banks.map((bank) => (
+          {visibleBanks.map((bank) => (
             <button
               key={bank.id}
               type="button"
@@ -170,18 +218,7 @@ export default function BanksAdmin() {
               className={`w-full text-left theme-surface rounded-2xl p-3 border flex items-center justify-between gap-3 disabled:opacity-60 ${editing?.id === bank.id ? 'border-xtreme-green/50' : 'border-white/10'}`}
             >
               <div className="min-w-0">
-              <p className="font-bold flex items-center gap-2">
-                {bank.bankName}
-                {bank.active ? (
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 border border-emerald-400/30 text-emerald-300">
-                    Activo
-                  </span>
-                ) : (
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-red-500/15 border border-red-400/30 text-red-300">
-                    Inactivo
-                  </span>
-                )}
-              </p>
+              <p className="font-bold flex items-center gap-2">{bank.bankName}</p>
               <p className="text-xs theme-text-secondary">Código: {bank.bankCode}</p>
               </div>
               <Icon name="chevron_right" className="text-xl theme-text-secondary shrink-0" />
