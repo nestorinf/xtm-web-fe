@@ -103,6 +103,10 @@ const PERMISSION_CATEGORY: Record<string, string> = {
   gen_bank_list: 'Administración',
   gen_bank_create: 'Administración',
   gen_bank_edit: 'Administración',
+  gen_reports: 'Administración',
+  gen_promotion_type_list: 'Administración',
+  gen_promotion_type_create: 'Administración',
+  gen_promotion_type_edit: 'Administración',
   gen_bank_account_list: 'Administración',
   gen_bank_account_create: 'Administración',
   gen_bank_account_edit: 'Administración',
@@ -417,7 +421,7 @@ function TabPorRol() {
                             name={isBusy ? 'autorenew' : isAssigned ? 'check_circle' : 'radio_button_unchecked'}
                             className={`text-lg shrink-0 ${isBusy ? 'animate-spin' : isAssigned ? 'text-xtreme-green' : 'text-gray-500'}`}
                           />
-                          <span className={`text-sm ${isAssigned ? 'text-white font-semibold' : 'text-gray-400'}`}>
+                          <span className={`text-sm ${isAssigned ? 'theme-text-primary font-semibold' : 'theme-text-muted'}`}>
                             {perm.description || perm.name}
                           </span>
                         </button>
@@ -604,7 +608,7 @@ function TabPorUsuario() {
                                       name={isBusy ? 'autorenew' : effectiveChecked ? 'check_circle' : 'radio_button_unchecked'}
                                       className={`text-lg shrink-0 ${isBusy ? 'animate-spin' : effectiveChecked ? 'text-xtreme-green' : 'text-gray-500'}`}
                                     />
-                                    <span className={`flex-1 min-w-0 text-sm ${effectiveChecked ? 'text-white font-semibold' : 'text-gray-400'}`}>
+                                    <span className={`flex-1 min-w-0 text-sm ${effectiveChecked ? 'theme-text-primary font-semibold' : 'theme-text-muted'}`}>
                                       {perm.description || perm.name}
                                     </span>
                                     {badge && (

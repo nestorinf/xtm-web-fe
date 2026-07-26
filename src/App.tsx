@@ -4,8 +4,8 @@ import { usePlayerStore } from './stores/playerStore'
 import { useLibraryStore } from './stores/libraryStore'
 import { getSessionIdFromToken, getTokenExpiresAtMs, useAuthStore } from './stores/authStore'
 import type { AuthSessionDevice, MenuItem } from './stores/authStore'
-import type { TrackPromotionItem } from './stores/libraryStore'
 import { cacheTracksInBackground } from './audioCache'
+import { cacheTrackComments, getCachedTrackComments } from './offlineStorage'
 import { formatDateDisplay } from './utils/promotionHelpers'
 import { useLocalStore } from './stores/localStore'
 import Home from './views/Home'
@@ -25,15 +25,21 @@ import BillingRatesAdmin from './views/BillingRatesAdmin'
 import BankAccountsAdmin from './views/BankAccountsAdmin'
 import CurrenciesAdmin from './views/CurrenciesAdmin'
 import BanksAdmin from './views/BanksAdmin'
+import PromotionTypesAdmin from './views/PromotionTypesAdmin'
+import PromotionPriceConfigsAdmin from './views/PromotionPriceConfigsAdmin'
+import ReportsAdmin from './views/ReportsAdmin'
 import MembershipPayment from './views/MembershipPayment'
 import MembershipConfigAdmin from './views/MembershipConfigAdmin'
 import MembershipPaymentTypesAdmin from './views/MembershipPaymentTypesAdmin'
 import MembershipReview from './views/MembershipReview'
+import MembershipHistory from './views/MembershipHistory'
+import PlayerDiagnostics from './views/PlayerDiagnostics'
 import CustomLibraryAdmin from './views/CustomLibraryAdmin'
 import CreateUserAdmin from './views/CreateUserAdmin'
 import ChangePasswordSelf from './views/ChangePasswordSelf'
 import PlaylistDetail from './views/PlaylistDetail'
 import Login from './views/Login'
+import Terms from './views/Terms'
 import ChangePassword from './views/ChangePassword'
 import ForgotPassword from './views/ForgotPassword'
 import ResetPassword from './views/ResetPassword'
@@ -61,17 +67,19 @@ const THEMES = [
   { id: 'tokyo-night', label: 'Tokio Night' },
   { id: 'pink-soft', label: 'Pink' },
   { id: 'purple', label: 'Purple' },
-  { id: 'spotify', label: 'Spotify' },
+  { id: 'spotify', label: 'Green' },
 ] as const
+const THEME_PREVIEW: Record<ThemeId, { bgApp: string; bgElevated: string; accent: string; accent2: string; text: string }> = {
+  dark: { bgApp: '#0a0f1a', bgElevated: '#0f1728', accent: '#9efe3c', accent2: '#0000e8', text: '#ffffff' },
+  light: { bgApp: '#edf2fb', bgElevated: '#ffffff', accent: '#63b85b', accent2: '#4d79d8', text: '#172033' },
+  monokai: { bgApp: '#1f1f1c', bgElevated: '#2d2a2e', accent: '#a6e22e', accent2: '#66d9ef', text: '#f8f8f2' },
+  ocean: { bgApp: '#07151e', bgElevated: '#0c2333', accent: '#7fd6c2', accent2: '#73a7ff', text: '#ecf8ff' },
+  'tokyo-night': { bgApp: '#14182a', bgElevated: '#1f2335', accent: '#7aa2f7', accent2: '#bb9af7', text: '#c0caf5' },
+  'pink-soft': { bgApp: '#f9f1f7', bgElevated: '#ffffff', accent: '#e79ac8', accent2: '#b784df', text: '#2f2330' },
+  purple: { bgApp: '#140f1e', bgElevated: '#1e1630', accent: '#c084fc', accent2: '#818cf8', text: '#f6efff' },
+  spotify: { bgApp: '#0a1110', bgElevated: '#121b19', accent: '#1ed760', accent2: '#1db954', text: '#ecfff6' },
+}
 type ThemeId = typeof THEMES[number]['id']
-const normalizeBuildVersion = (value: unknown) =>
-  String(value ?? '')
-    .trim()
-    .replace(/^['"]+|['"]+$/g, '')
-
-const APP_BUILD_VERSION = normalizeBuildVersion(
-  import.meta.env.VITE_APP_BUILD_VERSION || import.meta.env.VITE_APP_VERSION || 'dev'
-)
 const readAuthRefreshIntervalMs = () => {
   const rawMs = Number(import.meta.env.VITE_AUTH_REFRESH_INTERVAL_MS || 0)
   if (Number.isFinite(rawMs) && rawMs > 0) return Math.max(30_000, rawMs)
@@ -176,7 +184,6 @@ export default function App() {
   const hasPermission = useAuthStore(s => s.hasPermission)
   // Booleanos de rol: solo para lógica de presentación (textos, labels). El
   // acceso a rutas/acciones se decide con hasPermission(...), no con estos.
-  const isAdmin = useAuthStore(s => s.isAdmin())
   const isRoot = String(authUser?.role || '') === 'ROOT'
   const isDj = authUser?.role === 'DJ'
   const isInstructor = authUser?.role === 'INSTRUCTOR'
@@ -204,8 +211,6 @@ export default function App() {
   const getPromotionById = useLibraryStore(s => s.getPromotionById)
   const fetchDjSharedPlaylists = useLibraryStore(s => s.fetchDjSharedPlaylists)
   const fetchCurrencies = useLibraryStore(s => s.fetchCurrencies)
-  const releasePromotionPurchase = useLibraryStore(s => s.releasePromotionPurchase)
-  const rejectPromotionPurchase = useLibraryStore(s => s.rejectPromotionPurchase)
   const clearLibrarySession = useLibraryStore(s => s.clearSessionData)
 
   const currentTrack = usePlayerStore(s => s.currentTrack)
@@ -235,6 +240,7 @@ export default function App() {
   const [playerNewPL, setPlayerNewPL] = useState('')
   const [playerToast, setPlayerToast] = useState('')
   const [notifOpen, setNotifOpen] = useState(false)
+  const [navBounceKey, setNavBounceKey] = useState(0)
   const [clearingNotifications, setClearingNotifications] = useState(false)
   const [uploadingAvatar, setUploadingAvatar] = useState(false)
   const avatarFileInputRef = useRef<HTMLInputElement | null>(null)
@@ -244,8 +250,22 @@ export default function App() {
   // apertura de sub-vista empuja una entrada real al historial.
   const settingsOpen = searchParams.get('panel') === 'account'
   const settingsView = (searchParams.get('view') as 'main' | 'themes' | 'mfa' | 'sessions') || 'main'
-  const openSettingsPanel = () => setSearchParams({ panel: 'account' })
-  const openSettingsView = (view: 'themes' | 'mfa' | 'sessions') => setSearchParams({ panel: 'account', view })
+  // Navigate explícito preservando pathname (nunca setSearchParams a secas):
+  // abrir "Perfil" desde una ruta con params (ej. /dj/:id, viendo el detalle
+  // de una promoción) debe quedar en esa MISMA ruta + ?panel=account, no
+  // saltar a /djs.
+  //
+  // Antes de navegar, se avisa a la vista actual (xtm:close-local-layers) para
+  // que cierre sheets/capas locales abiertas (ej. detalle de promoción en
+  // DjProfile) consumiendo su propia entrada de historial primero — si no,
+  // el panel se apila SOBRE esa capa y un solo "atrás" desde el panel cae en
+  // el sheet ya cerrado en vez de volver a la pantalla anterior real.
+  const openSettingsPanel = () => {
+    window.dispatchEvent(new CustomEvent('xtm:close-local-layers'))
+    navigate({ pathname: location.pathname, search: '?panel=account' })
+  }
+  const openSettingsView = (view: 'themes' | 'mfa' | 'sessions') =>
+    navigate({ pathname: location.pathname, search: `?panel=account&view=${view}` })
   const closeSettingsPanel = (options?: { replace?: boolean }) => {
     const next = new URLSearchParams(searchParams)
     next.delete('panel')
@@ -300,13 +320,8 @@ export default function App() {
   const [isCommentsLoading, setIsCommentsLoading] = useState(false)
   const [isSavingComment, setIsSavingComment] = useState(false)
   const [deletingCommentId, setDeletingCommentId] = useState<number | null>(null)
-  const [promotionPreview, setPromotionPreview] = useState<TrackPromotionItem | null>(null)
   const [promotionPreviewLoadingId, setPromotionPreviewLoadingId] = useState<string | null>(null)
-  const [promotionDecisionLoadingId, setPromotionDecisionLoadingId] = useState<string | null>(null)
   const [notificationActionIds, setNotificationActionIds] = useState<Record<string, boolean>>({})
-  const [promotionSwipeOffsetY, setPromotionSwipeOffsetY] = useState(0)
-  const [promotionSwipeDragging, setPromotionSwipeDragging] = useState(false)
-  const [promotionSwipeClosing, setPromotionSwipeClosing] = useState(false)
   const [sessionExpiredOpen, setSessionExpiredOpen] = useState(false)
   const [isOffline, setIsOffline] = useState(() =>
     typeof navigator !== 'undefined' ? !navigator.onLine : false
@@ -314,10 +329,6 @@ export default function App() {
   // True while an offline download is running (emitted by Library) — locks the bottom
   // nav so the user can't switch sections mid-download.
   const [downloadBusy, setDownloadBusy] = useState(false)
-  const [hasVersionUpdate, setHasVersionUpdate] = useState(false)
-  const [availableBuildVersion, setAvailableBuildVersion] = useState<string | null>(null)
-  const [checkingVersion, setCheckingVersion] = useState(false)
-  const [refreshingUpdate, setRefreshingUpdate] = useState(false)
   const [theme, setTheme] = useState<ThemeId>(() => {
     try {
       const saved = localStorage.getItem(THEME_KEY) as ThemeId | null
@@ -329,7 +340,6 @@ export default function App() {
   const notifButtonRef = useRef<HTMLButtonElement | null>(null)
   const notifPanelRef = useRef<HTMLDivElement | null>(null)
   const handledPromotionStateRef = useRef<string | null>(null)
-  const promotionSwipeStartRef = useRef<{ y: number; at: number } | null>(null)
   const playerSwipeStartRef = useRef<{ x: number; y: number; at: number } | null>(null)
   const playerSwipeCloseTimerRef = useRef<number | null>(null)
   const sessionValidationRef = useRef(false)
@@ -407,74 +417,6 @@ export default function App() {
     return result
   }
 
-  const forceRefreshApp = async () => {
-    if (refreshingUpdate) return
-    setRefreshingUpdate(true)
-    setHasVersionUpdate(false)
-    setAvailableBuildVersion(null)
-    const fallbackReload = window.setTimeout(() => {
-      const fallbackUrl = new URL(window.location.href)
-      fallbackUrl.searchParams.set('_xtm_update', String(Date.now()))
-      window.location.replace(fallbackUrl.toString())
-    }, 3000)
-    try {
-      if (typeof window !== 'undefined' && 'caches' in window) {
-        const cacheKeys = await caches.keys()
-        await Promise.all(cacheKeys.map((key) => caches.delete(key)))
-      }
-    } catch {
-      // ignore cache cleanup errors
-    }
-    try {
-      if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
-        const regs = await navigator.serviceWorker.getRegistrations()
-        await Promise.all(
-          regs.map(async (reg) => {
-            try {
-              await reg.update()
-            } catch {
-              // ignore update errors
-            }
-            try {
-              await reg.unregister()
-            } catch {
-              // ignore unregister errors
-            }
-          })
-        )
-      }
-    } catch {
-      // ignore sw update errors
-    }
-    window.clearTimeout(fallbackReload)
-    const nextUrl = new URL(window.location.href)
-    nextUrl.searchParams.set('_xtm_update', String(Date.now()))
-    window.location.replace(nextUrl.toString())
-  }
-
-  const cleanupUpdateQueryParam = () => {
-    if (typeof window === 'undefined') return
-    const current = new URL(window.location.href)
-    if (!current.searchParams.has('_xtm_update')) return
-    current.searchParams.delete('_xtm_update')
-    const nextSearch = current.searchParams.toString()
-    const cleanedUrl = `${current.pathname}${nextSearch ? `?${nextSearch}` : ''}${current.hash}`
-    window.history.replaceState({}, '', cleanedUrl)
-  }
-
-  const applyVersionAvailability = (buildVersion: string) => {
-    const required = normalizeBuildVersion(buildVersion)
-    if (!required) return
-    if (required === APP_BUILD_VERSION) {
-      setHasVersionUpdate(false)
-      setAvailableBuildVersion(null)
-      return
-    }
-    setHasVersionUpdate(true)
-    setAvailableBuildVersion(required)
-  }
-
-  const canBuyPromotions = authUser?.role === 'INSTRUCTOR'
 
   const handleAvatarPick = async (file: File | null) => {
     if (!file || !canEditProfile) return
@@ -652,11 +594,6 @@ export default function App() {
 
   const isTrackMatchId = (track: { id?: string; trackId?: string } | null | undefined, trackId: string) =>
     !!track && (track.id === trackId || track.trackId === trackId)
-
-  // Fetch base data after auth state is fully hydrated (page refresh safe).
-  useEffect(() => {
-    cleanupUpdateQueryParam()
-  }, [])
 
   useEffect(() => {
     if (isAuthenticated) sessionExpiredLogoutRef.current = false
@@ -947,38 +884,6 @@ export default function App() {
     }
   }, [isAuthenticated])
 
-  // App-version check: once per session (+ after an update refresh). NOT keyed on
-  // authToken so the silent session refresh doesn't re-fire this background request.
-  useEffect(() => {
-    if (!hasHydrated || !isAuthenticated || !useAuthStore.getState().token) return
-    if (checkingVersion) return
-    if (refreshingUpdate) return
-    setCheckingVersion(true)
-    void fetch(getApiUrl(`/auth/app-version?buildVersion=${encodeURIComponent(APP_BUILD_VERSION)}`), {
-      headers: useAuthStore.getState().getHeaders(),
-    })
-      .then(async (res) => {
-        const json = await res.json().catch(() => null)
-        if (!res.ok || !json) return
-        const buildVersion = normalizeBuildVersion(json?.appVersion?.buildVersion || '')
-        applyVersionAvailability(buildVersion)
-      })
-      .catch(() => null)
-      .finally(() => setCheckingVersion(false))
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hasHydrated, isAuthenticated, refreshingUpdate])
-
-  useEffect(() => {
-    if (!notifications.length) return
-    const relevant = [...notifications]
-      .reverse()
-      .find((item) => String(item?.payload?.action || '') === 'app:version:published')
-    if (!relevant) return
-    const buildVersion = normalizeBuildVersion(relevant.payload?.buildVersion || '')
-    if (!buildVersion) return
-    applyVersionAvailability(buildVersion)
-  }, [notifications])
-
   useEffect(() => {
     if (!isAuthenticated || !currentTrack) return
     const kind = String(currentTrack.id || '').startsWith('playlist_') ? 'playlist' : 'track'
@@ -1192,8 +1097,6 @@ export default function App() {
     stopAndClose()
     clearLibrarySession()
     clearLocalUserData()
-    setHasVersionUpdate(false)
-    setAvailableBuildVersion(null)
     try {
       localStorage.removeItem('xtreme-auth')
       localStorage.removeItem('xtreme-local-storage')
@@ -1312,6 +1215,12 @@ export default function App() {
 
   const loadTrackComments = async (trackId: string) => {
     if (!trackId || !isAuthenticated) return
+    // Offline: no tiene sentido intentar la red — se muestra directo el último
+    // resultado exitoso cacheado localmente para esa canción (si existe).
+    if (isOffline) {
+      setTrackComments(getCachedTrackComments(trackId))
+      return
+    }
     setIsCommentsLoading(true)
     try {
       const res = await fetch(getApiUrl(`/library/track-comments/${encodeURIComponent(trackId)}`), {
@@ -1319,10 +1228,12 @@ export default function App() {
       })
       const json = await res.json().catch(() => null)
       if (!res.ok) throw new Error(json?.error || 'No se pudieron cargar los comentarios')
-      setTrackComments(Array.isArray(json?.data) ? json.data : [])
+      const comments = Array.isArray(json?.data) ? json.data : []
+      setTrackComments(comments)
+      cacheTrackComments(trackId, comments)
     } catch (error) {
       console.error('[track-comments] load failed', error)
-      setTrackComments([])
+      setTrackComments(getCachedTrackComments(trackId))
     } finally {
       setIsCommentsLoading(false)
     }
@@ -1442,20 +1353,6 @@ export default function App() {
     })()
   }
 
-  // Dueño, admin, root o master: gestionan la promoción (aprobar/rechazar
-  // compras), así que van al Centro de Promociones en vez de a la carpeta.
-  const isPromotionManager = (promotion: TrackPromotionItem) =>
-    authUser?.role === 'ADMINISTRADOR' ||
-    authUser?.role === 'ROOT' ||
-    String(promotion.djUser?.id || '') === String(authUser?.id || '') ||
-    hasPermission('dj_master_access')
-
-  // Un comprador solo tiene una carpeta real que abrir si la promoción es
-  // pública (se entrega gratis a todos) o si su compra ya fue liberada —
-  // mientras esté pendiente o fue rechazada no tiene acceso a esa carpeta.
-  const hasPromotionPlaybackAccess = (promotion: TrackPromotionItem) =>
-    !!promotion.isPublic || promotion.purchase?.status === 'RELEASED'
-
   const openPromotionFromNotification = async (notification: any) => {
     const promotionId = String(notification?.payload?.promotionId || '').trim()
     const notificationId = String(notification?.id || '').trim() || 'promotion-open'
@@ -1468,30 +1365,21 @@ export default function App() {
       void markNotificationRead(notificationId).catch(() => null)
       setNotifOpen(false)
 
-      if (isPromotionManager(promotion)) {
+      // Admin/Root, y un DJ dueño (o con dj_master_access): pantalla de gestión
+      // (Centro de Promociones — Pendientes/Vendidas/Rechazadas, Liberar/
+      // Rechazar), mismo criterio que openPromotion en DjProfile.tsx. El resto
+      // (instructor, o DJ comprando la promoción de otro DJ) va al perfil del
+      // DJ dueño, directo al detalle de ESA promoción (vista de comprador,
+      // con botón Comprar si aplica).
+      const isManagementViewer =
+        authUser?.role === 'ADMINISTRADOR' ||
+        authUser?.role === 'ROOT' ||
+        (isDj && (String(promotion.djUser.id) === String(authUser?.id || '') || hasPermission('dj_master_access')))
+      if (isManagementViewer) {
         navigate(`/dj/promotions/${promotion.id}`)
-        return
+      } else {
+        navigate(`/dj/${promotion.djUser.id}`, { state: { openPromotionId: promotion.id } })
       }
-
-      // Comprador con acceso real (pública o compra liberada): ir directo a la
-      // carpeta para ver/reproducir las pistas — misma UX que "Notificar a
-      // todos". Refresca "Pistas de DJ" primero para que la carpeta recién
-      // entregada esté presente.
-      if (hasPromotionPlaybackAccess(promotion)) {
-        const carpetaId =
-          promotion.track?.djSoldPlaylistId ||
-          promotion.tracks?.find((t) => t.djSoldPlaylistId)?.djSoldPlaylistId ||
-          ''
-        if (carpetaId) {
-          await useLibraryStore.getState().fetchDjSharedPlaylists().catch(() => null)
-          navigate('/library', { state: { openDjPlaylistId: String(carpetaId) } })
-          return
-        }
-      }
-      // Sin acceso todavía (compra pendiente/rechazada) o sin carpeta referenciada
-      // (promoción legacy): vista previa de solo lectura.
-      setPromotionPreview(promotion)
-      void useLibraryStore.getState().fetchDjSharedPlaylists().catch(() => null)
     } catch (error: any) {
       showPlayerToast(error?.message || 'No se pudo abrir la promoción')
     } finally {
@@ -1499,11 +1387,17 @@ export default function App() {
     }
   }
 
+  // Deep-link genérico por openPromotionId en location.state (ej. push
+  // notification nativa abriendo la web): mismo destino que el clic "Ver" en
+  // notificaciones — perfil del DJ, pantalla de detalle de esa promoción,
+  // para todos los roles. DjProfile.tsx es quien realmente abre el detalle;
+  // acá solo se redirige una vez por navegación para no hacer un loop.
   useEffect(() => {
     if (!isAuthenticated) return
-    const state = (location.state || {}) as { openPromotionId?: string; readOnly?: boolean; hidePlayback?: boolean }
+    const state = (location.state || {}) as { openPromotionId?: string }
     const promotionId = String(state.openPromotionId || '').trim()
     if (!promotionId) return
+    if (/^\/dj\/[^/]+$/.test(location.pathname)) return
     const stateKey = `${location.key}:${promotionId}`
     if (handledPromotionStateRef.current === stateKey) return
     handledPromotionStateRef.current = stateKey
@@ -1515,34 +1409,15 @@ export default function App() {
           const promotion = await getPromotionById(promotionId)
           if (!promotion) throw new Error('No se pudo cargar la promoción')
           if (cancelled) return
-
-          if (isPromotionManager(promotion)) {
-            navigate(`/dj/promotions/${promotion.id}`, { replace: !!state.readOnly })
-            return
+          const isManagementViewer =
+            authUser?.role === 'ADMINISTRADOR' ||
+            authUser?.role === 'ROOT' ||
+            (isDj && (String(promotion.djUser.id) === String(authUser?.id || '') || hasPermission('dj_master_access')))
+          if (isManagementViewer) {
+            navigate(`/dj/promotions/${promotion.id}`, { replace: true })
+          } else {
+            navigate(`/dj/${promotion.djUser.id}`, { state: { openPromotionId: promotion.id }, replace: true })
           }
-
-          // Go straight to the promoted carpeta (same as the notification "Ver"),
-          // only when there's real access (público o compra liberada).
-          if (hasPromotionPlaybackAccess(promotion)) {
-            const carpetaId =
-              promotion.track?.djSoldPlaylistId ||
-              promotion.tracks?.find((t) => t.djSoldPlaylistId)?.djSoldPlaylistId ||
-              ''
-            if (carpetaId) {
-              await useLibraryStore.getState().fetchDjSharedPlaylists().catch(() => null)
-              if (cancelled) return
-              // Replace (not push) when read-only: this whole effect run already
-              // consumed the pushed "/library" entry from DjProfile's navigate — add
-              // another and a single back-tap would land on a blank library instead
-              // of the DJ profile.
-              navigate('/library', {
-                state: { openDjPlaylistId: String(carpetaId), readOnly: !!state.readOnly, hidePlayback: !!state.hidePlayback },
-                replace: !!state.readOnly,
-              })
-              return
-            }
-          }
-          setPromotionPreview(promotion)
         } catch (error: any) {
           if (cancelled) return
           showPlayerToast(error?.message || 'No se pudo abrir la promoción')
@@ -1554,7 +1429,7 @@ export default function App() {
     return () => {
       cancelled = true
     }
-  }, [isAuthenticated, location.key, location.state, getPromotionById])
+  }, [isAuthenticated, location.key, location.state, location.pathname, getPromotionById])
 
   const closePromotionNotification = async (notification: any) => {
     const notificationId = String(notification?.id || '')
@@ -1562,88 +1437,6 @@ export default function App() {
     void markNotificationRead(notificationId).catch(() => null)
   }
 
-  const closePromotionPreviewWithSwipe = () => {
-    setPromotionSwipeClosing(true)
-    setPromotionSwipeDragging(false)
-    setPromotionSwipeOffsetY(160)
-    window.setTimeout(() => {
-      setPromotionPreview(null)
-      setPromotionSwipeClosing(false)
-      setPromotionSwipeOffsetY(0)
-      promotionSwipeStartRef.current = null
-    }, 180)
-  }
-
-  const resetPromotionSwipe = () => {
-    setPromotionSwipeDragging(false)
-    setPromotionSwipeOffsetY(0)
-    promotionSwipeStartRef.current = null
-  }
-
-  const handlePromotionTouchStart = (event: TouchEvent<HTMLDivElement>) => {
-    if (!promotionPreview) return
-    const touch = event.touches[0]
-    if (!touch) return
-    promotionSwipeStartRef.current = { y: touch.clientY, at: Date.now() }
-    setPromotionSwipeDragging(true)
-  }
-
-  const handlePromotionTouchMove = (event: TouchEvent<HTMLDivElement>) => {
-    const start = promotionSwipeStartRef.current
-    if (!start || !promotionSwipeDragging) return
-    const touch = event.touches[0]
-    if (!touch) return
-    const deltaY = touch.clientY - start.y
-    if (deltaY <= 0) {
-      setPromotionSwipeOffsetY(0)
-      return
-    }
-    setPromotionSwipeOffsetY(Math.min(deltaY, 220))
-  }
-
-  const handlePromotionTouchEnd = () => {
-    const start = promotionSwipeStartRef.current
-    if (!start) return
-    const elapsed = Math.max(1, Date.now() - start.at)
-    const velocity = promotionSwipeOffsetY / elapsed
-    const shouldClose = promotionSwipeOffsetY > 96 || velocity > 0.75
-    if (shouldClose) {
-      closePromotionPreviewWithSwipe()
-      return
-    }
-    resetPromotionSwipe()
-  }
-
-  const handlePromotionDecision = async (notification: any, action: 'release' | 'reject') => {
-    const purchaseId = String(notification?.payload?.purchaseId || '').trim()
-    const notificationId = String(notification?.id || '').trim()
-    if (!purchaseId) return
-    setNotifOpen(false)
-    dismissNotificationLocal(notificationId)
-    setNotificationActionBusy(notificationId, true)
-    setPromotionDecisionLoadingId(`${action}:${notificationId || purchaseId}`)
-    if (action === 'release') showPlayerToast('Liberando pista...')
-    else showPlayerToast('Rechazando compra...')
-
-    void (async () => {
-      try {
-        if (action === 'release') {
-          await releasePromotionPurchase(purchaseId)
-          showPlayerToast('Pista liberada')
-        } else {
-          await rejectPromotionPurchase(purchaseId)
-          showPlayerToast('Compra rechazada')
-        }
-        await markNotificationRead(notificationId)
-      } catch (error: any) {
-        showPlayerToast(error?.message || 'No se pudo procesar la solicitud')
-        await fetchNotifications().catch(() => null)
-      } finally {
-        setPromotionDecisionLoadingId(null)
-        setNotificationActionBusy(notificationId, false)
-      }
-    })()
-  }
 
   const handleNotificationOpen = async (notification: any) => {
     const notificationId = String(notification?.id || '')
@@ -1750,7 +1543,7 @@ export default function App() {
       {!isAuthPage && isAuthenticated && (
         <header className="fixed top-0 left-0 right-0 z-40 px-4 py-3 flex items-center justify-between liquid-glass border-b border-white/5">
           <div className="flex items-center space-x-2">
-            <div className="font-black text-2xl tracking-tighter text-xtreme-green">XTM</div>
+            <img src="/logo-transparent.png" alt="XTM" className="w-9 h-9 object-contain" />
           </div>
           {isOffline && (
             <div className="absolute left-1/2 -translate-x-1/2 text-[12px] font-semibold text-orange-400 pointer-events-none">
@@ -1758,18 +1551,6 @@ export default function App() {
             </div>
           )}
           <div className="flex items-center space-x-3 text-xl relative">
-            {hasVersionUpdate && (
-              <button
-                className="theme-text-secondary hover:text-xtreme-green transition-all duration-200 ease-out active:scale-95"
-                onClick={() => void forceRefreshApp()}
-                title={availableBuildVersion ? `Actualizar a versión ${availableBuildVersion}` : 'Actualizar app'}
-              >
-                <div className="relative">
-                  <Icon name={refreshingUpdate ? 'autorenew' : 'system_update_alt'} className={refreshingUpdate ? 'animate-spin' : ''} />
-                  <span className="absolute -top-1.5 -right-1.5 w-2.5 h-2.5 rounded-full bg-red-500" />
-                </div>
-              </button>
-            )}
             {canViewPeople && (
               <button
                 disabled={downloadBusy}
@@ -1813,6 +1594,10 @@ export default function App() {
                   ? <Navigate to={mustChangePassword ? '/change-password' : '/'} replace />
                   : <Login />
               }
+            />
+            <Route
+              path="/terms"
+              element={isAuthenticated ? <Navigate to="/" replace /> : <Terms />}
             />
             <Route path="/register" element={<Navigate to="/login" replace />} />
             <Route
@@ -2003,6 +1788,36 @@ export default function App() {
               }
             />
             <Route
+              path="/admin/promotion-types"
+              element={
+                <RequireAuth>
+                  {mustChangePassword
+                    ? <Navigate to="/change-password" replace />
+                    : (hasPermission('gen_promotion_type_list') ? <PromotionTypesAdmin /> : <Navigate to="/" replace />)}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/admin/promotion-price-configs"
+              element={
+                <RequireAuth>
+                  {mustChangePassword
+                    ? <Navigate to="/change-password" replace />
+                    : (hasPermission('gen_promotion_type_list') ? <PromotionPriceConfigsAdmin /> : <Navigate to="/" replace />)}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/admin/reports"
+              element={
+                <RequireAuth>
+                  {mustChangePassword
+                    ? <Navigate to="/change-password" replace />
+                    : (hasPermission('gen_reports') ? <ReportsAdmin /> : <Navigate to="/" replace />)}
+                </RequireAuth>
+              }
+            />
+            <Route
               path="/membership"
               element={
                 <RequireAuth>
@@ -2043,12 +1858,34 @@ export default function App() {
               }
             />
             <Route
+              path="/admin/membership/history"
+              element={
+                <RequireAuth>
+                  {mustChangePassword
+                    ? <Navigate to="/change-password" replace />
+                    : (hasPermission('gen_validate_payment_membership') ? <MembershipHistory /> : <Navigate to="/" replace />)}
+                </RequireAuth>
+              }
+            />
+            {/* Diagnóstico de cortes de audio del player. Sin permiso extra: hay que
+                poder abrirla en el propio teléfono justo después de la corrida. */}
+            <Route
+              path="/debug/player"
+              element={
+                <RequireAuth>
+                  {mustChangePassword ? <Navigate to="/change-password" replace /> : <PlayerDiagnostics />}
+                </RequireAuth>
+              }
+            />
+            <Route
               path="/dj/promotions"
               element={
                 <RequireAuth>
                   {mustChangePassword
                     ? <Navigate to="/change-password" replace />
-                    : (hasPermission('dj_promotion_view') ? <DjPromotions /> : <Navigate to="/" replace />)}
+                    // Centro de Promociones (gestión): un INSTRUCTOR nunca gestiona
+                    // promociones, solo las compra desde el perfil del DJ.
+                    : (authUser?.role !== 'INSTRUCTOR' && hasPermission('dj_promotion_view') ? <DjPromotions /> : <Navigate to="/" replace />)}
                 </RequireAuth>
               }
             />
@@ -2058,7 +1895,7 @@ export default function App() {
                 <RequireAuth>
                   {mustChangePassword
                     ? <Navigate to="/change-password" replace />
-                    : (hasPermission('dj_promotion_view') ? <DjPromotions /> : <Navigate to="/" replace />)}
+                    : (authUser?.role !== 'INSTRUCTOR' && hasPermission('dj_promotion_view') ? <DjPromotions /> : <Navigate to="/" replace />)}
                 </RequireAuth>
               }
             />
@@ -2105,7 +1942,7 @@ export default function App() {
       {!isAuthPage && isAuthenticated && currentTrack && !isExpanded && (
         <div
           className="fixed left-0 right-0 z-[50] px-3 fade-in-up"
-          style={{ bottom: 'calc(max(env(safe-area-inset-bottom), 8px) + 65px)' }}
+          style={{ bottom: 'calc(max(env(safe-area-inset-bottom), 8px) + 75px)' }}
           onClick={() => setExpanded(true)}>
           <div className="rounded-2xl flex items-center p-2.5 relative overflow-hidden player-surface">
             {isRenderedClipTrack ? (
@@ -2158,7 +1995,7 @@ export default function App() {
       {/* Full-Screen Player */}
       {isExpanded && currentTrack && (
         <div
-          className="fixed inset-0 z-[3000] flex flex-col text-white overflow-hidden"
+          className="fixed inset-0 z-[56] flex flex-col text-white overflow-hidden"
           onTouchStart={handlePlayerTouchStart}
           onTouchMove={handlePlayerTouchMove}
           onTouchEnd={handlePlayerTouchEnd}
@@ -2237,7 +2074,7 @@ export default function App() {
                 <p className="text-gray-400 text-base truncate">{isRenderedClipTrack ? renderedClipDurationLabel : currentTrack.channel}</p>
               </div>
               {!isRenderedClipTrack && (
-                <div className="flex items-center gap-3 mb-1">
+                <div className="flex items-center gap-2 mb-1">
                   <button
                     onClick={toggleCommentsPanel}
                     className={`text-3xl transition-colors ${playerCommentsOpen ? 'text-xtreme-blue' : 'text-gray-500'}`}
@@ -2270,18 +2107,16 @@ export default function App() {
               </div>
             </div>
 
-            <div className="flex items-center justify-between">
-              <button className="w-11 h-11 rounded-full player-control text-gray-300 text-2xl hover:text-white transition-colors flex items-center justify-center"><Icon name="shuffle" /></button>
+            <div className="flex items-center justify-center gap-4">
               <button onClick={prev} className="w-12 h-12 rounded-full player-control text-4xl active:opacity-50 transition-opacity flex items-center justify-center"><Icon name="skip_previous" /></button>
               <button onClick={togglePlay}
-                className="w-16 h-16 rounded-full flex items-center justify-center shadow-[0_0_30px_rgba(100,132,255,0.4),inset_0_1px_0_rgba(255,255,255,0.25)] hover:scale-105 active:scale-95 transition-transform bg-gradient-to-br from-xtreme-blue to-[#6f8fff]">
+                className="w-16 h-16 rounded-full flex items-center justify-center shadow-[0_0_30px_rgba(0,0,232,0.4),inset_0_1px_0_rgba(255,255,255,0.25)] hover:scale-105 active:scale-95 transition-transform bg-gradient-to-br from-xtreme-blue to-[#3d3dff]">
                 <Icon
                   name={isBuffering ? 'autorenew' : (isPlaying ? 'pause' : 'play_arrow')}
                   className={`text-white ${isBuffering ? 'text-3xl animate-spin' : 'text-4xl'}`}
                 />
               </button>
               <button onClick={next} className="w-12 h-12 rounded-full player-control text-4xl active:opacity-50 transition-opacity flex items-center justify-center"><Icon name="skip_next" /></button>
-              <button className="w-11 h-11 rounded-full player-control text-gray-300 text-2xl hover:text-white transition-colors flex items-center justify-center"><Icon name="repeat" /></button>
             </div>
             <div className="mt-3 h-[2px] w-full rounded-full overflow-hidden bg-transparent">
               {isBuffering && (
@@ -2326,9 +2161,9 @@ export default function App() {
                     <div
                       key={item.id}
                       className={`rounded-xl bg-black/20 p-2.5 transition-all duration-1000 ${isCommentTimeActive(item.comment, progress) &&
-                          extractTimeRefsFromComment(item.comment).some((sec) => currentTrackDurationSec > 0 && sec <= currentTrackDurationSec)
-                          ? 'border border-emerald-400/70 shadow-[0_0_14px_rgba(16,185,129,0.24)]'
-                          : 'border border-white/10'
+                        extractTimeRefsFromComment(item.comment).some((sec) => currentTrackDurationSec > 0 && sec <= currentTrackDurationSec)
+                        ? 'border border-emerald-400/70 shadow-[0_0_14px_rgba(16,185,129,0.24)]'
+                        : 'border border-white/10'
                         }`}
                     >
                       <p className="text-sm text-white whitespace-pre-wrap break-words">{item.comment}</p>
@@ -2466,7 +2301,7 @@ export default function App() {
                       </button>
                     </div>
                   )}
-                  {n.payload?.promotionId && n.payload?.action !== 'promotion:purchased' && (
+                  {n.payload?.promotionId && (
                     <div className="flex items-center gap-2 mt-3">
                       <button
                         onClick={(e) => {
@@ -2488,134 +2323,9 @@ export default function App() {
                       </button>
                     </div>
                   )}
-                  {n.payload?.action === 'promotion:purchased' && n.payload?.purchaseId && (
-                    <div className="flex items-center gap-2 mt-3">
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          void handlePromotionDecision(n, 'release')
-                        }}
-                        className="btn-base btn-primary px-3 py-1.5 rounded-lg text-xs font-bold inline-flex items-center gap-1 disabled:opacity-60"
-                        disabled={promotionDecisionLoadingId === `release:${String(n.id)}` || promotionDecisionLoadingId === `reject:${String(n.id)}`}
-                      >
-                        <Icon name="lock_open" className="text-[14px]" />
-                        <span>{promotionDecisionLoadingId === `release:${String(n.id)}` ? 'Liberando...' : 'Liberar'}</span>
-                      </button>
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          void handlePromotionDecision(n, 'reject')
-                        }}
-                        className="px-3 py-1.5 rounded-lg bg-[#2a2a2f] text-gray-200 text-xs font-bold disabled:opacity-60"
-                        disabled={promotionDecisionLoadingId === `release:${String(n.id)}` || promotionDecisionLoadingId === `reject:${String(n.id)}`}
-                      >
-                        {promotionDecisionLoadingId === `reject:${String(n.id)}` ? 'Rechazando...' : 'Rechazar'}
-                      </button>
-                    </div>
-                  )}
                 </div>
               ))
             )}
-          </div>
-        </div>
-      )}
-
-      {promotionPreview && (
-        <div className="fixed inset-0 z-[58] flex flex-col justify-end">
-          <div
-            className="absolute inset-0 bg-black/65"
-            onClick={() => {
-              resetPromotionSwipe()
-              setPromotionPreview(null)
-            }}
-          />
-          <div
-            className={`relative w-full mb-0 rounded-t-[26px] liquid-glass-strong border border-white/10 overflow-hidden ${promotionSwipeClosing ? '' : 'promotion-sheet-in'}`}
-            style={{
-              transform: `translateY(${promotionSwipeOffsetY}px)`,
-              transition: promotionSwipeDragging ? 'none' : 'transform 180ms ease-out',
-              willChange: 'transform',
-            }}
-            onTouchStart={handlePromotionTouchStart}
-            onTouchMove={handlePromotionTouchMove}
-            onTouchEnd={handlePromotionTouchEnd}
-            onTouchCancel={handlePromotionTouchEnd}
-          >
-            <div className="p-4 border-b border-white/10 flex items-center justify-between">
-              <button
-                className="w-11 h-11 rounded-full theme-soft flex items-center justify-center"
-                onClick={() => closePromotionPreviewWithSwipe()}
-              >
-                <Icon name="arrow_back" className="text-[24px]" />
-              </button>
-              <button
-                className="w-11 h-11 rounded-full theme-soft flex items-center justify-center"
-                onClick={() => closePromotionPreviewWithSwipe()}
-              >
-                <Icon name="close" className="text-[22px]" />
-              </button>
-            </div>
-            <div className="p-5 pb-[calc(max(env(safe-area-inset-bottom),8px)+90px)] max-h-[calc(100dvh-120px)] overflow-y-auto no-scrollbar">
-              <div className="rounded-2xl theme-surface border border-white/10 overflow-hidden">
-                {promotionPreview.coverUrl ? (
-                  <div className="w-full h-44 theme-soft flex items-center justify-center">
-                    <img src={promotionPreview.coverUrl} alt={promotionPreview.title} className="w-full h-full object-contain" />
-                  </div>
-                ) : (
-                  <div className="w-full h-44 flex items-center justify-center theme-soft">
-                    <Icon name="campaign" className="text-xtreme-green text-[56px]" />
-                  </div>
-                )}
-                <div className="p-4">
-                  <p className="text-xs uppercase tracking-widest text-gray-400 mb-2">Nueva Pista promocial</p>
-                  <h3 className="text-2xl font-black leading-tight">{promotionPreview.title}</h3>
-                  <p className="mt-2 text-sm text-gray-300">
-                    DJ: {promotionPreview.djUser.name} {promotionPreview.djUser.lastName}
-                    {promotionPreview.djUser.username ? ` · @${promotionPreview.djUser.username}` : ''}
-                  </p>
-                  <p className="mt-1 text-xs text-gray-400">
-                    Lanzamiento: {formatDateDisplay(promotionPreview.releaseDate)}
-                    {promotionPreview.endDate ? ` · Finaliza: ${formatDateDisplay(promotionPreview.endDate)}` : ''}
-                  </p>
-                  <div className="mt-4 rounded-xl theme-soft border border-white/10 p-3">
-                    <p className="text-xs text-gray-400 uppercase tracking-wider mb-1">Pistas promocionadas</p>
-                    <div className="space-y-2">
-                      {(promotionPreview.tracks && promotionPreview.tracks.length ? promotionPreview.tracks : [promotionPreview.track]).map((track, index) => (
-                        <div key={`${track.id || 'track'}_${index}`} className="flex items-center gap-3">
-                          <div className="w-11 h-11 rounded-lg theme-soft flex items-center justify-center overflow-hidden">
-                            {track.thumbnail ? (
-                              <img src={track.thumbnail} alt={track.title} className="w-full h-full object-cover" />
-                            ) : (
-                              <Icon name="music_note" className="text-xtreme-green" />
-                            )}
-                          </div>
-                          <div className="min-w-0">
-                            <p className="font-semibold truncate">{track.title}</p>
-                            <p className="text-xs text-gray-400 truncate">{track.durationRaw || '0:00'} · Solo lectura</p>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-
-                  {canBuyPromotions && promotionPreview.purchase?.status === 'RELEASED' && (
-                    <div className="mt-4">
-                      <p className="text-sm font-semibold text-xtreme-green">Disponible en Pistas de DJ.</p>
-                    </div>
-                  )}
-                  {canBuyPromotions && promotionPreview.purchase?.status === 'PENDING' && (
-                    <div className="mt-4">
-                      <p className="text-sm font-semibold text-amber-300">Tu compra está pendiente de aprobación del DJ.</p>
-                    </div>
-                  )}
-                  {canBuyPromotions && promotionPreview.purchase?.status === 'REJECTED' && (
-                    <div className="mt-4">
-                      <p className="text-sm font-semibold text-red-300">El DJ no aprobó esta compra.</p>
-                    </div>
-                  )}
-                </div>
-              </div>
-            </div>
           </div>
         </div>
       )}
@@ -2672,75 +2382,102 @@ export default function App() {
               </div>
 
               <div className="px-3 space-y-5">
-              {([
-                {
-                  title: 'Cuenta',
-                  items: [
-                    { key: 'profile', visible: true, icon: 'person', label: 'Editar perfil', onClick: () => openProfileEditor() },
-                    { key: 'theme', visible: canChangeTheme, icon: 'palette', label: 'Cambiar tema', onClick: () => openSettingsView('themes') },
-                    { key: 'mfa', visible: hasPermission('user_mfa'), icon: 'shield', label: 'Seguridad MFA', onClick: () => void openMfaSettings() },
-                    { key: 'sessions', visible: hasPermission('user_manage_sessions'), icon: 'devices', label: 'Sesiones activas', onClick: () => void openSessionsSettings() },
-                  ],
-                },
-                {
-                  title: 'XTM',
-                  items: [
-                    { key: 'library', visible: canCustomLibrary, icon: 'label', label: 'Biblioteca Personalizada', onClick: () => navigate('/library/categories') },
-                    { key: 'membership', visible: !isAdmin && hasPermission('user_membership'), icon: 'workspace_premium', label: 'Membresía', onClick: () => navigate('/membership') },
-                    { key: 'dj-promotions', visible: hasPermission('dj_promotion_view'), icon: 'campaign', label: 'Promociones DJ', onClick: () => navigate('/dj/promotions') },
-                  ],
-                },
-                {
-                  title: 'Administración',
-                  items: [
-                    { key: 'users', visible: hasPermission('gen_users_list'), icon: 'groups', label: 'Usuarios', onClick: () => navigate('/admin/users') },
-                    { key: 'permissions', visible: hasPermission('gen_permissions_admin'), icon: 'key', label: 'Permisos', onClick: () => navigate('/admin/permissions') },
-                    { key: 'membership-requests', visible: hasPermission('gen_validate_payment_membership'), icon: 'fact_check', label: 'Revisión de membresía', onClick: () => navigate('/admin/membership/requests') },
-                    { key: 'membership-config', visible: hasPermission('gen_validate_payment_membership'), icon: 'workspace_premium', label: 'Configuración de membresía', onClick: () => navigate('/admin/membership/config') },
-                    { key: 'membership-payment-types', visible: hasPermission('gen_validate_payment_membership'), icon: 'payment', label: 'Tipos de pago (membresía)', onClick: () => navigate('/admin/membership/payment-types') },
-                    { key: 'billing-rates', visible: hasPermission('gen_billing_rate_list'), icon: 'currency_exchange', label: 'Tasas de cambio', onClick: () => navigate('/admin/billing-rates') },
-                    { key: 'bank-accounts', visible: hasPermission('gen_bank_account_list'), icon: 'account_balance', label: 'Cuentas bancarias', onClick: () => navigate('/admin/bank-accounts') },
-                    { key: 'currencies', visible: hasPermission('gen_currency_list'), icon: 'payments', label: 'Monedas', onClick: () => navigate('/admin/currencies') },
-                    { key: 'banks', visible: hasPermission('gen_bank_list'), icon: 'account_balance_wallet', label: 'Bancos', onClick: () => navigate('/admin/banks') },
-                    { key: 'app-versions', visible: hasPermission('gen_app_versions_view'), icon: 'new_releases', label: 'Versiones App', onClick: () => navigate('/admin/app-versions') },
-                  ],
-                },
-              ] as { title: string; items: { key: string; visible: boolean; icon: string; label: string; onClick: () => void }[] }[]).map((section) => {
-                const visibleItems = section.items.filter((item) => item.visible)
-                if (visibleItems.length === 0) return null
-                return (
-                  <div key={section.title}>
-                    <h3 className="text-xs font-bold uppercase tracking-wider theme-text-secondary mb-2 px-1">{section.title}</h3>
-                    <div className="theme-surface border border-white/10 rounded-2xl divide-y divide-white/10 overflow-hidden">
-                      {visibleItems.map((item) => (
-                        <button
-                          key={item.key}
-                          onClick={item.onClick}
-                          className="w-full flex items-center gap-3 px-4 py-3 text-left transition-colors duration-150 ease-out active:scale-[0.99] hover:bg-white/5"
-                        >
-                          <span className="w-9 h-9 rounded-xl theme-soft flex items-center justify-center shrink-0">
-                            <Icon name={item.icon} className="text-lg theme-text-secondary" />
-                          </span>
-                          <span className="flex-1 text-sm font-semibold">{item.label}</span>
-                          <Icon name="chevron_right" className="text-lg theme-text-secondary shrink-0" />
-                        </button>
-                      ))}
+                {([
+                  {
+                    title: 'Cuenta',
+                    items: [
+                      { key: 'profile', visible: true, icon: 'person', label: 'Editar perfil', onClick: () => openProfileEditor() },
+                      { key: 'theme', visible: canChangeTheme, icon: 'palette', label: 'Cambiar tema', onClick: () => openSettingsView('themes') },
+                      { key: 'mfa', visible: hasPermission('user_mfa'), icon: 'shield', label: 'Seguridad MFA', onClick: () => void openMfaSettings() },
+                      { key: 'sessions', visible: hasPermission('user_manage_sessions'), icon: 'devices', label: 'Sesiones activas', onClick: () => void openSessionsSettings() },
+                    ],
+                  },
+                  {
+                    title: 'XTM',
+                    items: [
+                      { key: 'library', visible: canCustomLibrary, icon: 'label', label: 'Biblioteca Personalizada', onClick: () => navigate('/library/categories') },
+                      { key: 'membership', visible: !isRoot && hasPermission('user_membership'), icon: 'workspace_premium', label: 'Membresía', onClick: () => navigate('/membership') },
+                      // "Promociones DJ" es el Centro de Promociones (gestión: editar,
+                      // liberar/rechazar) — un INSTRUCTOR nunca gestiona promociones,
+                      // solo las compra desde el perfil del DJ, así que no debe verlo
+                      // acá aunque dj_promotion_view (permiso también usado para ver
+                      // carpetas públicas) esté activo en su rol.
+                      { key: 'dj-promotions', visible: authUser?.role !== 'INSTRUCTOR' && hasPermission('dj_promotion_view'), icon: 'campaign', label: 'Promociones DJ', onClick: () => navigate('/dj/promotions') },
+                    ],
+                  },
+                  {
+                    title: 'Promociones',
+                    items: [
+                      { key: 'promotion-types', visible: hasPermission('gen_promotion_type_list'), icon: 'sell', label: 'Tipo de Promoción', onClick: () => navigate('/admin/promotion-types') },
+                      { key: 'promotion-price-configs', visible: hasPermission('gen_promotion_type_list'), icon: 'price_change', label: 'Configuración Precio Promoción', onClick: () => navigate('/admin/promotion-price-configs') },
+                    ],
+                  },
+                  {
+                    title: 'Reportes',
+                    items: [
+                      { key: 'reports', visible: hasPermission('gen_reports'), icon: 'summarize', label: 'Reportes', onClick: () => navigate('/admin/reports') },
+                    ],
+                  },
+                  {
+                    // Temporal, para diagnosticar los cortes de audio en la clase. Como
+                    // PWA instalada no hay barra de direcciones, así que la pantalla
+                    // tiene que ser alcanzable desde el menú.
+                    title: 'Diagnóstico',
+                    items: [
+                      { key: 'player-diagnostics', visible: authUser?.role === 'ROOT' || authUser?.role === 'ADMINISTRADOR', icon: 'monitor_heart', label: 'Diagnóstico del player', onClick: () => navigate('/debug/player') },
+                    ],
+                  },
+                  {
+                    title: 'Administración',
+                    items: [
+                      { key: 'users', visible: hasPermission('gen_users_list'), icon: 'groups', label: 'Usuarios', onClick: () => navigate('/admin/users') },
+                      { key: 'permissions', visible: hasPermission('gen_permissions_admin'), icon: 'key', label: 'Permisos', onClick: () => navigate('/admin/permissions') },
+                      { key: 'membership-requests', visible: hasPermission('gen_validate_payment_membership'), icon: 'fact_check', label: 'Revisión de membresía', onClick: () => navigate('/admin/membership/requests') },
+                      { key: 'membership-config', visible: hasPermission('gen_validate_payment_membership'), icon: 'workspace_premium', label: 'Configuración de membresía', onClick: () => navigate('/admin/membership/config') },
+                      { key: 'membership-payment-types', visible: hasPermission('gen_validate_payment_membership'), icon: 'payment', label: 'Tipos de pago (membresía)', onClick: () => navigate('/admin/membership/payment-types') },
+                      { key: 'billing-rates', visible: hasPermission('gen_billing_rate_list'), icon: 'currency_exchange', label: 'Tasas de cambio', onClick: () => navigate('/admin/billing-rates') },
+                      { key: 'bank-accounts', visible: hasPermission('gen_bank_account_list'), icon: 'account_balance', label: 'Cuentas bancarias', onClick: () => navigate('/admin/bank-accounts') },
+                      { key: 'currencies', visible: hasPermission('gen_currency_list'), icon: 'payments', label: 'Monedas', onClick: () => navigate('/admin/currencies') },
+                      { key: 'banks', visible: hasPermission('gen_bank_list'), icon: 'account_balance_wallet', label: 'Bancos', onClick: () => navigate('/admin/banks') },
+                      { key: 'app-versions', visible: hasPermission('gen_app_versions_view'), icon: 'new_releases', label: 'Versiones App', onClick: () => navigate('/admin/app-versions') },
+                    ],
+                  },
+                ] as { title: string; items: { key: string; visible: boolean; icon: string; label: string; onClick: () => void }[] }[]).map((section) => {
+                  const visibleItems = section.items.filter((item) => item.visible)
+                  if (visibleItems.length === 0) return null
+                  return (
+                    <div key={section.title}>
+                      <h3 className="text-xs font-bold uppercase tracking-wider theme-text-secondary mb-2 px-1">{section.title}</h3>
+                      <div className="theme-surface border border-white/10 rounded-2xl divide-y divide-white/10 overflow-hidden">
+                        {visibleItems.map((item) => (
+                          <button
+                            key={item.key}
+                            onClick={item.onClick}
+                            className="w-full flex items-center gap-3 px-4 py-3 text-left transition-colors duration-150 ease-out active:scale-[0.99] hover:bg-white/5"
+                          >
+                            <span className="w-9 h-9 rounded-xl theme-soft flex items-center justify-center shrink-0">
+                              <Icon name={item.icon} className="text-lg theme-text-secondary" />
+                            </span>
+                            <span className="flex-1 text-sm font-semibold">{item.label}</span>
+                            <Icon name="chevron_right" className="text-lg theme-text-secondary shrink-0" />
+                          </button>
+                        ))}
+                      </div>
                     </div>
-                  </div>
-                )
-              })}
-              <button
-                onClick={() => {
-                  closeSettingsPanel()
-                  handleLogout()
-                }}
-                className="w-full flex items-center gap-3 px-4 py-3 rounded-2xl theme-surface border border-red-400/20 transition-all duration-200 ease-out active:scale-[0.985] hover:bg-white/5 text-red-300"
-              >
-                <span className="w-9 h-9 rounded-xl bg-red-500/10 flex items-center justify-center shrink-0">
-                  <Icon name="logout" className="text-lg text-red-300" />
-                </span>
-                <span className="flex-1 text-sm font-semibold text-left">Cerrar sesión</span>
-              </button>
+                  )
+                })}
+                <button
+                  onClick={() => {
+                    closeSettingsPanel()
+                    handleLogout()
+                  }}
+                  className="w-full flex items-center gap-3 px-4 py-3 rounded-2xl theme-surface border border-red-400/20 transition-all duration-200 ease-out active:scale-[0.985] hover:bg-white/5 text-red-300"
+                >
+                  <span className="w-9 h-9 rounded-xl bg-red-500/10 flex items-center justify-center shrink-0">
+                    <Icon name="logout" className="text-lg text-red-300" />
+                  </span>
+                  <span className="flex-1 text-sm font-semibold text-left">Cerrar sesión</span>
+                </button>
               </div>
             </div>
           ) : settingsView === 'themes' ? (
@@ -2752,18 +2489,45 @@ export default function App() {
                 <Icon name="arrow_back" className="text-base" />
                 Atrás
               </button>
-              {THEMES.map((t) => (
-                <button
-                  key={t.id}
-                  onClick={() => {
-                    setTheme(t.id)
-                    closeSettingsPanel()
-                  }}
-                  className={`w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] ${theme === t.id ? 'bg-white/10 text-white' : 'theme-text-secondary hover:bg-white/5 hover:text-white'}`}
-                >
-                  {t.label}
-                </button>
-              ))}
+              {THEMES.map((t) => {
+                const preview = THEME_PREVIEW[t.id]
+                const isSelected = theme === t.id
+                return (
+                  <button
+                    key={t.id}
+                    onClick={() => {
+                      setTheme(t.id)
+                      closeSettingsPanel()
+                    }}
+                    className={`w-full flex items-center gap-3 px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] ${isSelected ? 'bg-white/10 text-white' : 'theme-text-secondary hover:bg-white/5 hover:text-white'}`}
+                  >
+                    <span
+                      className="relative w-16 h-11 rounded-lg shrink-0 overflow-hidden flex items-end justify-center pb-1"
+                      style={{
+                        background: preview.bgApp,
+                        boxShadow: isSelected ? `0 0 0 2px ${preview.accent}` : '0 0 0 1px rgba(255,255,255,0.08)',
+                      }}
+                    >
+                      <span
+                        className="absolute top-1.5 right-1.5 w-3 h-3 rounded-full flex items-center justify-center"
+                        style={{ background: preview.bgElevated }}
+                      >
+                        <span className="w-1 h-1 rounded-full" style={{ background: preview.accent }} />
+                      </span>
+                      <span
+                        className="flex items-center gap-1 rounded-full px-1.5 py-1"
+                        style={{ background: preview.bgElevated }}
+                      >
+                        <span className="w-1.5 h-1.5 rounded-full" style={{ background: preview.accent }} />
+                        <span className="w-1.5 h-1.5 rounded-full" style={{ background: preview.accent2 }} />
+                        <span className="w-1.5 h-1.5 rounded-full opacity-40" style={{ background: preview.text }} />
+                      </span>
+                    </span>
+                    <span className="flex-1 text-left text-sm font-medium">{t.label}</span>
+                    {isSelected && <Icon name="check_circle" className="text-lg" style={{ color: preview.accent }} />}
+                  </button>
+                )
+              })}
             </div>
           ) : settingsView === 'mfa' ? (
             <div className="w-full min-w-0 space-y-3 overflow-x-hidden p-3 pb-28">
@@ -2932,8 +2696,8 @@ export default function App() {
                             onClick={() => void handleRevokeSession(session.id)}
                             disabled={!!revokingSessionId || session.current}
                             className={`mt-3 w-full rounded-xl py-2 text-xs font-bold border transition-colors disabled:opacity-60 ${session.current
-                                ? 'text-xtreme-green bg-xtreme-green/10 border-xtreme-green/20 cursor-not-allowed'
-                                : 'text-gray-200 bg-white/5 border-white/10'
+                              ? 'text-xtreme-green bg-xtreme-green/10 border-xtreme-green/20 cursor-not-allowed'
+                              : 'text-gray-200 bg-white/5 border-white/10'
                               }`}
                           >
                             {revokingSessionId === session.id
@@ -2999,20 +2763,21 @@ export default function App() {
       {/* Bottom Navigation */}
       {!isAuthPage && isAuthenticated && (
         <nav
-          className={`fixed left-0 right-0 z-[60] px-3 pb-0 pt-1 liquid-nav bottom-[max(env(safe-area-inset-bottom),8px)] transition-opacity ${downloadBusy ? 'opacity-50 pointer-events-none' : ''}`}
+          className={`fixed left-0 right-0 z-[60] px-6 pb-0 liquid-nav bottom-[max(calc(env(safe-area-inset-bottom)+14px),18px)] transition-opacity ${downloadBusy ? 'opacity-50 pointer-events-none' : ''}`}
           aria-disabled={downloadBusy}
           onContextMenu={(e) => e.preventDefault()}
         >
-          <div className="h-[62px] rounded-[24px] theme-nav-panel flex items-center">
+          <div key={navBounceKey} className="mx-auto max-w-[460px] h-[60px] rounded-full theme-nav-panel theme-nav-floating nav-bounce-anim flex items-center">
             {NAV.map(item => {
               const isSettingsTab = item.to === SETTINGS_NAV_KEY
               const isNavActive = isSettingsTab
                 ? settingsOpen
                 : !settingsOpen && (item.to === '/' ? activeNavPath === '/' : activeNavPath.startsWith(item.to))
-              const sharedClassName = `mx-1 flex-1 flex flex-col items-center justify-center rounded-xl h-[52px] transition-all duration-250 ease-out active:scale-[0.97]
+              const sharedClassName = `mx-0.5 flex-1 flex flex-col items-center justify-center rounded-full h-[48px] transition-all duration-250 ease-out active:scale-90
                    ${isNavActive
-                      ? 'theme-nav-active'
-                      : 'text-gray-500 hover:text-gray-200 hover:bg-white/[0.04] hover:-translate-y-[1px] hover:shadow-[inset_0_1px_0_rgba(255,255,255,0.05),0_8px_14px_rgba(0,0,0,0.22)]'}`
+                  ? 'theme-nav-active'
+                  : 'text-gray-500 hover:text-gray-200 hover:bg-white/[0.04]'}`
+              const iconClassName = 'text-[21px]'
               if (isSettingsTab) {
                 return (
                   <button
@@ -3021,10 +2786,11 @@ export default function App() {
                     onClick={() => {
                       setNotifOpen(false)
                       openSettingsPanel()
+                      setNavBounceKey(k => k + 1)
                     }}
                     className={sharedClassName}
                   >
-                    <Icon name={item.icon} className="text-[22px]" />
+                    <Icon name={item.icon} className={iconClassName} />
                     <span className="text-[10px] font-semibold">{item.label}</span>
                   </button>
                 )
@@ -3038,8 +2804,16 @@ export default function App() {
                     const target = e.currentTarget as HTMLAnchorElement
                     window.setTimeout(() => target.blur(), 0)
                   }}
+                  onClick={() => {
+                    // Igual que al abrir "Perfil": si hay un sheet/capa local abierta
+                    // (ej. detalle de promoción en DjProfile), cerrarla primero — si no,
+                    // ese overlay (portal en document.body) queda visible tapando la
+                    // nueva sección tras cambiar de ruta.
+                    window.dispatchEvent(new CustomEvent('xtm:close-local-layers'))
+                    setNavBounceKey(k => k + 1)
+                  }}
                   className={sharedClassName}>
-                  <Icon name={item.icon} className="text-[22px]" />
+                  <Icon name={item.icon} className={iconClassName} />
                   <span className="text-[10px] font-semibold">{item.label}</span>
                 </Link>
               )

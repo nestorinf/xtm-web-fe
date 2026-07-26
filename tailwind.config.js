@@ -6,8 +6,8 @@ export default {
       fontFamily: { sans: ['Inter', 'sans-serif'] },
       colors: {
         'xtreme-black': '#000000',
-        'xtreme-green': '#a4d46c',
-        'xtreme-blue': '#16348c',
+        'xtreme-green': '#9efe3c',
+        'xtreme-blue': '#0000e8',
         'xtreme-dark': '#1a1a1a',
       },
     },

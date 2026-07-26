@@ -192,3 +192,40 @@ export const deleteOfflineTrackBlob = async (track: Track) => {
   await withStore<void>('readwrite', (store) => store.delete(id))
   setManifestFlag(id, false)
 }
+
+// Notas/comentarios de canción: texto liviano, alcanza con localStorage (sin
+// necesidad del schema de IndexedDB de arriba, pensado para blobs de audio).
+// Se guarda el último resultado exitoso por canción para poder mostrarlo
+// offline en vez de vaciar la lista cuando el fetch de red falla.
+const TRACK_COMMENTS_CACHE_KEY = 'xtreme-track-comments-cache'
+
+type CachedTrackComment = {
+  id: number
+  trackId: string
+  comment: string
+  createdAt: string
+  updatedAt?: string
+}
+
+const readTrackCommentsCache = (): Record<string, CachedTrackComment[]> => {
+  try {
+    const raw = localStorage.getItem(TRACK_COMMENTS_CACHE_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+export const cacheTrackComments = (trackId: string, comments: CachedTrackComment[]) => {
+  if (!trackId) return
+  try {
+    const current = readTrackCommentsCache()
+    current[trackId] = comments
+    localStorage.setItem(TRACK_COMMENTS_CACHE_KEY, JSON.stringify(current))
+  } catch {}
+}
+
+export const getCachedTrackComments = (trackId: string): CachedTrackComment[] =>
+  readTrackCommentsCache()[trackId] || []

@@ -7,32 +7,40 @@ import OtpInput from '../components/OtpInput'
 const Icon = ({ name, className = '' }: { name: string; className?: string }) => (
   <span className={`material-icons ${className}`}>{name}</span>
 )
-const CONTROL_CHARS_REGEX = /[\u0000-\u001F\u007F]/
+const CONTROL_CHARS_REGEX = /[\x00-\x1f\x7f]/
+
+type LocationState = {
+  resetPasswordSuccess?: string
+  sessionExpiredMessage?: string
+  email?: string
+  password?: string
+  mfaChallenge?: { id: string; expiresAt?: string }
+  sessionConflict?: { userAgent?: string | null; ipAddress?: string | null; lastSeenAt?: string }
+}
 
 export default function Login() {
-  const [email, setEmail] = useState('')
-  const [password, setPassword] = useState('')
+  const navigate = useNavigate()
+  const location = useLocation()
+  const state = (location.state as LocationState) || {}
+
+  const [email, setEmail] = useState(state.email || '')
+  const [password, setPassword] = useState(state.password || '')
   const [showPass, setShowPass] = useState(false)
   const [mfaCode, setMfaCode] = useState('')
-  const [mfaChallenge, setMfaChallenge] = useState<{ id: string; expiresAt?: string } | null>(null)
+  const [mfaChallenge, setMfaChallenge] = useState<{ id: string; expiresAt?: string } | null>(state.mfaChallenge || null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [sessionConflict, setSessionConflict] = useState<{
     userAgent?: string | null
     ipAddress?: string | null
     lastSeenAt?: string
-  } | null>(null)
+  } | null>(state.sessionConflict || null)
   const login = useAuthStore(s => s.login)
   const verifyLoginMfa = useAuthStore(s => s.verifyLoginMfa)
+  const precheckTerms = useAuthStore(s => s.precheckTerms)
   const fetchLibrary = useLibraryStore(s => s.fetchLibrary)
-  const navigate = useNavigate()
-  const location = useLocation()
-  const successNotice = typeof (location.state as any)?.resetPasswordSuccess === 'string'
-    ? (location.state as any).resetPasswordSuccess
-    : ''
-  const sessionNotice = typeof (location.state as any)?.sessionExpiredMessage === 'string'
-    ? (location.state as any).sessionExpiredMessage
-    : ''
+  const successNotice = typeof state.resetPasswordSuccess === 'string' ? state.resetPasswordSuccess : ''
+  const sessionNotice = typeof state.sessionExpiredMessage === 'string' ? state.sessionExpiredMessage : ''
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -45,6 +53,14 @@ export default function Login() {
     setLoading(true)
     setError('')
     try {
+      // Valida credenciales SIN emitir token todavía — si el usuario nunca
+      // aceptó los Términos y Condiciones, ni siquiera se llama a /login;
+      // se manda a /terms y ahí, si acepta, se llama al login real.
+      const check = await precheckTerms(normalizedEmail, password)
+      if (!check.termsAccepted) {
+        navigate('/terms', { state: { email: normalizedEmail, password } })
+        return
+      }
       const result = await login(normalizedEmail, password)
       if ('sessionConflict' in result) {
         setSessionConflict(result.deviceInfo)
@@ -54,6 +70,10 @@ export default function Login() {
         if (!result.challengeId) throw new Error('No se pudo iniciar la validación MFA')
         setMfaChallenge({ id: result.challengeId, expiresAt: result.expiresAt })
         setMfaCode('')
+        return
+      }
+      if ('termsRequired' in result) {
+        navigate('/terms', { state: { email: normalizedEmail, password } })
         return
       }
       await fetchLibrary()
@@ -79,6 +99,11 @@ export default function Login() {
         setMfaCode('')
         return
       }
+      if ('termsRequired' in result) {
+        setSessionConflict(null)
+        navigate('/terms', { state: { email: normalizedEmail, password } })
+        return
+      }
       if ('mustChangePassword' in result) {
         await fetchLibrary()
         if (result.mustChangePassword) navigate('/change-password')
@@ -102,9 +127,9 @@ export default function Login() {
     setLoading(true)
     setError('')
     try {
-      const { mustChangePassword } = await verifyLoginMfa(mfaChallenge.id, code)
+      const result = await verifyLoginMfa(mfaChallenge.id, code)
       await fetchLibrary()
-      if (mustChangePassword) navigate('/change-password')
+      if (result.mustChangePassword) navigate('/change-password')
       else navigate('/')
     } catch (err: any) {
       setError(err.message)
@@ -119,24 +144,30 @@ export default function Login() {
 
       {/* Logo */}
       <div className="mb-6 text-center relative z-10 fade-in-up">
-        <div className="flex items-center justify-center space-x-2 mb-2">
-
-          <span className="text-3xl font-extrabold tracking-widest bg-clip-text text-transparent bg-gradient-to-r from-xtreme-green to-xtreme-blue">
-            XTM
-          </span>
+        <div className="flex items-center justify-center">
+          <img
+            src="/logo-transparent.png"
+            alt="XTM"
+            className="w-28 h-28 object-contain"
+            style={{ filter: 'drop-shadow(0 0 20px rgba(158,254,60,0.32)) drop-shadow(0 0 34px rgba(0,0,232,0.28))' }}
+          />
         </div>
       </div>
 
       <div className="relative z-10 mb-6 flex items-center gap-2 text-xs uppercase tracking-widest theme-pill rounded-full px-3 py-1.5">
 
-        <Icon name="headphones" className="text-xtreme-blue text-base" />
-        <span>Bienvenido de nuevo</span>
+        <Icon name="directions_bike" className="text-xtreme-blue text-base" />
+        <span>Xtreme Bike Music</span>
       </div>
 
       {/* Card */}
       <div className="w-full max-w-sm rounded-3xl p-7 relative z-10 fade-in-up liquid-glass-strong">
         <h2 className="text-xl font-bold mb-6">
-          {sessionConflict ? 'Sesión activa detectada' : mfaChallenge ? 'Verificación MFA' : 'Iniciar sesión'}
+          {sessionConflict
+            ? 'Sesión activa detectada'
+            : mfaChallenge
+              ? 'Verificación MFA'
+              : 'Iniciar sesión'}
         </h2>
 
         {sessionConflict ? (
@@ -177,7 +208,7 @@ export default function Login() {
               type="button"
               onClick={handleForceLogin}
               disabled={loading}
-              className="w-full btn-base btn-primary py-3.5 rounded-xl flex items-center justify-center space-x-2 disabled:opacity-50 transition-opacity shadow-[0_10px_20px_rgba(164,212,108,0.28)]"
+              className="w-full btn-base btn-primary py-3.5 rounded-xl flex items-center justify-center space-x-2 disabled:opacity-50 transition-opacity shadow-[0_10px_20px_rgba(158,254,60,0.28)]"
             >
               {loading ? (
                 <div className="flex items-center gap-2">
@@ -209,7 +240,7 @@ export default function Login() {
             </div>
             {error && <p className="text-red-400 text-sm">{error}</p>}
             <button type="submit" disabled={loading}
-              className="w-full btn-base btn-primary py-3.5 rounded-xl flex items-center justify-center space-x-2 disabled:opacity-50 transition-opacity mt-2 shadow-[0_10px_20px_rgba(164,212,108,0.28)]">
+              className="w-full btn-base btn-primary py-3.5 rounded-xl flex items-center justify-center space-x-2 disabled:opacity-50 transition-opacity mt-2 shadow-[0_10px_20px_rgba(158,254,60,0.28)]">
               {loading ? (
                 <div className="flex items-center gap-2">
                   <div className="w-5 h-5 border-2 border-black border-t-transparent rounded-full animate-spin" />
@@ -232,49 +263,49 @@ export default function Login() {
             </button>
           </form>
         ) : (
-        <form onSubmit={handleLogin} className="space-y-4">
-          <div>
-            <label className="text-xs theme-text-muted font-semibold uppercase tracking-wider">Email</label>
-            <input
-              type="email" value={email} onChange={e => setEmail(e.target.value)}
-              placeholder="tu@email.com"
-              className="mt-1 w-full theme-surface border rounded-xl px-4 py-3 text-sm outline-none focus:border-xtreme-green transition-colors"
-            />
-          </div>
-          <div>
-            <label className="text-xs theme-text-muted font-semibold uppercase tracking-wider">Contraseña</label>
-            <div className="relative mt-1">
+          <form onSubmit={handleLogin} className="space-y-4">
+            <div>
+              <label className="text-xs theme-text-muted font-semibold uppercase tracking-wider">Email</label>
               <input
-                type={showPass ? 'text' : 'password'} value={password} onChange={e => setPassword(e.target.value)}
-                placeholder="••••••••"
-                className="w-full theme-surface border rounded-xl px-4 py-3 pr-12 text-sm outline-none focus:border-xtreme-green transition-colors"
+                type="email" value={email} onChange={e => setEmail(e.target.value)}
+                placeholder="tu@email.com"
+                className="mt-1 w-full theme-surface border rounded-xl px-4 py-3 text-sm outline-none focus:border-xtreme-green transition-colors"
               />
-              <button type="button" className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-500"
-                onClick={() => setShowPass(v => !v)}>
-                <Icon name={showPass ? 'visibility_off' : 'visibility'} className="text-lg" />
-              </button>
             </div>
-            <div className="mt-2 text-right">
-              <Link to="/forgot-password" className="text-xs text-xtreme-green font-semibold hover:underline">
-                ¿Olvidaste tu contraseña?
-              </Link>
-            </div>
-          </div>
-          {successNotice && <p className="text-xtreme-green text-sm">{successNotice}</p>}
-          {sessionNotice && <p className="text-amber-300 text-sm">{sessionNotice}</p>}
-          {error && <p className="text-red-400 text-sm">{error}</p>}
-          <button type="submit" disabled={loading}
-            className="w-full btn-base btn-primary py-3.5 rounded-xl flex items-center justify-center space-x-2 disabled:opacity-50 transition-opacity mt-2 shadow-[0_10px_20px_rgba(164,212,108,0.28)]">
-            {loading ? (
-              <div className="flex items-center gap-2">
-                <div className="w-5 h-5 border-2 border-black border-t-transparent rounded-full animate-spin" />
-                <span className="text-sm">Entrando...</span>
+            <div>
+              <label className="text-xs theme-text-muted font-semibold uppercase tracking-wider">Contraseña</label>
+              <div className="relative mt-1">
+                <input
+                  type={showPass ? 'text' : 'password'} value={password} onChange={e => setPassword(e.target.value)}
+                  placeholder="••••••••"
+                  className="w-full theme-surface border rounded-xl px-4 py-3 pr-12 text-sm outline-none focus:border-xtreme-green transition-colors"
+                />
+                <button type="button" className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-500"
+                  onClick={() => setShowPass(v => !v)}>
+                  <Icon name={showPass ? 'visibility_off' : 'visibility'} className="text-lg" />
+                </button>
               </div>
-            ) : (
-              <span>Entrar</span>
-            )}
-          </button>
-        </form>
+              <div className="mt-2 text-right">
+                <Link to="/forgot-password" className="text-xs text-xtreme-green font-semibold hover:underline">
+                  ¿Olvidaste tu contraseña?
+                </Link>
+              </div>
+            </div>
+            {successNotice && <p className="text-xtreme-green text-sm">{successNotice}</p>}
+            {sessionNotice && <p className="text-amber-300 text-sm">{sessionNotice}</p>}
+            {error && <p className="text-red-400 text-sm">{error}</p>}
+            <button type="submit" disabled={loading}
+              className="w-full btn-base btn-primary py-3.5 rounded-xl flex items-center justify-center space-x-2 disabled:opacity-50 transition-opacity mt-2 shadow-[0_10px_20px_rgba(158,254,60,0.28)]">
+              {loading ? (
+                <div className="flex items-center gap-2">
+                  <div className="w-5 h-5 border-2 border-black border-t-transparent rounded-full animate-spin" />
+                  <span className="text-sm">Entrando...</span>
+                </div>
+              ) : (
+                <span>Entrar</span>
+              )}
+            </button>
+          </form>
         )}
 
       </div>

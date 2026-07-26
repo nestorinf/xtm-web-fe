@@ -149,7 +149,7 @@ export default function BpmEditorSheet({
               min={40}
               max={260}
               step={1}
-              className="w-full mt-1 bg-[#222] rounded-lg px-4 py-3 border border-gray-700 focus:border-xtreme-green outline-none text-white"
+              className="w-full mt-1 theme-surface rounded-lg px-4 py-3 border focus:border-xtreme-green outline-none"
               placeholder="Ejemplo: 128"
             />
             <div className="mt-2 flex items-center justify-between">

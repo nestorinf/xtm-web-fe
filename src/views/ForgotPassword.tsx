@@ -44,8 +44,10 @@ export default function ForgotPassword() {
     <div className="min-h-screen theme-app-bg flex flex-col items-center justify-center px-6 relative overflow-hidden">
       <div className="absolute inset-0 theme-auth-overlay" />
       <div className="w-full max-w-sm rounded-3xl p-7 relative z-10 fade-in-up liquid-glass-strong">
-        <div className="flex items-center gap-2 mb-2">
-          <Icon name="lock_reset" className="text-xtreme-green text-2xl" />
+        <div className="flex items-center gap-3 mb-2">
+          <span className="w-10 h-10 rounded-full flex items-center justify-center shrink-0 bg-gradient-to-br from-xtreme-green to-xtreme-blue">
+            <Icon name="lock_reset" className="text-black text-xl" />
+          </span>
           <h2 className="text-xl font-bold">Recuperar contraseña</h2>
         </div>
         <p className="text-sm theme-text-muted mb-6">

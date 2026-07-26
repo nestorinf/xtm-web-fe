@@ -1,7 +1,10 @@
 import { useEffect, useState } from 'react'
 import { createPortal } from 'react-dom'
+import DatePicker from 'react-datepicker'
 import { useLibraryStore, type TrackPromotionItem } from '../stores/libraryStore'
-import { formatAmount, formatDateDisplay } from '../utils/promotionHelpers'
+import { formatAmount, formatDateDisplay, parseDateInputValue, formatDateInputValue } from '../utils/promotionHelpers'
+import { resolveCurrencyAmount } from './PromotionDetailSheet'
+import 'react-datepicker/dist/react-datepicker.css'
 
 const Icon = ({ name, className = '' }: { name: string; className?: string }) => (
   <span className={`material-icons ${className}`}>{name}</span>
@@ -40,9 +43,9 @@ export default function PurchasePromotionSheet({
 
   const [step, setStep] = useState<Step>('summary')
   const [loadingAccounts, setLoadingAccounts] = useState(false)
+  const [selectedCurrencyId, setSelectedCurrencyId] = useState('')
   const [selectedAccountId, setSelectedAccountId] = useState('')
   const [expandedAccountId, setExpandedAccountId] = useState('')
-  const [isForeignScope, setIsForeignScope] = useState(false)
   const [payerBank, setPayerBank] = useState('')
   const [referenceNo, setReferenceNo] = useState('')
   const [amount, setAmount] = useState('')
@@ -51,8 +54,6 @@ export default function PurchasePromotionSheet({
   const [error, setError] = useState('')
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({})
   const [copiedField, setCopiedField] = useState('')
-
-  const allowedCurrencyIds = promotion.currencies.map((c) => c.currency.id)
 
   // La tasa a usar depende de la moneda de la cuenta elegida — se resuelve en
   // vivo (activeBillingRate ya viene calculado por el backend al leer la
@@ -63,8 +64,19 @@ export default function PurchasePromotionSheet({
     return entry?.activeBillingRate?.average || null
   }
 
+  // Precio base para esta moneda: viene de track_promotion_price_configs según
+  // el tipo de promoción (Standard/Especial/Retro...); si la promoción no
+  // tiene tipo (legacy), el backend ya lo resuelve como el priceNow manual.
+  const getConfiguredAmountForCurrency = (currencyId?: string | null) => {
+    if (!currencyId) return promotion.priceNow
+    const entry = promotion.currencies.find((c) => c.currency.id === currencyId)
+    return entry?.amount ?? promotion.priceNow
+  }
+
   const goToPayment = async () => {
     setStep('payment')
+    // Ninguna moneda seleccionada por defecto: el usuario elige primero con
+    // qué moneda pagó, y recién ahí se filtran las cuentas bancarias.
     setLoadingAccounts(true)
     try {
       await Promise.all([fetchBankAccounts({ classification: 'PROMOTION' }), fetchBanks()])
@@ -73,22 +85,26 @@ export default function PurchasePromotionSheet({
     }
   }
 
-  // Cuentas extranjeras se cobran tal cual en su moneda (sin conversión a
-  // Bs vía la tasa local): el monto sugerido es el precio base de la
-  // promoción (ya en la moneda de esa cuenta), editable si hace falta ajustarlo.
-  const applyAmountForAccount = (account: { isForeign: boolean; currency?: { id: string } | null } | null | undefined) => {
+  // El monto sugerido depende de la MONEDA de la cuenta, no de si es nacional
+  // o extranjera: si esa moneda tiene una tasa activa (ej. VES), el precio
+  // configurado se convierte con esa tasa; si no la tiene (ej. USD, moneda
+  // base), se usa el precio configurado tal cual. Misma lógica que
+  // resolveCurrencyAmount en PromotionDetailSheet, para que el monto mostrado
+  // siempre esté en la moneda real de la cuenta seleccionada.
+  const applyAmountForAccount = (account: { currency?: { id: string } | null } | null | undefined) => {
     if (!account) return
-    if (account.isForeign) {
-      setAmount(promotion.priceNow.toFixed(2))
-      return
-    }
+    const configuredAmount = getConfiguredAmountForCurrency(account.currency?.id)
     const average = getAverageForCurrency(account.currency?.id)
-    if (average != null) setAmount((promotion.priceNow * average).toFixed(2))
+    const realAmount = average != null ? configuredAmount * average : configuredAmount
+    setAmount(realAmount.toFixed(2))
   }
 
+  // Cuentas asociadas a la moneda elegida: pueden ser nacionales o
+  // extranjeras (una misma moneda puede tener cuentas de ambos tipos); cada
+  // cuenta lleva su propia etiqueta y solo las nacionales piden "Banco emisor".
   useEffect(() => {
     const scopedAccounts = bankAccounts.filter(
-      (a) => a.active && a.isForeign === isForeignScope && (!a.currency || allowedCurrencyIds.includes(a.currency.id))
+      (a) => a.active && a.currency?.id === selectedCurrencyId
     )
     // Preseleccionar la primera cuenta disponible (no solo cuando hay una
     // única) para que el monto a pagar quede reflejado apenas se entra a la
@@ -102,10 +118,10 @@ export default function PurchasePromotionSheet({
       setExpandedAccountId('')
       setAmount('')
     }
-  }, [bankAccounts, isForeignScope])
+  }, [bankAccounts, selectedCurrencyId])
 
-  const handleScopeChange = (foreign: boolean) => {
-    setIsForeignScope(foreign)
+  const handleCurrencyChange = (currencyId: string) => {
+    setSelectedCurrencyId(currencyId)
     setSelectedAccountId('')
     setExpandedAccountId('')
     setPayerBank('')
@@ -113,7 +129,7 @@ export default function PurchasePromotionSheet({
   }
 
   const selectedAccount = bankAccounts.find((a) => a.id === selectedAccountId) || null
-  const showPayerBank = !isForeignScope && !!selectedAccount && !selectedAccount.isDigital && selectedAccount.accountType !== 'Digital'
+  const showPayerBank = !!selectedAccount && !selectedAccount.isForeign && !selectedAccount.isDigital && selectedAccount.accountType !== 'Digital'
 
   const copyField = async (label: string, value: string) => {
     try {
@@ -155,8 +171,9 @@ export default function PurchasePromotionSheet({
   }
 
   const activeAccounts = bankAccounts.filter(
-    (a) => a.active && a.isForeign === isForeignScope && (!a.currency || allowedCurrencyIds.includes(a.currency.id))
+    (a) => a.active && a.currency?.id === selectedCurrencyId
   )
+  const selectedCurrencyEntry = promotion.currencies.find((c) => c.currency.id === selectedCurrencyId) || null
 
   return createPortal(
     <div
@@ -196,20 +213,15 @@ export default function PurchasePromotionSheet({
             {promotion.currencies.length > 0 ? (
               <div className="rounded-xl theme-soft border border-white/10 p-3 mb-4 space-y-2">
                 <p className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Monedas aceptadas</p>
-                {promotion.currencies.map((c) => {
-                  const rateAverage = c.activeBillingRate?.average || null
-                  const convertedAmount = rateAverage ? promotion.priceNow * rateAverage : null
-                  return (
-                    <div key={c.currency.id} className="flex items-center justify-between gap-2 text-sm">
-                      <span className="theme-text-secondary">{c.currency.iso4217}</span>
-                      {rateAverage ? (
-                        <span className="font-bold">{formatAmount(convertedAmount)}</span>
-                      ) : (
-                        <span className="text-amber-300 text-xs">Sin tasa activa</span>
-                      )}
+                {promotion.currencies.map((c) => (
+                  <div key={c.currency.id} className="flex items-center justify-between gap-2">
+                    <div>
+                      <p className="text-sm theme-text-secondary">{c.currency.iso4217}</p>
+                      <p className="text-xs theme-text-muted">Monto Ref: {c.currency.iso4217} - {formatAmount(c.amount)}</p>
                     </div>
-                  )
-                })}
+                    <span className="font-bold text-sm">{formatAmount(resolveCurrencyAmount(c))}</span>
+                  </div>
+                ))}
                 <p className="text-xs theme-text-secondary mt-1">
                   Fecha de lanzamiento: {formatDateDisplay(promotion.releaseDate)}
                 </p>
@@ -236,64 +248,67 @@ export default function PurchasePromotionSheet({
         ) : (
           <>
             <p className="text-xs text-gray-400 mb-3">
-              Realiza el pago a una de estas cuentas y luego completa los datos abajo.
+              Selecciona la moneda con la que pagaste; según esa moneda se muestran las cuentas disponibles.
             </p>
 
-            <p className="text-xs text-gray-400 font-semibold uppercase tracking-wider mb-1.5">
-              ¿Pagaste a un banco nacional o extranjero?
-            </p>
-            <div className="flex items-center gap-4 mb-4">
-              <label className="flex items-center gap-1.5 text-sm">
-                <input
-                  type="radio"
-                  name="purchaseScope"
-                  checked={!isForeignScope}
-                  onChange={() => handleScopeChange(false)}
-                />
-                Nacional
-              </label>
-              <label className="flex items-center gap-1.5 text-sm">
-                <input
-                  type="radio"
-                  name="purchaseScope"
-                  checked={isForeignScope}
-                  onChange={() => handleScopeChange(true)}
-                />
-                Extranjero
-              </label>
+            <p className="text-xs text-gray-400 font-semibold uppercase tracking-wider mb-1.5">Moneda</p>
+            <div className="flex flex-wrap gap-2 mb-2">
+              {promotion.currencies.map((c) => (
+                <button
+                  key={c.currency.id}
+                  type="button"
+                  onClick={() => handleCurrencyChange(c.currency.id)}
+                  className={`px-3 py-2 rounded-lg text-sm font-bold border transition-colors ${selectedCurrencyId === c.currency.id
+                    ? 'bg-xtreme-green text-black border-transparent'
+                    : 'theme-soft border-white/10 theme-text-secondary'
+                    }`}
+                >
+                  {c.currency.iso4217} {formatAmount(resolveCurrencyAmount(c))}
+                </button>
+              ))}
             </div>
+            {selectedCurrencyEntry && (
+              <p className="text-xs theme-text-muted mb-4">
+                Monto Ref: {selectedCurrencyEntry.currency.iso4217} - {formatAmount(selectedCurrencyEntry.amount)}
+              </p>
+            )}
 
-            {loadingAccounts && <p className="text-sm theme-text-secondary mb-3">Cargando cuentas...</p>}
-            {!loadingAccounts && activeAccounts.length === 0 && (
-              <p className="text-sm text-amber-300 mb-3">No hay cuentas bancarias disponibles por ahora.</p>
+            {!selectedCurrencyId ? (
+              <p className="text-sm theme-text-muted mb-3">Selecciona una moneda para ver las cuentas disponibles.</p>
+            ) : (
+              <>
+                {loadingAccounts && <p className="text-sm theme-text-secondary mb-3">Cargando cuentas...</p>}
+                {!loadingAccounts && activeAccounts.length === 0 && (
+                  <p className="text-sm text-amber-300 mb-3">No hay cuentas bancarias disponibles para esta moneda.</p>
+                )}
+              </>
             )}
 
             <div className="space-y-2 mb-4">
               {activeAccounts.map((account) => {
                 const fields: { label: string; value: string }[] = account.isDigital
                   ? [
-                      { label: 'Email', value: account.email || '' },
-                      { label: 'Tipo de cuenta', value: account.accountType },
-                      { label: 'Razón social', value: account.companyName },
-                      { label: 'Documento', value: account.accountDocument },
-                      { label: 'Teléfono', value: account.phone },
-                    ]
+                    { label: 'Email', value: account.email || '' },
+                    { label: 'Tipo de cuenta', value: account.accountType },
+                    { label: 'Razón social', value: account.companyName },
+                    { label: 'Documento', value: account.accountDocument },
+                    { label: 'Teléfono', value: account.phone },
+                  ]
                   : [
-                      { label: 'Banco', value: account.bank?.bankName || '' },
-                      { label: 'Tipo de cuenta', value: account.accountType },
-                      { label: 'Número de cuenta', value: account.accountNumber },
-                      { label: 'Razón social', value: account.companyName },
-                      { label: 'Documento', value: account.accountDocument },
-                      { label: 'Teléfono', value: account.phone },
-                    ]
+                    { label: 'Banco', value: account.bank?.bankName || '' },
+                    { label: 'Tipo de cuenta', value: account.accountType },
+                    { label: 'Número de cuenta', value: account.accountNumber },
+                    { label: 'Razón social', value: account.companyName },
+                    { label: 'Documento', value: account.accountDocument },
+                    { label: 'Teléfono', value: account.phone },
+                  ]
                 const selected = selectedAccountId === account.id
                 const expanded = expandedAccountId === account.id
                 return (
                   <div
                     key={account.id}
-                    className={`rounded-xl border transition-colors ${
-                      selected ? 'border-xtreme-green/60 bg-xtreme-green/5' : 'theme-soft border-white/10'
-                    }`}
+                    className={`rounded-xl border transition-colors ${selected ? 'border-xtreme-green/60 bg-xtreme-green/5' : 'theme-soft border-white/10'
+                      }`}
                   >
                     <button
                       type="button"
@@ -306,29 +321,41 @@ export default function PurchasePromotionSheet({
                       }}
                       className="w-full flex items-center justify-between gap-2 p-3 text-left"
                     >
-                      <span className="text-sm font-semibold truncate">
-                        {account.isDigital ? (account.providerName || 'Cuenta digital') : (account.bank?.bankName || 'Banco')}
+                      <span className="flex items-center gap-2 min-w-0">
+                        <span className="text-sm font-semibold truncate">
+                          {account.isDigital ? (account.providerName || 'Cuenta digital') : (account.bank?.bankName || 'Banco')}
+                        </span>
+                        <span className="shrink-0 px-1.5 py-0.5 rounded text-[10px] font-bold theme-soft theme-text-muted">
+                          {account.isForeign ? 'Extranjera' : 'Nacional'}
+                        </span>
                       </span>
                       <Icon name={expanded ? 'expand_less' : 'expand_more'} className="text-[18px] text-gray-400 shrink-0" />
                     </button>
-                    {expanded && (
-                      <div className="px-3 pb-3 space-y-0.5">
-                        {fields.map((field) => (
-                          <div key={field.label} className="flex items-center justify-between gap-2 py-0.5">
-                            <p className="text-xs text-gray-400">
-                              {field.label}: <span className="text-white font-semibold">{field.value}</span>
-                            </p>
-                            <button
-                              type="button"
-                              onClick={(e) => { e.stopPropagation(); void copyField(`${account.id}-${field.label}`, field.value) }}
-                              className="shrink-0 w-6 h-6 rounded-full flex items-center justify-center text-gray-400 hover:text-white"
-                            >
-                              <Icon name={copiedField === `${account.id}-${field.label}` ? 'check' : 'content_copy'} className="text-[14px]" />
-                            </button>
-                          </div>
-                        ))}
+                    {/* grid-rows 0fr/1fr en vez de montar/desmontar: la altura se
+                        anima suavemente sin provocar un salto brusco del scroll
+                        cuando se expande o colapsa una cuenta. */}
+                    <div
+                      className={`grid transition-[grid-template-rows] duration-200 ease-out ${expanded ? 'grid-rows-[1fr]' : 'grid-rows-[0fr]'}`}
+                    >
+                      <div className="overflow-hidden">
+                        <div className="px-3 pb-3 space-y-0.5">
+                          {fields.map((field) => (
+                            <div key={field.label} className="flex items-center justify-between gap-2 py-0.5">
+                              <p className="text-xs text-gray-400">
+                                {field.label}: <span className="text-white font-semibold">{field.value}</span>
+                              </p>
+                              <button
+                                type="button"
+                                onClick={(e) => { e.stopPropagation(); void copyField(`${account.id}-${field.label}`, field.value) }}
+                                className="shrink-0 w-6 h-6 rounded-full flex items-center justify-center text-gray-400 hover:text-white"
+                              >
+                                <Icon name={copiedField === `${account.id}-${field.label}` ? 'check' : 'content_copy'} className="text-[14px]" />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
                       </div>
-                    )}
+                    </div>
                   </div>
                 )
               })}
@@ -345,7 +372,7 @@ export default function PurchasePromotionSheet({
                       setPayerBank(e.target.value)
                       setFieldErrors((prev) => ({ ...prev, payerBank: undefined }))
                     }}
-                    className="w-full mt-1 bg-[#1c1f26] rounded-lg px-4 py-3 text-sm outline-none"
+                    className="w-full mt-1 theme-surface border rounded-lg px-4 py-3 text-sm outline-none"
                   >
                     <option value="">Selecciona el banco desde el que pagaste</option>
                     {banks.filter((b) => b.active).map((b) => (
@@ -365,7 +392,7 @@ export default function PurchasePromotionSheet({
                     setFieldErrors((prev) => ({ ...prev, referenceNo: undefined }))
                   }}
                   placeholder="Referencia del pago"
-                  className="w-full mt-1 bg-[#1c1f26] rounded-lg px-4 py-3 text-sm outline-none"
+                  className="w-full mt-1 theme-surface border rounded-lg px-4 py-3 text-sm outline-none"
                 />
                 {fieldErrors.referenceNo && <p className="text-xs text-red-400 mt-1">{fieldErrors.referenceNo}</p>}
               </div>
@@ -374,29 +401,31 @@ export default function PurchasePromotionSheet({
                   Monto total{selectedAccount?.currency ? ` (${selectedAccount.currency.iso4217})` : ''}
                 </label>
                 <input
-                  type="number"
-                  step="0.01"
-                  value={amount}
-                  onChange={(e) => {
-                    setAmount(e.target.value)
-                    setFieldErrors((prev) => ({ ...prev, amount: undefined }))
-                  }}
-                  placeholder="0.00"
-                  className="w-full mt-1 bg-[#1c1f26] rounded-lg px-4 py-3 text-sm outline-none"
+                  type="text"
+                  inputMode="decimal"
+                  value={amount ? amount.replace('.', ',') : ''}
+                  readOnly
+                  placeholder="0,00"
+                  className="w-full mt-1 theme-surface border rounded-lg px-4 py-3 text-sm outline-none opacity-80 cursor-not-allowed"
                 />
                 {fieldErrors.amount && <p className="text-xs text-red-400 mt-1">{fieldErrors.amount}</p>}
               </div>
               <div>
                 <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Fecha del pago</label>
-                <input
-                  type="date"
-                  value={paymentDate}
-                  onChange={(e) => {
-                    setPaymentDate(e.target.value)
+                <DatePicker
+                  selected={parseDateInputValue(paymentDate)}
+                  onChange={(date) => {
+                    setPaymentDate(formatDateInputValue(date as Date | null))
                     setFieldErrors((prev) => ({ ...prev, paymentDate: undefined }))
                   }}
-                  max={new Date().toISOString().slice(0, 10)}
-                  className="w-full mt-1 bg-[#1c1f26] rounded-lg px-4 py-3 text-sm outline-none"
+                  maxDate={parseDateInputValue(new Date().toISOString().slice(0, 10)) || undefined}
+                  dateFormat="dd/MM/yyyy"
+                  placeholderText="Fecha del pago"
+                  calendarClassName="xtm-datepicker theme-surface border border-white/10"
+                  popperClassName="z-[290]"
+                  autoComplete="off"
+                  wrapperClassName="w-full"
+                  className="w-full mt-1 theme-surface border rounded-lg px-4 py-3 text-sm outline-none"
                 />
                 {fieldErrors.paymentDate && <p className="text-xs text-red-400 mt-1">{fieldErrors.paymentDate}</p>}
               </div>

@@ -14,6 +14,7 @@ import { getApiUrl } from '../config'
 import { useAuthStore } from './authStore'
 import { detectTrackBpm } from '../utils/bpmAnalyzer'
 import { getEffectiveTrackBpm, setStoredTrackBpm, withStoredTrackBpm } from '../utils/bpmStore'
+import { plog } from '../playerDiagnostics'
 
 /** Parse "M:SS" or "H:MM:SS" → seconds */
 const parseDuration = (raw?: string): number => {
@@ -212,12 +213,55 @@ let continuousBlob: Blob | null = null
 // Pre-rendered NEXT window blob, prepared ahead of the boundary so the transition
 // only needs a blob swap (no OfflineAudioContext / no network) — which is the only
 // thing that works while the screen is locked on iOS.
-let continuousNextBlob: { startIndex: number; blob: Blob; durations: number[] } | null = null
+// The next window OVERLAPS the current one by its last track: it is rendered from
+// that track at startOffsetSec = duration - crossfade, so the blob begins with the
+// boundary crossfade already baked (tail of the last track fading into the next
+// one). tailSec is that overlapped tail length — the swap fires tailSec before the
+// current blob ends, landing exactly on the baked crossfade. Without this overlap,
+// every window boundary (8 tracks or 20 min, whichever first — typically the 4th-5th
+// song) was a hard cut with no crossfade.
+let continuousNextBlob: {
+  startIndex: number
+  blob: Blob
+  durations: number[]
+  startOffsetSec: number
+  tailSec: number
+} | null = null
 let continuousNextRenderKey: string | null = null
+
+// The next-window blob, already assigned to the IDLE audio element and buffered while
+// the current window is still playing, so the boundary hop is a pure play()/pause()
+// handoff. Assigning the blob to the LIVE element at the boundary (the previous
+// behaviour) runs the media element load algorithm on the audio that is sounding:
+// playback is aborted, a ~200 MB WAV is re-parsed and re-seeked before it can resume.
+// That is the ~1s dropout heard at every window boundary — typically on the 5th song,
+// exactly where the baked boundary crossfade sits.
+let continuousPassivePrimed: { key: string; engine: 'A' | 'B'; startIndex: number } | null = null
+let continuousPassivePrimeInFlight: string | null = null
+
+// Stall watchdog bookkeeping: compares wall-clock progress against the element's own
+// currentTime, so a dropout is measured directly from the audio output instead of being
+// inferred from whichever subsystem we currently suspect.
+let lastContinuousTickWallMs = 0
+let lastContinuousTickTime = 0
+
+// Release a stale primed window. Only ever touches an element that is NOT the one
+// currently playing, so it can never interrupt live audio.
+const clearPrimedPassiveWindow = () => {
+  const primed = continuousPassivePrimed
+  continuousPassivePrimed = null
+  continuousPassivePrimeInFlight = null
+  if (!primed || primed.engine === activeEngine) return
+  const audio = primed.engine === 'A' ? audioA : audioB
+  try {
+    audio.pause()
+  } catch {}
+}
 
 const resetContinuousNextRender = () => {
   continuousNextBlob = null
   continuousNextRenderKey = null
+  clearPrimedPassiveWindow()
 }
 
 // Pre-rendered FIRST window for a collection the user is about to play (e.g. a DJ
@@ -328,24 +372,61 @@ const prerenderNextContinuousWindow = (fullQueue: Track[]) => {
   const crossfade = continuousPlayback.crossfadeSec
   if (crossfade <= 0) return
   const windowSize = continuousPlayback.queue.length
-  const nextStart = continuousPlayback.startIndex + windowSize
-  if (nextStart >= fullQueue.length) return
+  if (windowSize < 1) return
+  // The next window starts at the LAST track of the current one (overlap), so its
+  // blob opens with that track's tail crossfading into the following track. There
+  // must be at least one genuinely new track after the current window.
+  const nextStart = continuousPlayback.startIndex + windowSize - 1
+  if (nextStart + 1 >= fullQueue.length) return
   const nextWindow = computeContinuousWindow(fullQueue, nextStart)
   if (nextWindow.length < 2 || !nextWindow.every(canUseContinuousStreamTrack)) return
 
-  const key = `${nextStart}:${nextWindow.map(getTrackIdentity).join('|')}:${crossfade}`
+  // Real decoded duration of the overlap track (current timeline is rebuilt from
+  // render results), so the tail in the next blob lines up sample-close with where
+  // the current blob gets cut at swap time.
+  const overlapDuration =
+    continuousPlayback.durations[windowSize - 1] || getTrackDurationForTimeline(nextWindow[0])
+  const startOffset = Math.max(0, overlapDuration - crossfade)
+
+  const key = `${nextStart}:${nextWindow.map(getTrackIdentity).join('|')}:${crossfade}:${startOffset.toFixed(2)}`
   if (continuousNextRenderKey === key) return // already rendering or ready
   continuousNextRenderKey = key
   continuousNextBlob = null
+  // Whatever was buffered on the idle element belongs to a window we are replacing.
+  clearPrimedPassiveWindow()
 
-  void renderContinuousBlob(nextWindow, crossfade, 0)
+  const bakeStartedAt = Date.now()
+  plog('bake:start', {
+    nextStart,
+    tracks: nextWindow.length,
+    crossfade,
+    startOffset: Number(startOffset.toFixed(2)),
+    hidden: typeof document !== 'undefined' ? document.hidden : null,
+  })
+
+  void renderContinuousBlob(nextWindow, crossfade, startOffset)
     .then((res) => {
       // We only keep the blob; a fresh object URL is minted at swap time.
       URL.revokeObjectURL(res.objectUrl)
+      plog('bake:done', {
+        nextStart,
+        ms: Date.now() - bakeStartedAt,
+        mb: Math.round(res.blob.size / 1048576),
+        stale: continuousNextRenderKey !== key,
+      })
       if (continuousNextRenderKey !== key) return
-      continuousNextBlob = { startIndex: nextStart, blob: res.blob, durations: res.durations }
+      continuousNextBlob = {
+        startIndex: nextStart,
+        blob: res.blob,
+        durations: res.durations,
+        startOffsetSec: startOffset,
+        tailSec: Math.max(0, (res.durations[0] || overlapDuration) - startOffset),
+      }
+      // Get it buffered on the idle element right away, so the boundary is a handoff.
+      void primeContinuousWindowOnPassive(key)
     })
-    .catch(() => {
+    .catch((error) => {
+      plog('bake:fail', { nextStart, ms: Date.now() - bakeStartedAt, error: String(error?.message || error) })
       if (continuousNextRenderKey === key) continuousNextRenderKey = null
     })
 }
@@ -384,6 +465,11 @@ const isAbortPlaybackError = (error: any) => {
 
 const reportCompletedPlay = (track?: Track | null) => {
   if (!isTrackEligibleForTopStats(track)) return
+  // En offline NO se intenta la petición: aunque es fire-and-forget, en offline
+  // el fetch no falla al instante (el navegador espera el timeout de conexión),
+  // y como esto corre al cambiar de pista se siente como una pausa de ~1s. La
+  // estadística de reproducción no es crítica; se omite sin más.
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return
   const key = `${track!.id}::${track!.url || ''}`
   const now = Date.now()
   const lastReportedAt = playReportCooldown.get(key) || 0
@@ -1375,10 +1461,63 @@ const prepareTrackOnPassive = async (engine: 'A' | 'B', track: Track) => {
   await waitUntilAudioReady(passive, 6000)
 }
 
+// Buffer the pre-rendered next window on the idle element so the boundary hop needs no
+// load()/decode work on the element that is actually sounding. Best-effort: if this
+// does not complete in time the boundary falls back to the in-place swap.
+const primeContinuousWindowOnPassive = async (key: string) => {
+  const pending = continuousNextBlob
+  if (!pending || continuousNextRenderKey !== key) return
+  // iOS keeps a single media element alive while locked, so priming the idle element
+  // there would fight the lockscreen renderer — that surface keeps the in-place swap.
+  if (!canUseDualAudioOnCurrentSurface()) {
+    plog('prime:skip', {
+      reason: 'no-dual-audio',
+      hidden: typeof document !== 'undefined' ? document.hidden : null,
+    })
+    return
+  }
+  if (continuousPassivePrimed?.key === key || continuousPassivePrimeInFlight === key) return
+  continuousPassivePrimeInFlight = key
+
+  const engine: 'A' | 'B' = activeEngine === 'A' ? 'B' : 'A'
+  const passive = engine === 'A' ? audioA : audioB
+  const primeStartedAt = Date.now()
+  plog('prime:start', { engine, startIndex: pending.startIndex })
+  try {
+    passive.pause()
+    assignObjectUrlSource(engine, URL.createObjectURL(pending.blob))
+    passive.load()
+    // Stays silent until the handoff; the blob already carries the baked crossfade, so
+    // it is brought to full volume at swap time rather than here.
+    setEngineVolume(engine, 0)
+    await waitUntilAudioReady(passive, 8000)
+    // A newer render (or a stop/queue change) landed while we were buffering.
+    if (continuousNextRenderKey !== key || continuousNextBlob !== pending) {
+      plog('prime:stale', { engine, ms: Date.now() - primeStartedAt })
+      return
+    }
+    continuousPassivePrimed = { key, engine, startIndex: pending.startIndex }
+    plog('prime:ready', { engine, ms: Date.now() - primeStartedAt, readyState: passive.readyState })
+  } catch (error) {
+    // Ignored on purpose — the in-place swap remains as the fallback.
+    plog('prime:fail', {
+      engine,
+      ms: Date.now() - primeStartedAt,
+      error: String((error as Error)?.message || error),
+    })
+  } finally {
+    if (continuousPassivePrimeInFlight === key) continuousPassivePrimeInFlight = null
+  }
+}
+
 const triggerPrefetch = (state: PlayerState) => {
   if (!canUseDualAudioOnCurrentSurface()) return
   if (typeof document !== 'undefined' && document.hidden) return
   if (state.queue.length <= 1) return
+  // Continuous playback bakes every transition into the window blob and owns the idle
+  // element to buffer the next window. Preparing a single track on it here would evict
+  // that buffered window and turn the boundary back into an in-place reload.
+  if (continuousPlayback) return
 
   // Only prefetch for folders where the user explicitly enabled crossfade.
   // A scoped value of 0 must stay as normal sequential playback.
@@ -1504,42 +1643,118 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
   // Boundary transition using the pre-rendered next-window blob: a pure swap (no
   // re-render, no load()) so it stays audible while locked on iOS. Returns false
   // if no matching pre-rendered blob is ready (caller falls back to next()).
-  const swapToPrerenderedWindow = (): boolean => {
+  // The next blob overlaps the current one by the boundary track's tail, so the
+  // normal path fires this EARLY (tailSec before the current blob ends, from
+  // handleTimeUpdate) and lands right on the baked boundary crossfade —
+  // resumeAtSec keeps the tail audio aligned with how far the old blob got.
+  // Called at `ended` (fallback when the early trigger was missed) it replays the
+  // tail from 0: the fade-out under the next intro still reads as a crossfade.
+  const swapToPrerenderedWindow = (resumeAtSec = 0): boolean => {
     if (!continuousPlayback || !continuousNextBlob) return false
-    const expectedStart = continuousPlayback.startIndex + continuousPlayback.queue.length
+    const expectedStart = continuousPlayback.startIndex + continuousPlayback.queue.length - 1
     if (continuousNextBlob.startIndex !== expectedStart) return false
 
     const fullQueue = get().queue
     const startIndex = continuousNextBlob.startIndex
     const windowTracks = computeContinuousWindow(fullQueue, startIndex)
     if (windowTracks.length < 2) return false
+    if (windowTracks.length !== continuousNextBlob.durations.length) return false
 
     const firstTrack = windowTracks[0]
     const blob = continuousNextBlob.blob
     const durations = continuousNextBlob.durations
+    const startOffset = continuousNextBlob.startOffsetSec
     const crossfade = continuousPlayback.crossfadeSec
+    // Captured before the reset below clears it: usable only when this blob is already
+    // buffered on the genuinely idle element and both elements are available (iOS keeps
+    // just one alive while locked, so that surface stays on the in-place swap).
+    const primedCandidate =
+      continuousPassivePrimed &&
+      continuousPassivePrimed.startIndex === startIndex &&
+      continuousPassivePrimed.engine !== activeEngine &&
+      canUseDualAudioOnCurrentSurface()
+        ? continuousPassivePrimed
+        : null
+    // Re-check readiness at the boundary itself: a buffer evicted under memory pressure
+    // would otherwise turn the handoff into a stall. Not ready → in-place swap.
+    const primedAudio = primedCandidate
+      ? primedCandidate.engine === 'A'
+        ? audioA
+        : audioB
+      : null
+    const primed =
+      primedCandidate && primedAudio && primedAudio.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA
+        ? primedCandidate
+        : null
     resetContinuousNextRender()
 
     const requestSeq = ++playRequestSeq
-    continuousPlayback = buildContinuousTimeline(fullQueue, startIndex, crossfade, 0, windowTracks.length, durations)
+    continuousPlayback = buildContinuousTimeline(
+      fullQueue,
+      startIndex,
+      crossfade,
+      startOffset,
+      windowTracks.length,
+      durations,
+    )
     continuousBlob = blob
     continuousSeekTargetSec = null
+    // The new blob restarts the timeline, so the watchdog's previous sample is not
+    // comparable — the boundary itself is measured by swap:playing instead.
+    lastContinuousTickWallMs = 0
 
-    const active = getActive()
-    // Fresh object URL + no load(): mirrors the proven background next/prev path.
-    assignObjectUrlSource(activeEngine, URL.createObjectURL(blob))
-    try { active.currentTime = 0 } catch {}
-    ensureEngineAudible(activeEngine)
+    const resumeAt = Math.max(0, resumeAtSec)
+    const previousAudio = getActive()
+    const nextEngine: 'A' | 'B' = primed ? primed.engine : activeEngine
+    const nextAudio = nextEngine === 'A' ? audioA : audioB
+
+    const swapStartedAt = Date.now()
+    plog('swap:start', {
+      path: primed ? 'primed-handoff' : 'in-place-reload',
+      // Distinguishes "priming never ran" (iOS locked) from "primed but not usable".
+      hadCandidate: !!primedCandidate,
+      candidateReadyState: primedAudio ? primedAudio.readyState : null,
+      startIndex,
+      resumeAt: Number(resumeAt.toFixed(3)),
+      hidden: typeof document !== 'undefined' ? document.hidden : null,
+    })
+
+    if (primed) {
+      // Element already holds this blob decoded and buffered, so this seek stays inside
+      // local data and play() starts on the next audio callback instead of running a
+      // full load. The incoming blob opens with the SAME tail the outgoing element is
+      // still playing, so the old one is stopped in this same tick — letting them
+      // overlap would play that tail twice.
+      try { nextAudio.currentTime = resumeAt } catch {}
+      ensureEngineAudible(nextEngine)
+      try { previousAudio.pause() } catch {}
+      activeEngine = nextEngine
+    } else {
+      // Fresh object URL + no load(): mirrors the proven background next/prev path.
+      assignObjectUrlSource(activeEngine, URL.createObjectURL(blob))
+      try { nextAudio.currentTime = resumeAt } catch {}
+      ensureEngineAudible(activeEngine)
+    }
     set({
+      // firstTrack is the same track that was already playing (the overlap), so the
+      // UI/lockscreen don't flicker and its progress continues from the tail start.
       currentTrack: firstTrack,
       queueIndex: startIndex,
       duration: getTrackDurationForTimeline(firstTrack),
-      progress: 0,
+      progress: startOffset + resumeAt,
       isBuffering: false,
     })
     setNowPlayingMetadata(firstTrack)
-    void active.play()
+    void nextAudio.play()
       .then(() => {
+        // playMs is the headline number: how long the incoming element took to actually
+        // start. That is the audible hole at the boundary.
+        plog('swap:playing', {
+          path: primed ? 'primed-handoff' : 'in-place-reload',
+          playMs: Date.now() - swapStartedAt,
+          currentTime: Number((nextAudio.currentTime || 0).toFixed(3)),
+          readyState: nextAudio.readyState,
+        })
         if (requestSeq !== playRequestSeq) return
         set({ isPlaying: true, isBuffering: false })
         setMediaSessionPlaybackState(true)
@@ -1547,7 +1762,12 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
         // Prepare the window after this one.
         prerenderNextContinuousWindow(get().queue)
       })
-      .catch(() => {})
+      .catch((error) => {
+        plog('swap:playfail', {
+          ms: Date.now() - swapStartedAt,
+          error: String((error as Error)?.message || error),
+        })
+      })
     return true
   }
 
@@ -1571,6 +1791,69 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
         return
       }
       const totalTime = Number.isFinite(audio.currentTime) ? audio.currentTime : 0
+      // Stall watchdog. timeupdate fires ~4x/s while audio advances. If wall-clock moved
+      // well past what the element played, output genuinely stopped — that is the dropout
+      // being chased, captured with its real length whatever the cause. Robust to iOS
+      // throttling JS while locked: throttling delays the tick but audio still advances,
+      // so only a real stop makes audioMs fall behind wallMs.
+      const nowWall = Date.now()
+      if (lastContinuousTickWallMs > 0 && !audio.paused) {
+        const wallDelta = nowWall - lastContinuousTickWallMs
+        const audioDelta = (totalTime - lastContinuousTickTime) * 1000
+        if (wallDelta > 500 && audioDelta >= 0 && audioDelta < wallDelta * 0.6) {
+          plog('stall', {
+            wallMs: wallDelta,
+            audioMs: Math.round(audioDelta),
+            gapMs: Math.round(wallDelta - audioDelta),
+            at: Number(totalTime.toFixed(2)),
+            readyState: audio.readyState,
+            hidden: typeof document !== 'undefined' ? document.hidden : null,
+          })
+        }
+      }
+      lastContinuousTickWallMs = nowWall
+      lastContinuousTickTime = totalTime
+      const lastIdx = continuousPlayback.durations.length - 1
+      const blobTotal =
+        Number.isFinite(audio.duration) && audio.duration > 0
+          ? audio.duration
+          : (continuousPlayback.starts[lastIdx] || 0) + (continuousPlayback.durations[lastIdx] || 0)
+      const remaining = blobTotal - totalTime
+      // Retry the next-window pre-render if a previous attempt failed (e.g. a
+      // network hiccup mid-bake) — otherwise one failure would silently turn the
+      // upcoming boundary into a hard cut despite plenty of time to bake again.
+      if (!continuousNextBlob && !continuousNextRenderKey && !audio.paused && remaining > 0 && remaining < 45) {
+        prerenderNextContinuousWindow(state.queue)
+      }
+      // Blob is baked but not buffered on the idle element yet — priming was skipped
+      // (app was backgrounded when the bake landed) or it failed. Retry while there is
+      // still room, so the boundary stays a handoff instead of an in-place reload.
+      if (
+        continuousNextBlob &&
+        continuousNextRenderKey &&
+        !continuousPassivePrimed &&
+        !continuousPassivePrimeInFlight &&
+        !audio.paused &&
+        remaining > 0 &&
+        remaining < 45
+      ) {
+        void primeContinuousWindowOnPassive(continuousNextRenderKey)
+      }
+      // Boundary crossfade: the pre-rendered next blob STARTS with this blob's
+      // final track tail fading into the next track, so swap tailSec before this
+      // blob ends — the listener hears that baked crossfade instead of the old
+      // hard cut between windows. resumeAt compensates timeupdate granularity so
+      // the tail picks up exactly where this blob was cut.
+      if (
+        continuousNextBlob &&
+        continuousNextBlob.tailSec > 0 &&
+        !audio.paused &&
+        remaining > 0.05 &&
+        remaining <= continuousNextBlob.tailSec
+      ) {
+        const resumeAt = Math.max(0, continuousNextBlob.tailSec - remaining)
+        if (swapToPrerenderedWindow(resumeAt)) return
+      }
       const mapped = mapContinuousTime(continuousPlayback, totalTime)
       if (mapped.track) {
         const absoluteIndex = continuousPlayback.startIndex + mapped.index
@@ -1829,10 +2112,13 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
     const state = get()
     if (!state.currentTrack) return
     if (continuousPlayback) {
-      reportCompletedPlay(state.currentTrack)
       // Prefer the pre-rendered next window — a pure swap that stays audible while
-      // the screen is locked (no re-render / no network in the background).
+      // the screen is locked (no re-render / no network in the background). It is
+      // attempted BEFORE reporting the completed play: the next blob starts with
+      // this same track's tail, so its completion is reported by the track
+      // transition inside the new blob (avoids double counting).
       if (state.crossfadeSec > 0 && swapToPrerenderedWindow()) return
+      reportCompletedPlay(state.currentTrack)
       const hasMoreInQueue = state.queue.length > 1 && state.queueIndex < state.queue.length - 1
       if (hasMoreInQueue && state.crossfadeSec > 0) {
         get().next()
@@ -1919,6 +2205,24 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
 
   // Wire events
   const allowAggressiveRecovery = !isIOSDevice()
+
+  // Diagnostics only: what the browser itself reports around the dropout. Attached to
+  // both elements and tagged with which one is active, so a stall on the idle element
+  // (harmless) is never confused with one on the audible path.
+  ;(['A', 'B'] as const).forEach((eng) => {
+    const el = eng === 'A' ? audioA : audioB
+    ;(['waiting', 'stalled', 'suspend', 'emptied', 'ended', 'playing', 'pause'] as const).forEach((evt) => {
+      el.addEventListener(evt, () => {
+        plog(`el:${evt}`, {
+          engine: eng,
+          active: eng === activeEngine,
+          currentTime: Number((el.currentTime || 0).toFixed(2)),
+          readyState: el.readyState,
+        })
+      })
+    })
+  })
+
   audioA.addEventListener('timeupdate', handleTimeUpdate('A'))
   audioB.addEventListener('timeupdate', handleTimeUpdate('B'))
   
@@ -2680,7 +2984,13 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
       }
       const next = (queueIndex + 1) % queue.length
       set({ queueIndex: next })
-      if (continuousPlayback && crossfadeSec > 0) {
+      // Always retry continuous/crossfade mode when the user has it enabled — not
+      // only when `continuousPlayback` is already truthy. A transient render
+      // failure (network hiccup, decode error) falls back to plain play() and
+      // nulls continuousPlayback; gating on it here would leave crossfade
+      // permanently disabled for the rest of the queue instead of self-healing
+      // on the next track boundary.
+      if (crossfadeSec > 0) {
         playContinuous(queue[next], queue, crossfadeSec)
         return
       }

@@ -227,20 +227,20 @@ export default function Profile() {
           <p className="text-xl font-black truncate">
             {authUser?.name} {authUser?.lastName}
           </p>
-          {authUser?.username && <p className="text-sm text-gray-400 truncate">@{authUser.username}</p>}
+          {authUser?.username && <p className="text-sm theme-text-muted truncate">@{authUser.username}</p>}
         </div>
       </div>
 
       <div className="px-4 mt-8">
-        <h2 className="text-xs font-bold uppercase tracking-wider text-gray-400 mb-3">Cuenta</h2>
+        <h2 className="text-xs font-bold uppercase tracking-wider theme-text-muted mb-3">Cuenta</h2>
         <div className="rounded-2xl theme-surface border border-white/10 p-4">
-          <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Usuario</label>
+          <label className="text-xs theme-text-muted font-semibold uppercase tracking-wider">Usuario</label>
           <input
             value={username}
             onChange={(e) => setUsername(e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 24))}
             placeholder="usuario"
             disabled={savingUsername || !canEditProfile}
-            className="w-full mt-1 bg-[#1c1f26] rounded-lg px-4 py-3 outline-none disabled:opacity-60"
+            className="w-full mt-1 theme-surface border rounded-lg px-4 py-3 outline-none disabled:opacity-60"
           />
           <div
             className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out ${
@@ -276,7 +276,7 @@ export default function Profile() {
       </div>
 
       <div className="px-4 mt-6">
-        <h2 className="text-xs font-bold uppercase tracking-wider text-gray-400 mb-2">Redes sociales</h2>
+        <h2 className="text-xs font-bold uppercase tracking-wider theme-text-muted mb-2">Redes sociales</h2>
         <div className="space-y-1.5">
           {socialsLoading ? (
             SOCIAL_NETWORKS.map((network) => (
@@ -314,12 +314,12 @@ export default function Profile() {
                   <span className="flex-1 min-w-0">
                     <p className="text-sm font-semibold leading-tight">{network.label}</p>
                     {value ? (
-                      <p className="text-xs text-gray-400 truncate">@{value}</p>
+                      <p className="text-xs theme-text-muted truncate">@{value}</p>
                     ) : (
-                      <p className="text-xs text-gray-500">No agregado</p>
+                      <p className="text-xs theme-text-muted">No agregado</p>
                     )}
                   </span>
-                  <Icon name={isEditing ? 'expand_less' : 'expand_more'} className="text-gray-400 text-[18px]" />
+                  <Icon name={isEditing ? 'expand_less' : 'expand_more'} className="theme-text-muted text-[18px]" />
                 </button>
                 <div
                   className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out ${
@@ -329,13 +329,13 @@ export default function Profile() {
                   <div className="overflow-hidden">
                     <div className="flex items-center gap-2 px-2.5 pb-2.5">
                       <div className="relative flex-1">
-                        <span className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-500 text-sm">@</span>
+                        <span className="absolute left-3 top-1/2 -translate-y-1/2 theme-text-muted text-sm">@</span>
                         <input
                           value={socialDraft}
                           onChange={(e) => setSocialDraft(e.target.value)}
                           placeholder="usuario"
                           autoFocus={isEditing}
-                          className="w-full bg-[#1c1f26] rounded-lg pl-7 pr-3 py-2 text-sm outline-none"
+                          className="w-full theme-surface border rounded-lg pl-7 pr-3 py-2 text-sm outline-none"
                         />
                       </div>
                       <button
@@ -364,7 +364,7 @@ export default function Profile() {
 
       {canChangePassword && (
         <div className="px-4 mt-6">
-          <h2 className="text-xs font-bold uppercase tracking-wider text-gray-400 mb-3">Seguridad</h2>
+          <h2 className="text-xs font-bold uppercase tracking-wider theme-text-muted mb-3">Seguridad</h2>
           <button
             onClick={() => navigate('/account/change-password')}
             className="w-full flex items-center justify-between rounded-2xl theme-surface border border-white/10 p-4 theme-pressable"
@@ -373,25 +373,25 @@ export default function Profile() {
               <Icon name="lock_reset" className="text-xtreme-green text-[20px]" />
               Cambiar contraseña
             </span>
-            <Icon name="chevron_right" className="text-gray-400" />
+            <Icon name="chevron_right" className="theme-text-muted" />
           </button>
         </div>
       )}
 
       <div className="px-4 mt-6">
-        <h2 className="text-xs font-bold uppercase tracking-wider text-gray-400 mb-3">Información</h2>
+        <h2 className="text-xs font-bold uppercase tracking-wider theme-text-muted mb-3">Información</h2>
         <div className="rounded-2xl theme-surface border border-white/10 divide-y divide-white/10">
           <div className="flex items-center gap-3 p-4">
-            <Icon name="mail" className="text-gray-400 text-[18px] shrink-0" />
-            <span className="text-sm text-gray-400 flex-1">Correo</span>
+            <Icon name="mail" className="theme-text-muted text-[18px] shrink-0" />
+            <span className="text-sm theme-text-muted flex-1">Correo</span>
             <span className="text-sm font-semibold truncate ml-3">{authUser?.email}</span>
           </div>
 
           <div>
             {phoneLoading ? (
               <div className="flex items-center gap-3 p-4">
-                <Icon name="call" className="text-gray-400 text-[18px] shrink-0" />
-                <span className="text-sm text-gray-400 flex-1">Teléfono</span>
+                <Icon name="call" className="theme-text-muted text-[18px] shrink-0" />
+                <span className="text-sm theme-text-muted flex-1">Teléfono</span>
                 <Skeleton className="h-3 w-24" />
               </div>
             ) : (
@@ -401,14 +401,14 @@ export default function Profile() {
                 disabled={!canEditProfile}
                 className="w-full flex items-center gap-3 p-4 text-left disabled:opacity-70"
               >
-                <Icon name="call" className="text-gray-400 text-[18px] shrink-0" />
-                <span className="text-sm text-gray-400 flex-1">Teléfono</span>
+                <Icon name="call" className="theme-text-muted text-[18px] shrink-0" />
+                <span className="text-sm theme-text-muted flex-1">Teléfono</span>
                 {phone.number ? (
                   <span className="text-sm font-semibold truncate ml-3">{phone.prefix}-{phone.number}</span>
                 ) : (
-                  <span className="text-sm text-gray-500 ml-3">No agregado</span>
+                  <span className="text-sm theme-text-muted ml-3">No agregado</span>
                 )}
-                <Icon name={editingPhone ? 'expand_less' : 'expand_more'} className="text-gray-400 text-[18px] shrink-0" />
+                <Icon name={editingPhone ? 'expand_less' : 'expand_more'} className="theme-text-muted text-[18px] shrink-0" />
               </button>
             )}
             <div
@@ -421,7 +421,7 @@ export default function Profile() {
                   <select
                     value={phonePrefixDraft}
                     onChange={(e) => setPhonePrefixDraft(e.target.value)}
-                    className="bg-[#1c1f26] rounded-lg px-2.5 py-2 text-sm outline-none shrink-0"
+                    className="theme-surface border rounded-lg px-2.5 py-2 text-sm outline-none shrink-0"
                   >
                     {PHONE_PREFIXES.map((prefix) => (
                       <option key={prefix} value={prefix}>{prefix}</option>
@@ -434,7 +434,7 @@ export default function Profile() {
                     inputMode="numeric"
                     maxLength={7}
                     autoFocus={editingPhone}
-                    className="flex-1 min-w-0 bg-[#1c1f26] rounded-lg px-3 py-2 text-sm outline-none"
+                    className="flex-1 min-w-0 theme-surface border rounded-lg px-3 py-2 text-sm outline-none"
                   />
                   <button
                     onClick={cancelEditPhone}
@@ -457,8 +457,8 @@ export default function Profile() {
           </div>
 
           <div className="flex items-center gap-3 p-4">
-            <Icon name="badge" className="text-gray-400 text-[18px] shrink-0" />
-            <span className="text-sm text-gray-400 flex-1">Rol</span>
+            <Icon name="badge" className="theme-text-muted text-[18px] shrink-0" />
+            <span className="text-sm theme-text-muted flex-1">Rol</span>
             <div className="flex items-center gap-2">
               <span className="text-sm font-semibold">{ROLE_LABELS[authUser?.role || ''] || 'Sin rol'}</span>
               {authUser?.permissions?.includes('dj_master_access') && (
@@ -470,7 +470,7 @@ export default function Profile() {
       </div>
 
       {toast && (
-        <div className="fixed bottom-36 left-1/2 -translate-x-1/2 bg-[#282828] text-white text-sm font-semibold px-5 py-2.5 rounded-full shadow-xl z-[230] fade-in-up">
+        <div className="fixed bottom-36 left-1/2 -translate-x-1/2 theme-soft theme-text-primary text-sm font-semibold px-5 py-2.5 rounded-full shadow-xl z-[230] fade-in-up">
           {toast}
         </div>
       )}

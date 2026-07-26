@@ -139,7 +139,7 @@ function LongPressPinRow({
         <div
           className={
             isPinned
-              ? 'rounded-xl mt-1 mb-2 border shadow-[0_2px_10px_rgba(164,212,108,0.14)]'
+              ? 'rounded-xl mt-1 mb-2 border shadow-[0_2px_10px_rgba(158,254,60,0.14)]'
               : ''
           }
           style={
@@ -216,7 +216,7 @@ function ActionsDropdown({
           e.stopPropagation()
           onToggle()
         }}
-        className="w-10 h-10 rounded-full theme-soft theme-pressable text-white flex items-center justify-center border border-white/10 transition-all active:scale-95 shadow-[0_4px_14px_rgba(0,0,0,0.28)]"
+        className="w-10 h-10 rounded-full theme-soft theme-pressable theme-text-primary flex items-center justify-center border border-white/10 transition-all active:scale-95 shadow-[0_4px_14px_rgba(0,0,0,0.28)]"
         title="Más acciones"
       >
         <Icon name="more_vert" className="text-[20px]" />
@@ -398,6 +398,7 @@ export default function Library() {
   const viewMode = useLocalStore((s) => s.libraryViewMode)
   const setViewMode = useLocalStore((s) => s.setLibraryViewMode)
   const [libraryQuery, setLibraryQuery] = useState('')
+  const [showLibrarySearch, setShowLibrarySearch] = useState(false)
   const [showCreate, setShowCreate] = useState(false)
   const [addSongMenuOpen, setAddSongMenuOpen] = useState(false)
   const localAudioInputRef = useRef<HTMLInputElement>(null)
@@ -483,6 +484,7 @@ export default function Library() {
   const [renameDragging, setRenameDragging] = useState(false)
   const renameStartYRef = useRef<number | null>(null)
   const [collectionQuery, setCollectionQuery] = useState('')
+  const [showCollectionSearch, setShowCollectionSearch] = useState(false)
   const [openActionsMenuId, setOpenActionsMenuId] = useState<string | null>(null)
   const [collectionCrossfadeOpen, setCollectionCrossfadeOpen] = useState(false)
   const [bpmEditor, setBpmEditor] = useState<{ trackId: string; bpm: number } | null>(null)
@@ -509,6 +511,13 @@ export default function Library() {
   const canManageFolderPublic = permissions.includes('dj_folder_public_manage')
   const canManageAnyFolder = canManageFolderPrivate || canManageFolderPublic
   const canManageFolder = (isPublicFolder: boolean) => (isPublicFolder ? canManageFolderPublic : canManageFolderPrivate)
+  const isMasterDj = permissions.includes('dj_master_access')
+  // Un DJ sin dj_master_access no puede modificar (solo reproducir) una
+  // carpeta propia (pública o privada) que en realidad creó un Admin/Root en
+  // su nombre — dj_master_access permite crear una carpeta en el perfil de
+  // OTRO DJ (ver createDjSoldPlaylist en el backend).
+  const isFolderBlockedForDj = (playlist?: { createdByAdminOrRoot?: boolean } | null) =>
+    isDj && !isMasterDj && !!playlist?.createdByAdminOrRoot
   const canViewDjSold = canManageAnyFolder || permissions.includes('dj_promotion_manage')
   const canManageDjSold = canManageAnyFolder
   const canEditFolder = canManageAnyFolder
@@ -890,7 +899,7 @@ export default function Library() {
 
   const canEditCollectionTitle = !!activeCollection && (
     (activeCollection.kind === 'playlist' && canEditPlaylist) ||
-    (activeCollection.kind === 'shared' && activeCollection.id.startsWith('dj_sold_') && canManageFolder(activeDjSoldPlaylist?.isPublic ?? false))
+    (activeCollection.kind === 'shared' && activeCollection.id.startsWith('dj_sold_') && !activeCollection.readOnly && canManageFolder(activeDjSoldPlaylist?.isPublic ?? false))
   )
 
   const startCollectionTitleEdit = () => {
@@ -1461,6 +1470,7 @@ export default function Library() {
       title: sold.name,
       subtitle: `${sold.tracks.length} canciones · Mis pistas`,
       coverUrl: sold.coverUrl,
+      readOnly: isFolderBlockedForDj(sold),
       backToDjProfileId: routeUserId,
       backToDjProfileTab: routeVisibility === 'private' ? 'private' : 'public',
       groups: [{ id: sold.id, name: sold.name, tracks: sold.tracks }],
@@ -1587,8 +1597,18 @@ export default function Library() {
 
   // Private carpetas/promotions previewed from the DJ directory: instructors get
   // no playback at all there (admins can still preview-play for QA).
-  const canPlayInActiveCollection = (collection?: CollectionView | null) =>
-    !collection?.hidePlayback || isAdmin
+  const canPlayInActiveCollection = (collection?: CollectionView | null) => {
+    if (!collection) return false
+    // Carpetas DJ compartidas/promocionadas: el backend marca canPlay por pista
+    // según el rol (dueño/master/pública/comprador de promoción = true; vista
+    // previa de carpeta privada para el resto = false). Esa bandera es la
+    // autoridad, sin importar desde dónde se abrió la carpeta.
+    if (collection.id.startsWith('dj_shared_')) {
+      const firstTrack = collection.groups[0]?.tracks[0]
+      if (firstTrack) return firstTrack.canPlay === true || isAdmin
+    }
+    return !collection.hidePlayback || isAdmin
+  }
 
   const selectCollectionCrossfade = (seconds: number) => {
     if (activeCollectionCrossfadeScope) {
@@ -1644,6 +1664,7 @@ export default function Library() {
         if (!canUpload) return
         await handleDeleteUploadedTrack(sourceId, removeTrackId)
       } else if (activeCollection.kind === 'shared' && activeCollection.id.startsWith('dj_sold_') && sourceId) {
+        if (activeCollection.readOnly) return
         await handleDeleteDjSoldTrack(sourceId, removeTrackId)
       } else if (activeCollection.kind === 'mix' && sourceId) {
         const headers = useAuthStore.getState().getHeaders()
@@ -2580,7 +2601,7 @@ export default function Library() {
       !collectionQuery.trim() &&
       !activeCollection.isClipMix &&
       (['liked', 'playlist', 'uploaded', 'mix'].includes(activeCollection.kind) ||
-        (activeCollection.kind === 'shared' && activeCollection.id.startsWith('dj_sold_') && canViewDjSold))
+        (activeCollection.kind === 'shared' && activeCollection.id.startsWith('dj_sold_') && canViewDjSold && !activeCollection.readOnly))
 
     const initMixClipDrafts = () => {
       const seedClipMix = relatedClipMixes[0] || null
@@ -2712,9 +2733,15 @@ export default function Library() {
         setMixClipSubmitting(false)
       }
     }
+    // Carpetas del DJ (públicas o privadas): cover y título más chicos que el resto
+    // de colecciones — en pantalla de teléfono el hero grande dejaba la lista de
+    // canciones fuera de la vista sin hacer scroll.
+    const isDjFolderHero =
+      activeCollection.kind === 'shared' &&
+      (activeCollection.id.startsWith('dj_sold_') || activeCollection.id.startsWith('dj_shared_'))
     return (
       <div className="theme-app-bg h-[calc(100dvh-56px)] flex flex-col overflow-visible">
-        <div className="shrink-0 relative theme-collection-hero p-5 pb-8">
+        <div className={`shrink-0 relative theme-collection-hero ${isDjFolderHero ? 'p-4 pb-4' : 'p-5 pb-8'}`}>
           <button
             onClick={goBackFromCollection}
             className="theme-floating-back"
@@ -2722,31 +2749,15 @@ export default function Library() {
             <Icon name="arrow_back" />
           </button>
           {activeCollection.coverUrl && (
-            <div className="pt-4 flex justify-center">
+            <div className={`${isDjFolderHero ? 'pt-2' : 'pt-4'} flex justify-center`}>
               <div
-                className={`w-full ${
-                  activeCollection.kind === 'shared' &&
-                  (activeCollection.id.startsWith('dj_sold_') || activeCollection.id.startsWith('dj_shared_'))
-                    ? 'max-w-[170px]'
-                    : 'max-w-[260px]'
-                } aspect-square rounded-2xl overflow-hidden player-surface-strong`}
+                className={`w-full ${isDjFolderHero ? 'max-w-[92px]' : 'max-w-[260px]'} aspect-square rounded-2xl overflow-hidden player-surface-strong`}
               >
                 <img src={activeCollection.coverUrl} alt="" className="w-full h-full object-cover" />
               </div>
             </div>
           )}
-          <div className={`flex items-center gap-2 ${activeCollection.coverUrl ? 'mt-4' : 'pt-14 pl-10'}`}>
-            <div className="flex-1 h-12 rounded-xl theme-hero-search px-3 flex items-center gap-2">
-              <Icon name="search" className="theme-hero-search-icon" />
-              <input
-                value={collectionQuery}
-                onChange={(e) => setCollectionQuery(e.target.value)}
-                placeholder={`Buscar en ${activeCollection.title}`}
-                className="flex-1 bg-transparent outline-none text-sm theme-hero-search-input"
-              />
-            </div>
-          </div>
-          <div className="mt-8 pr-2">
+          <div className={`${activeCollection.coverUrl ? (isDjFolderHero ? 'mt-3' : 'mt-8') : 'pt-14 pl-10'} pr-2`}>
             {collectionTitleEditor && canEditCollectionTitle ? (
               <div className="flex items-center gap-2">
                 <input
@@ -2761,7 +2772,7 @@ export default function Library() {
                   }}
                   maxLength={120}
                   autoFocus
-                  className="flex-1 min-w-0 h-11 bg-transparent border-0 shadow-none outline-none px-0 text-3xl sm:text-5xl font-black leading-tight theme-collection-hero-title placeholder:text-white/35"
+                  className={`flex-1 min-w-0 h-11 bg-transparent border-0 shadow-none outline-none px-0 font-black leading-tight theme-collection-hero-title placeholder:text-white/35 ${isDjFolderHero ? 'text-xl sm:text-2xl' : 'text-3xl sm:text-5xl'}`}
                   placeholder="Nombre"
                 />
                 <button
@@ -2782,7 +2793,7 @@ export default function Library() {
               </div>
             ) : (
               <div className="flex items-start gap-2">
-                <h1 className="flex-1 min-w-0 text-3xl sm:text-5xl font-black leading-tight break-words theme-collection-hero-title">{activeCollection.title}</h1>
+                <h1 className={`flex-1 min-w-0 font-black leading-tight break-words theme-collection-hero-title ${isDjFolderHero ? 'text-xl sm:text-2xl' : 'text-3xl sm:text-5xl'}`}>{activeCollection.title}</h1>
                 {canEditCollectionTitle && (
                   <button
                     onClick={startCollectionTitleEdit}
@@ -2794,11 +2805,11 @@ export default function Library() {
                 )}
               </div>
             )}
-            <p className="mt-2 theme-collection-hero-subtitle">{activeCollection.subtitle}</p>
+            <p className={`${isDjFolderHero ? 'mt-1 text-xs' : 'mt-2'} theme-collection-hero-subtitle`}>{activeCollection.subtitle}</p>
           </div>
         </div>
 
-        <div className="shrink-0 px-4 mt-2 mb-3 flex items-center justify-between">
+        <div className={`shrink-0 px-4 ${isDjFolderHero ? 'mt-1 mb-1' : 'mt-2 mb-3'} flex items-center justify-between`}>
           {(!activeCollection.readOnly || activeCollection.id.startsWith('dj_shared_')) && !activeCollection.hidePlayback && (
             <button
               onClick={async () => {
@@ -2818,22 +2829,30 @@ export default function Library() {
             </button>
           )}
           <div className="flex items-center gap-2">
+            <button
+              onClick={() => setShowCollectionSearch((v) => !v)}
+              className={`w-12 h-12 rounded-full flex items-center justify-center transition-colors ${showCollectionSearch ? 'theme-chip-active' : 'theme-soft theme-pressable'}`}
+              title="Buscar"
+              aria-label={`Buscar en ${activeCollection.title}`}
+            >
+              <Icon name="search" className="text-[22px]" />
+            </button>
             {activeCollection.kind === 'draft' && (
               <button
                 onClick={() => void syncActiveDraft()}
-                className="w-12 h-12 rounded-full bg-xtreme-green text-black flex items-center justify-center shadow-[0_0_14px_rgba(164,212,108,0.24)]"
+                className="w-12 h-12 rounded-full bg-xtreme-green text-black flex items-center justify-center shadow-[0_0_14px_rgba(158,254,60,0.24)]"
                 title="sincronizar"
               >
                 <Icon name="sync" className="text-[24px]" />
               </button>
             )}
-            {activeCollection.kind === 'shared' && activeCollection.id.startsWith('dj_sold_') && (
+            {activeCollection.kind === 'shared' && activeCollection.id.startsWith('dj_sold_') && !activeCollection.readOnly && (
               <button
                 onClick={() => {
                   if (!activeCollection.sourceId || syncingDjSoldPlaylistId === activeCollection.sourceId) return
                   void syncDjSoldLibrary(activeCollection.sourceId)
                 }}
-                className="w-12 h-12 rounded-full bg-xtreme-green text-black flex items-center justify-center shadow-[0_0_14px_rgba(164,212,108,0.24)]"
+                className="w-12 h-12 rounded-full bg-xtreme-green text-black flex items-center justify-center shadow-[0_0_14px_rgba(158,254,60,0.24)]"
                 title="sincronizar"
                 >
                   <Icon
@@ -2851,7 +2870,7 @@ export default function Library() {
                     return next
                   })
                 }}
-                className={`w-12 h-12 rounded-full flex items-center justify-center shadow-[0_0_14px_rgba(164,212,108,0.24)] ${mixClipOpen ? 'bg-xtreme-blue text-white' : 'bg-xtreme-green text-black'}`}
+                className={`w-12 h-12 rounded-full flex items-center justify-center shadow-[0_0_14px_rgba(158,254,60,0.24)] ${mixClipOpen ? 'bg-xtreme-blue text-white' : 'bg-xtreme-green text-black'}`}
                 title="recortar mix"
               >
                 <Icon name="content_cut" className="text-[24px]" />
@@ -2861,7 +2880,7 @@ export default function Library() {
               <div className="relative">
                 <button
                   onClick={() => setCollectionCrossfadeOpen((prev) => !prev)}
-                  className={`relative w-12 h-12 rounded-full flex items-center justify-center shadow-[0_0_14px_rgba(164,212,108,0.24)] ${
+                  className={`relative w-12 h-12 rounded-full flex items-center justify-center shadow-[0_0_14px_rgba(158,254,60,0.24)] ${
                     activeCollectionCrossfadeSec > 0 ? 'bg-xtreme-blue text-white' : 'bg-xtreme-green text-black'
                   }`}
                   title={activeCollectionCrossfadeSec > 0 ? `Crossfade ${activeCollectionCrossfadeSec}s` : 'Seleccionar crossfade'}
@@ -2886,7 +2905,7 @@ export default function Library() {
                           className={`h-9 rounded-xl text-xs font-black transition-colors ${
                             activeCollectionCrossfadeSec === seconds
                               ? 'bg-xtreme-green text-black'
-                              : 'theme-soft theme-pressable text-white'
+                              : 'theme-soft theme-pressable theme-text-primary'
                           }`}
                         >
                           {seconds === 0 ? 'Off' : `${seconds}s`}
@@ -2905,7 +2924,7 @@ export default function Library() {
                     ? togglePlay()
                     : playWithCollectionCrossfade(activeCollection, allTracks[0], allTracks)
                 }}
-                className="w-12 h-12 rounded-full bg-xtreme-green text-black flex items-center justify-center shadow-[0_0_14px_rgba(164,212,108,0.24)]"
+                className="w-12 h-12 rounded-full bg-xtreme-green text-black flex items-center justify-center shadow-[0_0_14px_rgba(158,254,60,0.24)]"
               >
                 <Icon name={currentTrack?.id === allTracks[0]?.id && isPlaying ? 'pause' : 'play_arrow'} className="text-[24px]" />
               </button>
@@ -2940,7 +2959,7 @@ export default function Library() {
                     }
                     showToast('Esta sección no permite subir archivos')
                   }}
-                  className="w-12 h-12 rounded-full bg-xtreme-green text-black flex items-center justify-center shadow-[0_0_14px_rgba(164,212,108,0.24)]"
+                  className="w-12 h-12 rounded-full bg-xtreme-green text-black flex items-center justify-center shadow-[0_0_14px_rgba(158,254,60,0.24)]"
                   title="subir cancion"
                 >
                   <Icon name="add" className="text-[24px]" />
@@ -2952,6 +2971,25 @@ export default function Library() {
             )}
           </div>
         </div>
+
+        {showCollectionSearch && (
+          <div className="shrink-0 px-4 pb-3 flex items-center gap-2">
+            <Icon name="search" className="theme-text-muted text-lg" />
+            <input
+              value={collectionQuery}
+              onChange={(e) => setCollectionQuery(e.target.value)}
+              placeholder={`Buscar en ${activeCollection.title}`}
+              autoFocus
+              className="flex-1 h-9 bg-transparent border-0 outline-none text-sm placeholder:text-[color:var(--text-muted)]"
+              style={{ color: 'var(--text-primary)' }}
+            />
+            {collectionQuery && (
+              <button onClick={() => setCollectionQuery('')} className="theme-text-muted" aria-label="Limpiar búsqueda">
+                <Icon name="close" className="text-lg" />
+              </button>
+            )}
+          </div>
+        )}
 
         <div className="flex-1 overflow-y-auto no-scrollbar pb-40">
           <div className="px-3 mt-2">
@@ -3020,7 +3058,7 @@ export default function Library() {
                                     )}
                                     <div className="flex-1 min-w-0">
                                       <div className="flex items-center gap-1.5 min-w-0">
-                                        <p className={`text-[15px] font-semibold truncate ${currentTrack?.id === song.id ? 'text-xtreme-green' : 'text-white'}`}>
+                                        <p className={`text-[15px] font-semibold truncate ${currentTrack?.id === song.id ? 'text-xtreme-green' : 'theme-text-primary'}`}>
                                           {song.title}
                                         </p>
                                         {canManagePromotions && activeCollection.kind === 'shared' && activeCollection.id.startsWith('dj_sold_') && !!activeCollection.sourceId && myPromotionByPlaylistId.has(String(activeCollection.sourceId)) && (
@@ -3110,25 +3148,6 @@ export default function Library() {
                                       </button>
                                     ) : (
                                     <>
-                                    <button
-                                      onClick={async (e) => {
-                                        e.preventDefault()
-                                        e.stopPropagation()
-                                        setOpenActionsMenuId(null)
-                                          try {
-                                            await ensureTrackCached(song)
-                                          } catch {
-                                            showToast('No se pudo descargar')
-                                          }
-                                        }}
-                                      className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
-                                    >
-                                        {renderDownloadIcon({
-                                          loading: isOfflineLoading(`track:${song.id}`),
-                                          failed: !!offlineFailedTrackIds[song.id],
-                                        })}
-                                        <span>Descargar</span>
-                                      </button>
                                       {canLike && activeCollection.kind !== 'draft' && (!activeCollection.id.startsWith('dj_shared_') || song.canPlay) && (
                                         <button
                                           onClick={(e) => {
@@ -3615,7 +3634,7 @@ export default function Library() {
         </div>
 
         {toast && (
-          <div className="fixed bottom-36 left-1/2 -translate-x-1/2 theme-soft text-white text-sm font-semibold px-5 py-2.5 rounded-full shadow-xl z-[70] fade-in-up">
+          <div className="fixed bottom-36 left-1/2 -translate-x-1/2 theme-soft theme-text-primary text-sm font-semibold px-5 py-2.5 rounded-full shadow-xl z-[70] fade-in-up">
             {toast}
           </div>
         )}
@@ -3751,6 +3770,10 @@ export default function Library() {
                     title: pl.name,
                     subtitle: `${pl.tracks.length} canciones · DJ ${pl.djUser.username || pl.djUser.name}`,
                     coverUrl: pl.coverUrl,
+                    // Carpeta privada sin acceso real (vista previa): oculta descargar/
+                    // acciones. La reproducción ya la gatea canPlayInActiveCollection
+                    // por la bandera canPlay de la pista.
+                    hidePlayback: pl.canPlay === false,
                     groups: [{ id: pl.id, name: pl.name, tracks: pl.tracks }],
                   })
                 return (
@@ -4147,17 +4170,21 @@ export default function Library() {
         )}
 
       <div className="px-4 pb-3">
-        <div className="flex items-center gap-2">
-          <div className="flex-1 h-12 rounded-xl theme-hero-search px-3 flex items-center gap-2">
-            <Icon name="search" className="theme-hero-search-icon" />
-            <input
-              value={libraryQuery}
-              onChange={(e) => setLibraryQuery(e.target.value)}
-              placeholder="Buscar en tu biblioteca"
-              className="flex-1 bg-transparent outline-none text-sm theme-hero-search-input"
-            />
-          </div>
+        <div className="flex items-center justify-end gap-2">
           <div className="h-12 rounded-xl theme-surface p-1 flex items-center gap-1">
+            <div className="relative group">
+              <button
+                onClick={() => setShowLibrarySearch((v) => !v)}
+                className={`h-full px-3 rounded-lg text-xs font-semibold flex items-center justify-center transition-colors ${showLibrarySearch ? 'theme-chip-active' : 'theme-text-secondary theme-pressable'}`}
+                title="Buscar"
+                aria-label="Buscar en tu biblioteca"
+              >
+                <Icon name="search" className="text-base" />
+              </button>
+              <span className="pointer-events-none absolute -top-8 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-md bg-black/80 px-2 py-1 text-[10px] text-white opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 hidden sm:block">
+                Buscar
+              </span>
+            </div>
             <div className="relative group">
               <button
                 onClick={() => setViewMode('list')}
@@ -4186,6 +4213,24 @@ export default function Library() {
             </div>
           </div>
         </div>
+        {showLibrarySearch && (
+          <div className="mt-2 flex items-center gap-2 px-1">
+            <Icon name="search" className="theme-text-muted text-lg" />
+            <input
+              value={libraryQuery}
+              onChange={(e) => setLibraryQuery(e.target.value)}
+              placeholder="Buscar en tu biblioteca"
+              autoFocus
+              className="flex-1 h-9 bg-transparent border-0 outline-none text-sm placeholder:text-[color:var(--text-muted)]"
+              style={{ color: 'var(--text-primary)' }}
+            />
+            {libraryQuery && (
+              <button onClick={() => setLibraryQuery('')} className="theme-text-muted" aria-label="Limpiar búsqueda">
+                <Icon name="close" className="text-lg" />
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {(filter === 'Todos' || filter === 'Me Gusta') && (
@@ -4789,7 +4834,7 @@ export default function Library() {
                                   </div>
                                   <button
                                     onClick={(e) => e.stopPropagation()}
-                                    className="mb-2 text-gray-400 hover:text-white touch-manipulation"
+                                    className="mb-2 theme-text-muted hover:text-xtreme-green touch-manipulation"
                                     title="Ordenar carpeta"
                                     {...attributes}
                                     {...listeners}
@@ -4819,7 +4864,7 @@ export default function Library() {
                                     </button>
                                     <button
                                       onClick={(e) => e.stopPropagation()}
-                                      className="text-gray-500 hover:text-white touch-manipulation"
+                                      className="theme-text-muted hover:text-xtreme-green touch-manipulation"
                                       title="Ordenar carpeta"
                                       {...attributes}
                                       {...listeners}
@@ -5426,7 +5471,7 @@ export default function Library() {
       {playlistPickerSheet}
 
       {toast && (
-        <div className="fixed bottom-36 left-1/2 -translate-x-1/2 theme-soft text-white text-sm font-semibold px-5 py-2.5 rounded-full shadow-xl z-[70] fade-in-up">
+        <div className="fixed bottom-36 left-1/2 -translate-x-1/2 theme-soft theme-text-primary text-sm font-semibold px-5 py-2.5 rounded-full shadow-xl z-[70] fade-in-up">
           {appendTarget && appendProgress > 0 && appendProgress < 100
             ? `${toast} (${appendProgress}%)`
             : toast}

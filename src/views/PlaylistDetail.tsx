@@ -179,7 +179,7 @@ export default function PlaylistDetail() {
         <div className="relative">
           <button
             onClick={() => setCrossfadeOpen((prev) => !prev)}
-            className={`relative w-14 h-14 rounded-full shadow-[0_0_20px_rgba(164,212,108,0.3)] flex items-center justify-center hover:scale-105 transition-transform ${
+            className={`relative w-14 h-14 rounded-full shadow-[0_0_20px_rgba(158,254,60,0.3)] flex items-center justify-center hover:scale-105 transition-transform ${
               scopedCrossfadeSec > 0 ? 'bg-xtreme-blue text-white' : 'bg-xtreme-green text-black'
             }`}
             title={scopedCrossfadeSec > 0 ? `Crossfade ${scopedCrossfadeSec}s` : 'Seleccionar crossfade'}
@@ -216,7 +216,7 @@ export default function PlaylistDetail() {
         </div>
         <button
           onClick={() => playlist.tracks.length > 0 && playWithPlaylistCrossfade(playlist.tracks[0], playlist.tracks)}
-          className="w-14 h-14 bg-xtreme-green text-black rounded-full shadow-[0_0_20px_rgba(164,212,108,0.3)] flex items-center justify-center hover:scale-105 transition-transform"
+          className="w-14 h-14 bg-xtreme-green text-black rounded-full shadow-[0_0_20px_rgba(158,254,60,0.3)] flex items-center justify-center hover:scale-105 transition-transform"
         >
           <Icon name="play_arrow" className="text-3xl" />
         </button>

@@ -90,6 +90,7 @@ export default function DjsList() {
         name: authUser.name,
         lastName: authUser.lastName,
         username: authUser.username ?? null,
+        avatarUrl: authUser.avatarUrl ?? null,
       } as UserSummary,
       folders: djSoldPlaylists.length,
       promotions: myPromotions.length,

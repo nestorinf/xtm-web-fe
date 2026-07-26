@@ -58,9 +58,6 @@ export default function Home() {
   const isInstructor = authUser?.role === 'INSTRUCTOR'
   const isDj = authUser?.role === 'DJ'
   const permissions = authUser?.permissions ?? []
-  // Solo quien tiene dj_master_access explícito ve el detalle completo de
-  // cualquier promoción — ya no hay bypass automático por rol.
-  const isMasterDj = permissions.includes('dj_master_access')
   const isMyPromotionsView = isAdmin && activePromotions.length === 0
   const promotionsView = isMyPromotionsView ? myPromotions : activePromotions
 
@@ -68,7 +65,6 @@ export default function Home() {
   // (su djUser.id siempre viene poblado desde el backend, sea /mine o /active).
   const isOwnPromotion = (promotion: TrackPromotionItem) =>
     String(promotion.djUser?.id || '') === String(authUser?.id || '')
-  const canSeeFullDetails = (promotion: TrackPromotionItem) => isOwnPromotion(promotion) || isMasterDj
 
   const showHomeToast = (message: string) => {
     setHomeToast(message)
@@ -95,14 +91,21 @@ export default function Home() {
     setDetailPromotion(promotion)
   }
 
-  // Buy/status action for a promotion row. Only el instructor y, si tiene el
-  // permiso gen_promotion_purchase, el DJ pueden comprar (a otro DJ, nunca a
-  // sí mismos) — admin/root solo ven/gestionan, no compran.
+  // Buy/status action for a promotion row. Cualquier rol con el permiso
+  // gen_promotion_purchase puede comprar (a otro DJ, nunca a sí mismo).
   const renderPurchaseAction = (promotion: TrackPromotionItem) => {
-    if (!isInstructor && !isDj) return null
+    if (!isInstructor && !isDj && !isAdmin) return null
     if (!permissions.includes('gen_promotion_purchase')) return null
     if (isMyPromotionsView) return null
-    if (isDj && isOwnPromotion(promotion)) return null
+    if (isOwnPromotion(promotion)) return null
+    if (promotion.isPublic) {
+      return (
+        <span className="text-xs font-bold text-xtreme-green flex items-center gap-1">
+          <Icon name="check_circle" className="text-[14px]" />
+          Gratis
+        </span>
+      )
+    }
     const status = promotion.purchase?.status
     if (status === 'RELEASED') {
       return (
@@ -134,7 +137,7 @@ export default function Home() {
         disabled={buyingPromotionId === promotion.id}
         className="btn-base btn-primary px-3 py-1.5 rounded-lg text-xs font-bold disabled:opacity-60"
       >
-        {buyingPromotionId === promotion.id ? 'Enviando...' : `Comprar · $${formatAmount(promotion.priceNow)}`}
+        {buyingPromotionId === promotion.id ? 'Enviando...' : `Comprar`}
       </button>
     )
   }
@@ -329,14 +332,7 @@ export default function Home() {
                   <p className="text-xs theme-text-secondary truncate">
                     {promotion.djUser.name} {promotion.djUser.lastName} · {trackCount} {trackCount === 1 ? 'pista' : 'pistas'}
                   </p>
-                  <p className="text-sm font-bold text-xtreme-green mt-0.5">
-                    ${formatAmount(promotion.priceNow)}
-                    {promotion.currencies.length > 0 && (
-                      <span className="text-xs theme-text-secondary font-normal">
-                        {' '}· {promotion.currencies.map((c) => c.currency.iso4217).join(', ')}
-                      </span>
-                    )}
-                  </p>
+
                 </button>
               )
             })}
@@ -394,13 +390,13 @@ export default function Home() {
                         </div>
                       )}
                       <div className="min-w-0 flex-1">
-                        <p className="marquee-title text-xs font-bold text-white">
+                        <p className="marquee-title text-xs font-bold theme-text-primary">
                           <span className={`marquee-title-track ${isLongTitle ? 'marquee-auto' : ''}`}>
                             <span>{track.title}</span>
                             {isLongTitle && <span aria-hidden="true">{track.title}</span>}
                           </span>
                         </p>
-                        <p className="text-[10px] text-gray-400 truncate">{track.channel || 'Sin canal'}{formatTrackMeta(track as any) ? ` · ${formatTrackMeta(track as any)}` : ''}</p>
+                        <p className="text-[10px] theme-text-muted truncate">{track.channel || 'Sin canal'}{formatTrackMeta(track as any) ? ` · ${formatTrackMeta(track as any)}` : ''}</p>
                       </div>
                       <button
                         onClick={() => {
@@ -448,52 +444,18 @@ export default function Home() {
         )}
       </div>
 
-      {/* Carpetas de biblioteca */}
-      {liked.length === 0 && playlists.length === 0 ? (
+      {/* Estado vacío cuando el usuario aún no tiene Me Gusta ni playlists. El
+          bloque "Mi Biblioteca" (lista de playlists) se removió a pedido. */}
+      {liked.length === 0 && playlists.length === 0 && (
         <div className="flex flex-col items-center justify-center px-8 mt-20 text-center">
-          <Icon name="library_music" className="text-6xl text-[#24344f] mb-4" />
-          <h3 className="text-xl font-bold text-gray-300 mb-2">¡Empieza a Explorar!</h3>
-          <p className="text-gray-500 text-sm mb-6">Busca tus canciones y dales "Me Gusta" para verlas aquí.</p>
+          <Icon name="library_music" className="text-6xl theme-text-muted mb-4" />
+          <h3 className="text-xl font-bold theme-text-secondary mb-2">¡Empieza a Explorar!</h3>
+          <p className="theme-text-muted text-sm mb-6">Busca tus canciones y dales "Me Gusta" para verlas aquí.</p>
           <button onClick={() => navigate('/search')}
             className="btn-base btn-primary px-6 py-2.5 rounded-full flex items-center space-x-2">
             <Icon name="search" />
             <span>Buscar Música</span>
           </button>
-        </div>
-      ) : (
-        <div className="mt-8 px-4 pb-4">
-          <h2 className="text-lg font-bold mb-3">Mi Biblioteca</h2>
-          <div className="space-y-2 list-end-safe">
-            <button
-              onClick={() => navigate('/library', { state: { openLikedCollection: true } })}
-              className="w-full flex items-center space-x-3 p-2 rounded-xl hover:bg-[#1f1f1f] cursor-pointer"
-            >
-              <div className="w-12 h-12 bg-[#1f2937] rounded flex-shrink-0 flex items-center justify-center">
-                <Icon name="favorite" className="text-xtreme-green text-xl" />
-              </div>
-              <div className="flex-1 min-w-0 text-left">
-                <p className="text-sm font-bold text-white truncate">Temas que te gustan</p>
-                <p className="text-xs text-gray-400">{liked.length} canciones</p>
-              </div>
-              <Icon name="chevron_right" className="text-gray-500" />
-            </button>
-            {playlists.map(pl => (
-              <button
-                key={pl.id}
-                onClick={() => navigate('/library', { state: { openPlaylistId: pl.id } })}
-                className="w-full flex items-center space-x-3 p-2 rounded-xl hover:bg-[#101a2d] cursor-pointer"
-              >
-                <div className="w-12 h-12 bg-[#282828] rounded flex-shrink-0 flex items-center justify-center">
-                  <Icon name="queue_music" className="text-xtreme-blue text-xl" />
-                </div>
-                <div className="flex-1 min-w-0 text-left">
-                  <p className="text-sm font-bold text-white truncate">{pl.name}</p>
-                  <p className="text-xs text-gray-400">{pl.tracks.length} canciones</p>
-                </div>
-                <Icon name="chevron_right" className="text-gray-500" />
-              </button>
-            ))}
-          </div>
         </div>
       )}
 
@@ -567,32 +529,6 @@ export default function Home() {
           renderPurchaseAction={renderPurchaseAction}
           showPurchaseBlock={!isMyPromotionsView}
           onToast={showHomeToast}
-          extraInfo={
-            // Datos completos: solo si es mi promoción o tengo permiso master.
-            // Promoción de otro DJ sin master → únicamente lo básico y las pistas.
-            canSeeFullDetails(detailPromotion) ? (
-              <div className="mt-3 rounded-xl theme-surface border border-white/10 p-3 space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs text-gray-400">Precio</span>
-                  <span className="text-sm font-semibold text-xtreme-green">
-                    ${formatAmount(detailPromotion.priceNow)}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-xs text-gray-400">Fecha de finalización</span>
-                  <span className="text-sm font-semibold">
-                    {detailPromotion.endDate ? formatDateDisplay(detailPromotion.endDate) : 'Sin fecha'}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-xs text-gray-400">Propagada</span>
-                  <span className={`text-sm font-semibold ${detailPromotion.propagate ? 'text-xtreme-green' : 'text-amber-300'}`}>
-                    {detailPromotion.propagate ? 'Sí' : 'No'}
-                  </span>
-                </div>
-              </div>
-            ) : null
-          }
         />
       )}
 

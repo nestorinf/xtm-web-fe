@@ -60,16 +60,16 @@ export default function ChangePassword() {
   }
 
   return (
-    <div className="min-h-screen bg-black flex flex-col items-center justify-center px-6">
-      <div className="w-full max-w-sm bg-[#111] rounded-2xl p-7 border border-gray-900 shadow-2xl">
+    <div className="min-h-screen theme-app-bg flex flex-col items-center justify-center px-6">
+      <div className="w-full max-w-sm theme-surface rounded-2xl p-7 border shadow-2xl">
         <div className="flex items-center space-x-2 mb-1">
           <Icon name="lock_reset" className="text-xtreme-green text-2xl" />
-          <h2 className="text-xl font-bold text-white">Cambiar Contraseña</h2>
+          <h2 className="text-xl font-bold theme-text-primary">Cambiar Contraseña</h2>
         </div>
-        <p className="text-gray-500 text-sm mb-6">
-          Hola <span className="text-white font-semibold">{user?.name}</span>, debes cambiar tu contraseña temporal antes de continuar.
+        <p className="theme-text-muted text-sm mb-6">
+          Hola <span className="theme-text-primary font-semibold">{user?.name}</span>, debes cambiar tu contraseña temporal antes de continuar.
         </p>
-        <p className="text-xs text-gray-400 mb-4">
+        <p className="text-xs theme-text-muted mb-4">
           Tu nueva contraseña debe tener mínimo 8 caracteres, incluyendo letras, números y caracteres especiales.
         </p>
         {isPendingDjApproval && (
@@ -78,15 +78,15 @@ export default function ChangePassword() {
           </p>
         )}
         <div className="mb-4">
-          <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Username</label>
+          <label className="text-xs theme-text-muted font-semibold uppercase tracking-wider">Username</label>
           <input
             value={username}
             onChange={(e) => setUsername(e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 24))}
             placeholder="username"
             disabled={isPendingDjApproval}
-            className="w-full mt-1 bg-[#1a1a1a] border border-gray-800 rounded-xl px-4 py-3 text-white text-sm outline-none focus:border-xtreme-green transition-colors"
+            className="w-full mt-1 theme-surface border rounded-xl px-4 py-3 text-sm outline-none focus:border-xtreme-green transition-colors"
           />
-          <p className="text-[11px] text-gray-500 mt-1">Puedes cambiar tu username ahora. Debe ser único.</p>
+          <p className="text-[11px] theme-text-muted mt-1">Puedes cambiar tu username ahora. Debe ser único.</p>
         </div>
         <form onSubmit={handleSubmit} className="space-y-4">
           {[
@@ -109,7 +109,7 @@ export default function ChangePassword() {
             },
           ].map((field, i) => (
             <div key={i}>
-              <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">{field.label}</label>
+              <label className="text-xs theme-text-muted font-semibold uppercase tracking-wider">{field.label}</label>
               <div className="relative mt-1">
                 <input
                   type={field.show ? 'text' : 'password'}
@@ -120,7 +120,7 @@ export default function ChangePassword() {
                   inputMode="text"
                   maxLength={field.strongPassword ? 128 : undefined}
                   pattern={field.strongPassword ? '(?=.*[A-Za-z])(?=.*\\d)(?=.*[^A-Za-z0-9]).{8,128}' : undefined}
-                  className="w-full bg-[#1a1a1a] border border-gray-800 rounded-xl px-4 py-3 pr-12 text-white text-sm outline-none focus:border-xtreme-green transition-colors"
+                  className="w-full theme-surface border rounded-xl px-4 py-3 pr-12 text-sm outline-none focus:border-xtreme-green transition-colors"
                 />
                 <button type="button" className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-500"
                   onClick={field.toggle}
@@ -134,9 +134,9 @@ export default function ChangePassword() {
               hasn't enabled it yet, so don't ask for a code here. */}
           {user?.mfaEnabled && (
             <div>
-              <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Código MFA</label>
+              <label className="text-xs theme-text-muted font-semibold uppercase tracking-wider">Código MFA</label>
               <div className="mt-2">
-                <OtpInput value={mfaCode} onChange={setMfaCode} disabled={isPendingDjApproval} boxClassName="bg-[#1a1a1a] border border-gray-800 text-white" />
+                <OtpInput value={mfaCode} onChange={setMfaCode} disabled={isPendingDjApproval} boxClassName="theme-surface border theme-text-primary" />
               </div>
             </div>
           )}

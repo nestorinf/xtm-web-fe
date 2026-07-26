@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { useLibraryStore, type Track, type TrackPromotionItem, type TrackPromotionTrackRef } from '../stores/libraryStore'
+import { useLibraryStore, type Track, type TrackPromotionItem, type TrackPromotionTrackRef, type PromotionCurrencyOption } from '../stores/libraryStore'
 import { usePlayerStore } from '../stores/playerStore'
 import { useAuthStore } from '../stores/authStore'
 import { formatAmount, formatDateDisplay } from '../utils/promotionHelpers'
@@ -51,7 +51,7 @@ function ActionsMenu({ open, onToggle, children }: { open: boolean; onToggle: ()
           e.stopPropagation()
           onToggle()
         }}
-        className="w-9 h-9 rounded-full theme-soft theme-pressable text-white flex items-center justify-center border border-white/10 shrink-0"
+        className="w-9 h-9 rounded-full theme-soft theme-pressable theme-text-primary flex items-center justify-center border border-white/10 shrink-0"
         title="Más acciones"
       >
         <Icon name="more_vert" className="text-[18px]" />
@@ -71,6 +71,12 @@ function ActionsMenu({ open, onToggle, children }: { open: boolean; onToggle: ()
     </div>
   )
 }
+
+// Monto real a pagar en esta moneda: si tiene una tasa activa (ej. VES, que
+// fluctúa), el precio configurado para el tipo de promoción se multiplica por
+// esa tasa; sin tasa (ej. USD, moneda base) se muestra el precio configurado tal cual.
+export const resolveCurrencyAmount = (c: PromotionCurrencyOption) =>
+  c.activeBillingRate ? c.amount * c.activeBillingRate.average : c.amount
 
 type Props = {
   promotion: TrackPromotionItem
@@ -160,14 +166,14 @@ export default function PromotionDetailSheet({
   useEffect(() => {
     if (!isPlayable || !playableTracks.length) return
     let cancelled = false
-    ;(async () => {
-      const updates: Record<string, boolean> = {}
-      for (const t of playableTracks) {
-        // eslint-disable-next-line no-await-in-loop
-        updates[t.id] = await isTrackCached(t)
-      }
-      if (!cancelled) setCachedIds(updates)
-    })()
+      ; (async () => {
+        const updates: Record<string, boolean> = {}
+        for (const t of playableTracks) {
+          // eslint-disable-next-line no-await-in-loop
+          updates[t.id] = await isTrackCached(t)
+        }
+        if (!cancelled) setCachedIds(updates)
+      })()
     return () => {
       cancelled = true
     }
@@ -257,28 +263,43 @@ export default function PromotionDetailSheet({
 
         {showPurchaseBlock && (
           <div className="mt-3 rounded-xl theme-surface border border-white/10 p-3 space-y-1.5">
-            <div className="flex items-center justify-between">
-              <span className="text-xs text-gray-400">Precio</span>
-              <span className="text-sm font-semibold text-xtreme-green">
-                ${formatAmount(promotion.priceNow)}
-              </span>
-            </div>
+            {promotion.promotionType && (
+              <div className="flex items-center justify-between">
+                <span className="text-xs text-gray-400">Tipo de promoción</span>
+                <span className="text-sm font-semibold">{promotion.promotionType.name}</span>
+              </div>
+            )}
             {promotion.currencies.length > 0 && (
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs text-gray-400">Monedas aceptadas</span>
-                <span className="flex flex-wrap justify-end gap-1">
-                  {promotion.currencies.map((c) => (
-                    <span key={c.currency.id} className="px-1.5 py-0.5 rounded text-[11px] font-bold bg-xtreme-green/15 text-xtreme-green">
-                      {c.currency.iso4217}
-                    </span>
-                  ))}
-                </span>
+              <div className="flex items-start justify-between gap-2">
+                <span className="text-xs text-gray-400 shrink-0 pt-0.5">Monedas aceptadas</span>
+                <div className="flex flex-col items-end gap-1">
+                  <span className="flex flex-wrap justify-end gap-1">
+                    {promotion.currencies.map((c) => (
+                      <span key={c.currency.id} className="px-1.5 py-0.5 rounded text-[11px] font-bold bg-xtreme-green/15 text-xtreme-green">
+                        {c.currency.iso4217} {formatAmount(resolveCurrencyAmount(c))}
+                      </span>
+                    ))}
+                  </span>
+                  <span className="flex flex-wrap justify-end gap-x-2 gap-y-0.5">
+                    {promotion.currencies.map((c) => (
+                      <span key={c.currency.id} className="text-[10px] text-gray-500">
+                        Monto Ref: {c.currency.iso4217} - {formatAmount(c.amount)}
+                      </span>
+                    ))}
+                  </span>
+                </div>
               </div>
             )}
             <div className="flex items-center justify-between">
               <span className="text-xs text-gray-400">Fecha de lanzamiento</span>
               <span className="text-sm font-semibold">
                 {formatDateDisplay(promotion.releaseDate)}
+              </span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span className="text-xs text-gray-400">Fecha de finalización</span>
+              <span className="text-sm font-semibold">
+                {promotion.endDate ? formatDateDisplay(promotion.endDate) : 'Sin fecha'}
               </span>
             </div>
             <div className="pt-1.5">{renderPurchaseAction(promotion)}</div>
@@ -338,9 +359,8 @@ export default function PromotionDetailSheet({
                 <div className="relative">
                   <button
                     onClick={() => setCrossfadeOpen((v) => !v)}
-                    className={`relative w-11 h-11 rounded-full flex items-center justify-center shadow-[0_0_14px_rgba(164,212,108,0.24)] ${
-                      crossfadeSecForPromo > 0 ? 'bg-xtreme-blue text-white' : 'bg-xtreme-green text-black'
-                    }`}
+                    className={`relative w-11 h-11 rounded-full flex items-center justify-center shadow-[0_0_14px_rgba(158,254,60,0.24)] ${crossfadeSecForPromo > 0 ? 'bg-xtreme-blue text-white' : 'bg-xtreme-green text-black'
+                      }`}
                     title={crossfadeSecForPromo > 0 ? `Crossfade ${crossfadeSecForPromo}s` : 'Seleccionar crossfade'}
                   >
                     <Icon name="compare_arrows" className="text-[20px]" />
@@ -358,9 +378,8 @@ export default function PromotionDetailSheet({
                           <button
                             key={seconds}
                             onClick={() => selectCrossfade(seconds)}
-                            className={`h-9 rounded-xl text-xs font-black transition-colors ${
-                              crossfadeSecForPromo === seconds ? 'bg-xtreme-green text-black' : 'theme-soft theme-pressable text-white'
-                            }`}
+                            className={`h-9 rounded-xl text-xs font-black transition-colors ${crossfadeSecForPromo === seconds ? 'bg-xtreme-green text-black' : 'theme-soft theme-pressable theme-text-primary'
+                              }`}
                           >
                             {seconds === 0 ? 'Off' : `${seconds}s`}
                           </button>
@@ -374,7 +393,7 @@ export default function PromotionDetailSheet({
                     const first = playableTracks[0]
                     currentTrack?.id === first.id ? togglePlay() : playTrack(first, queueTracks)
                   }}
-                  className="w-11 h-11 rounded-full bg-xtreme-green text-black flex items-center justify-center shadow-[0_0_14px_rgba(164,212,108,0.24)]"
+                  className="w-11 h-11 rounded-full bg-xtreme-green text-black flex items-center justify-center shadow-[0_0_14px_rgba(158,254,60,0.24)]"
                   title="Reproducir todo"
                 >
                   <Icon name={currentTrack?.id === playableTracks[0]?.id && isPlaying ? 'pause' : 'play_arrow'} className="text-[22px]" />
@@ -413,23 +432,6 @@ export default function PromotionDetailSheet({
                           open={openActionsMenuId === t.id}
                           onToggle={() => setOpenActionsMenuId((prev) => (prev === t.id ? null : t.id))}
                         >
-                          <button
-                            onClick={async (e) => {
-                              e.preventDefault()
-                              e.stopPropagation()
-                              setOpenActionsMenuId(null)
-                              await ensureTrackCached(playable)
-                            }}
-                            className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold theme-pressable flex items-center gap-2"
-                          >
-                            <span className="relative inline-flex items-center justify-center w-5 h-5">
-                              {downloadingId === playable.id && (
-                                <span className="absolute -inset-1 rounded-full border-2 border-white/35 border-t-xtreme-green animate-spin" />
-                              )}
-                              <Icon name="download" className={failedIds[playable.id] ? 'text-red-300' : 'text-white'} />
-                            </span>
-                            <span>Descargar</span>
-                          </button>
                           {canLike && (
                             <button
                               onClick={(e) => {

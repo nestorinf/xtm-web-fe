@@ -6,11 +6,10 @@ import {
   parseDateInputValue,
   formatDateInputValue,
   toStartOfDay,
-  normalizePromotionPriceInput,
-  formatPromotionPrice,
   compressPromotionCover,
+  formatAmount,
 } from '../utils/promotionHelpers'
-import { formatCurrencySelectorLabel, type CurrencyItem } from '../stores/libraryStore'
+import { type CurrencyItem, type PromotionTypeItem, type PromotionPriceConfigItem } from '../stores/libraryStore'
 
 const Icon = ({ name, className = '' }: { name: string; className?: string }) => (
   <span className={`material-icons ${className}`}>{name}</span>
@@ -49,6 +48,7 @@ export type PromotionEditorErrors = {
   price?: string
   releaseDate?: string
   currencyIds?: string
+  promotionTypeId?: string
 }
 
 type Props = {
@@ -57,14 +57,20 @@ type Props = {
   errors?: PromotionEditorErrors
   hasMiniPlayer?: boolean
   currencies?: CurrencyItem[]
+  promotionTypes?: PromotionTypeItem[]
+  promotionPriceConfigs?: PromotionPriceConfigItem[]
   // Edición acotada (desde el Centro de Promociones): solo precio, monedas y
   // fecha de lanzamiento son editables — título, cover, fecha de fin,
   // propagar/activa y "Detener" quedan fuera de este flujo.
   restrictToPricing?: boolean
+  // Solo quien tenga dj_master_access puede anular (Admin/Root/DJ master) —
+  // ni el DJ dueño normal, mismo criterio que aprobar/rechazar/liberar.
+  canVoid?: boolean
   onClose: () => void
   onChange: (patch: Partial<PromotionEditorState>) => void
   onSave: () => void
   onStopPromotion?: () => void
+  onVoidPromotion?: (reason: string) => Promise<void> | void
   onToast?: (msg: string) => void
 }
 
@@ -73,41 +79,28 @@ export default function PromotionEditorSheet({
   saving,
   errors,
   hasMiniPlayer = false,
-  currencies = [],
+  promotionTypes = [],
+  promotionPriceConfigs = [],
   restrictToPricing = false,
+  canVoid = false,
   onClose,
   onChange,
   onSave,
   onStopPromotion,
+  onVoidPromotion,
   onToast,
 }: Props) {
   const [swipeY, setSwipeY] = useState(0)
   const [dragging, setDragging] = useState(false)
   const startYRef = useRef<number | null>(null)
-  const [currencyDropdownOpen, setCurrencyDropdownOpen] = useState(false)
-  const currencyDropdownRef = useRef<HTMLDivElement | null>(null)
+  const [voidModalOpen, setVoidModalOpen] = useState(false)
+  const [voidReason, setVoidReason] = useState('')
+  const [voidSubmitting, setVoidSubmitting] = useState(false)
+  const [voidError, setVoidError] = useState('')
 
-  useEffect(() => {
-    if (!currencyDropdownOpen) return
-    const onOutside = (event: MouseEvent | TouchEvent) => {
-      const target = event.target as Node | null
-      if (target && currencyDropdownRef.current?.contains(target)) return
-      setCurrencyDropdownOpen(false)
-    }
-    document.addEventListener('mousedown', onOutside)
-    document.addEventListener('touchstart', onOutside, { passive: true })
-    return () => {
-      document.removeEventListener('mousedown', onOutside)
-      document.removeEventListener('touchstart', onOutside)
-    }
-  }, [currencyDropdownOpen])
-
-  const toggleCurrency = (id: string) => {
-    const next = editor.currencyIds.includes(id)
-      ? editor.currencyIds.filter((x) => x !== id)
-      : [...editor.currencyIds, id]
-    onChange({ currencyIds: next })
-  }
+  const selectedTypeConfigs = promotionPriceConfigs.filter(
+    (c) => c.active && c.promotionTypeId === editor.promotionTypeId
+  )
 
   const todayDate = toStartOfDay(new Date())
   const tomorrowDate = new Date(todayDate)
@@ -147,6 +140,26 @@ export default function PromotionEditorSheet({
 
   const isEdit = editor.mode === 'edit'
   const canStop = isEdit && (editor.propagate || editor.active) && !!editor.promotionId
+
+  const handleVoidSubmit = async () => {
+    const reason = voidReason.trim()
+    if (!reason) {
+      setVoidError('Indica el motivo de la anulación')
+      return
+    }
+    setVoidSubmitting(true)
+    setVoidError('')
+    try {
+      await onVoidPromotion?.(reason)
+      setVoidModalOpen(false)
+      setVoidReason('')
+    } catch (e: any) {
+      setVoidError(e?.message || 'No se pudo anular la promoción')
+    } finally {
+      setVoidSubmitting(false)
+    }
+  }
+
   const pb = hasMiniPlayer
     ? 'calc(max(env(safe-area-inset-bottom),12px) + 140px)'
     : 'calc(max(env(safe-area-inset-bottom),12px) + 76px)'
@@ -239,83 +252,52 @@ export default function PromotionEditorSheet({
           </div>
         )}
 
-        {/* Precio */}
-        <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">
-          Precio {!editor.isPublicFolder && '*'}
-        </label>
-        <div className="relative mt-1 mb-1">
-          <span className="absolute left-4 top-1/2 -translate-y-1/2 text-gray-400 text-sm font-bold">$</span>
-          <input
-            type="text"
-            inputMode="decimal"
-            value={editor.isPublicFolder ? '0.00' : editor.priceNow}
-            disabled={editor.isPublicFolder}
-            onChange={(e) => onChange({ priceNow: normalizePromotionPriceInput(e.target.value) })}
-            onBlur={() => onChange({ priceNow: formatPromotionPrice(editor.priceNow) })}
-            placeholder="0.00"
-            className={`w-full bg-[#222] rounded-lg pl-8 pr-4 py-3 border outline-none disabled:opacity-60 disabled:cursor-not-allowed ${
-              errors?.price ? 'border-red-500' : 'border-gray-700 focus:border-xtreme-green'
-            }`}
-          />
-        </div>
-        {editor.isPublicFolder && (
-          <p className="text-[11px] text-gray-500 mb-3">Carpeta pública: se entrega gratis a todos los instructores.</p>
-        )}
-        {errors?.price && <p className="text-[11px] text-red-400 mb-3">{errors.price}</p>}
-
-        {/* Monedas (selección múltiple) */}
-        {!editor.isPublicFolder && (
-          <div ref={currencyDropdownRef} className="relative">
-            <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Monedas *</label>
-            <button
-              type="button"
-              onClick={() => setCurrencyDropdownOpen((v) => !v)}
-              className={`w-full mt-1 mb-1 bg-[#222] rounded-lg px-4 py-3 border outline-none text-left flex items-center justify-between gap-2 ${
-                errors?.currencyIds ? 'border-red-500' : 'border-gray-700 focus:border-xtreme-green'
+        {/* Precio: carpeta pública siempre gratis; privada se resuelve por Tipo de promoción */}
+        {editor.isPublicFolder ? (
+          <>
+            <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Precio</label>
+            <div className="relative mt-1 mb-1">
+              <span className="absolute left-4 top-1/2 -translate-y-1/2 text-gray-400 text-sm font-bold">$</span>
+              <input
+                type="text"
+                value="0,00"
+                disabled
+                className="w-full bg-[#222] rounded-lg pl-8 pr-4 py-3 border border-gray-700 outline-none disabled:opacity-60 disabled:cursor-not-allowed"
+              />
+            </div>
+            <p className="text-[11px] text-gray-500 mb-3">Carpeta pública: se entrega gratis a todos los instructores.</p>
+          </>
+        ) : (
+          <>
+            <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Tipo de promoción *</label>
+            <select
+              value={editor.promotionTypeId}
+              onChange={(e) => onChange({ promotionTypeId: e.target.value })}
+              className={`w-full mt-1 mb-1 bg-[#222] rounded-lg px-4 py-3 border outline-none ${
+                errors?.promotionTypeId ? 'border-red-500' : 'border-gray-700 focus:border-xtreme-green'
               }`}
             >
-              {editor.currencyIds.length === 0 ? (
-                <span className="text-gray-500">Selecciona una o más monedas</span>
-              ) : (
-                <span className="flex flex-wrap gap-1.5 py-0.5">
-                  {currencies
-                    .filter((c) => editor.currencyIds.includes(c.id))
-                    .map((c) => (
-                      <span key={c.id} className="px-2 py-0.5 rounded-full text-xs font-bold bg-xtreme-green/15 border border-xtreme-green/30 text-xtreme-green">
-                        {c.iso4217}
-                      </span>
-                    ))}
-                </span>
-              )}
-              <Icon name={currencyDropdownOpen ? 'expand_less' : 'expand_more'} className="text-lg text-gray-400 shrink-0" />
-            </button>
-            {currencyDropdownOpen && (
-              <div className="absolute z-20 mt-1.5 w-full theme-surface border border-white/10 rounded-xl shadow-xl overflow-hidden max-h-56 overflow-y-auto no-scrollbar">
-                {currencies.map((c) => {
-                  const checked = editor.currencyIds.includes(c.id)
-                  return (
-                    <button
-                      type="button"
-                      key={c.id}
-                      onClick={() => toggleCurrency(c.id)}
-                      className="w-full flex items-center gap-2.5 px-3 py-2.5 text-sm text-left hover:bg-white/5 transition-colors"
-                    >
-                      <span className={`w-[18px] h-[18px] rounded-md border flex items-center justify-center shrink-0 ${checked ? 'bg-xtreme-green border-xtreme-green' : 'border-white/25'}`}>
-                        {checked && <Icon name="check" className="text-[13px] text-black" />}
-                      </span>
-                      {formatCurrencySelectorLabel(c)}
-                    </button>
-                  )
-                })}
-                {currencies.length === 0 && (
-                  <p className="px-3 py-2.5 text-xs text-gray-400">No hay monedas disponibles.</p>
-                )}
+              <option value="">Selecciona un tipo…</option>
+              {promotionTypes.map((t) => (
+                <option key={t.id} value={t.id}>{t.name}</option>
+              ))}
+            </select>
+            {errors?.promotionTypeId && <p className="text-[11px] text-red-400 mt-1">{errors.promotionTypeId}</p>}
+            {editor.promotionTypeId && selectedTypeConfigs.length > 0 && (
+              <div className="mt-2 mb-3 flex flex-wrap gap-1.5">
+                {selectedTypeConfigs.map((c) => (
+                  <span key={c.id} className="px-2 py-0.5 rounded-full text-xs font-bold bg-xtreme-green/15 border border-xtreme-green/30 text-xtreme-green">
+                    {c.currency?.iso4217}: ${formatAmount(c.amount)}
+                  </span>
+                ))}
               </div>
             )}
-            {errors?.currencyIds && <p className="text-[11px] text-red-400 mb-3 mt-1">{errors.currencyIds}</p>}
-          </div>
+            {editor.promotionTypeId && selectedTypeConfigs.length === 0 && (
+              <p className="text-[11px] text-amber-400 mt-1 mb-3">Este tipo no tiene precios configurados todavía.</p>
+            )}
+            {!editor.promotionTypeId && !errors?.promotionTypeId && <div className="mb-3" />}
+          </>
         )}
-        {!errors?.price && !errors?.currencyIds && !editor.isPublicFolder && <div className="mb-4" />}
 
         {/* Fechas */}
         <div className={restrictToPricing ? 'mb-4' : 'grid grid-cols-2 gap-3 mb-4'}>
@@ -329,7 +311,7 @@ export default function PromotionEditorSheet({
               showMonthDropdown
               showYearDropdown
               dropdownMode="select"
-              className="w-full mt-1 bg-[#222] rounded-lg px-3 py-2.5 border border-gray-700 focus:border-xtreme-green outline-none text-white"
+              className="w-full mt-1 theme-surface rounded-lg px-3 py-2.5 border focus:border-xtreme-green outline-none"
               calendarClassName="xtm-datepicker theme-surface border border-white/10"
               popperClassName="z-[290]"
               autoComplete="off"
@@ -349,7 +331,7 @@ export default function PromotionEditorSheet({
                 dropdownMode="select"
                 isClearable
                 placeholderText="Sin fecha"
-                className="w-full mt-1 bg-[#222] rounded-lg px-3 py-2.5 border border-gray-700 focus:border-xtreme-green outline-none text-white"
+                className="w-full mt-1 theme-surface rounded-lg px-3 py-2.5 border focus:border-xtreme-green outline-none"
                 calendarClassName="xtm-datepicker theme-surface border border-white/10"
                 popperClassName="z-[290]"
                 autoComplete="off"
@@ -383,10 +365,22 @@ export default function PromotionEditorSheet({
         {!restrictToPricing && canStop && onStopPromotion && (
           <button
             onClick={onStopPromotion}
-            className="w-full mb-4 rounded-xl border border-red-400/40 bg-red-500/10 text-red-200 text-sm font-bold py-2.5 flex items-center justify-center gap-2"
+            className="w-full mb-3 rounded-xl border border-red-400/40 bg-red-500/10 text-red-200 text-sm font-bold py-2.5 flex items-center justify-center gap-2"
           >
             <Icon name="stop_circle" className="text-[18px]" />
             Dejar de promocionar
+          </button>
+        )}
+
+        {/* Anular: distinto de "Detener" — libera la carpeta para poder crear
+            una nueva promoción sobre ella. Exige dj_master_access. */}
+        {isEdit && canVoid && onVoidPromotion && !!editor.promotionId && (
+          <button
+            onClick={() => { setVoidModalOpen(true); setVoidError(''); setVoidReason('') }}
+            className="w-full mb-4 rounded-xl border border-red-500/60 bg-red-600/15 text-red-300 text-sm font-bold py-2.5 flex items-center justify-center gap-2"
+          >
+            <Icon name="cancel" className="text-[18px]" />
+            Anular promoción
           </button>
         )}
 
@@ -394,7 +388,7 @@ export default function PromotionEditorSheet({
 
         {/* Botones */}
         <div className="grid grid-cols-2 gap-2">
-          <button onClick={onClose} className="w-full theme-soft text-white font-bold py-3 rounded-xl">
+          <button onClick={onClose} className="w-full theme-soft theme-text-primary font-bold py-3 rounded-xl">
             Cerrar
           </button>
           <button
@@ -406,6 +400,47 @@ export default function PromotionEditorSheet({
           </button>
         </div>
       </div>
+
+      {voidModalOpen && (
+        <div className="fixed inset-0 z-[300] flex items-center justify-center px-4">
+          <div className="absolute inset-0 bg-black/60" onClick={() => !voidSubmitting && setVoidModalOpen(false)} />
+          <div className="relative w-full sm:max-w-sm max-h-[85dvh] overflow-y-auto liquid-glass-strong rounded-2xl border border-white/10 p-5">
+            <h4 className="font-bold text-lg mb-1">Anular promoción</h4>
+            <p className="text-xs text-gray-400 mb-3">
+              Esta acción no se puede deshacer. La carpeta quedará libre para crear una nueva promoción sobre ella.
+              Quienes ya hayan comprado y recibido la pista conservan su acceso — no se les quita nada.
+            </p>
+            <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Motivo *</label>
+            <textarea
+              autoFocus
+              value={voidReason}
+              onChange={(e) => { setVoidReason(e.target.value); setVoidError('') }}
+              placeholder="¿Por qué se anula esta promoción?"
+              rows={3}
+              className={`w-full mt-1 mb-1 bg-[#222] rounded-lg px-4 py-3 border outline-none resize-none ${
+                voidError ? 'border-red-500' : 'border-gray-700 focus:border-xtreme-green'
+              }`}
+            />
+            {voidError && <p className="text-[11px] text-red-400 mb-2">{voidError}</p>}
+            <div className="grid grid-cols-2 gap-2 mt-3">
+              <button
+                onClick={() => setVoidModalOpen(false)}
+                disabled={voidSubmitting}
+                className="w-full theme-soft theme-text-primary font-bold py-3 rounded-xl disabled:opacity-60"
+              >
+                Cancelar
+              </button>
+              <button
+                onClick={() => void handleVoidSubmit()}
+                disabled={voidSubmitting}
+                className="w-full bg-red-600 text-white font-bold py-3 rounded-xl disabled:opacity-60 flex items-center justify-center gap-1.5"
+              >
+                {voidSubmitting ? <><Icon name="autorenew" className="text-[16px] animate-spin" />Anulando…</> : 'Anular'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

@@ -50,6 +50,9 @@ export default function MembershipReview() {
 
   useEffect(() => {
     void load(statusFilter)
+    // Cambiar de tab cierra el registro manual si estaba abierto — el unmount
+    // del formulario ya limpia sus valores internos.
+    setShowManualForm(false)
   }, [statusFilter])
 
   useEffect(() => {
@@ -58,8 +61,9 @@ export default function MembershipReview() {
         const res = await fetch(getApiUrl('/auth/admin/users'), { headers: getHeaders() })
         const data = await res.json().catch(() => ({}))
         if (!res.ok) return
-        const list = (data.data || []) as Array<{ id: string; name: string; lastName: string; email: string; cedula?: string; role: string | null }>
-        setManualUsers(list.filter((u) => u.role !== 'ADMINISTRADOR' && u.role !== 'ROOT'))
+        const list = (data.data || []) as Array<{ id: string; name: string; lastName: string; email: string; cedula?: string; role: string | null; membershipCurrentDueDate?: string | null; membershipStatus?: 'none' | 'solvent' | 'grace' | 'expired' }>
+        // ADMINISTRADOR ahora paga membresía: solo se excluye ROOT del registro manual.
+        setManualUsers(list.filter((u) => u.role !== 'ROOT'))
       } catch {
         // no bloquea la revisión si falla la carga de usuarios para el registro manual
       }
@@ -107,7 +111,14 @@ export default function MembershipReview() {
           <button onClick={() => navigate(-1)} className="w-9 h-9 rounded-full theme-surface flex items-center justify-center theme-text-secondary">
             <Icon name="arrow_back" />
           </button>
-          <h1 className="text-[22px] font-black leading-none">Revisión de membresía</h1>
+          <h1 className="text-[22px] font-black leading-none flex-1">Revisión de membresía</h1>
+          <button
+            onClick={() => setShowManualForm((v) => !v)}
+            className="w-10 h-10 rounded-full bg-xtreme-green text-black flex items-center justify-center shrink-0 theme-pressable"
+            aria-label="Registrar pago manual"
+          >
+            <Icon name={showManualForm ? 'close' : 'add'} className="text-xl" />
+          </button>
         </div>
         <div className="flex gap-2 mt-3 overflow-x-auto no-scrollbar">
           {filters.map((f) => (
@@ -123,14 +134,6 @@ export default function MembershipReview() {
       </div>
 
       <div className="px-4 mt-4 space-y-4">
-        <button
-          onClick={() => setShowManualForm((v) => !v)}
-          className="w-full theme-surface border border-white/10 rounded-xl px-4 py-2.5 text-sm font-bold flex items-center justify-between"
-        >
-          Registrar pago manual
-          <Icon name={showManualForm ? 'expand_less' : 'expand_more'} className="text-[18px]" />
-        </button>
-
         {showManualForm && (
           <div className="theme-surface border border-white/10 rounded-2xl p-4">
             <MembershipPaymentForm

@@ -134,7 +134,7 @@ export default function ChangePasswordSelf() {
                   <div>
                     <label className="text-xs theme-text-muted font-semibold uppercase tracking-wider">Código MFA</label>
                     <div className="mt-2">
-                      <OtpInput value={mfaCode} onChange={setMfaCode} boxClassName="theme-soft border border-white/10 text-white" />
+                      <OtpInput value={mfaCode} onChange={setMfaCode} boxClassName="theme-soft border border-white/10 theme-text-primary" />
                     </div>
                   </div>
                 )}
@@ -154,7 +154,7 @@ export default function ChangePasswordSelf() {
               <p className="text-xs theme-text-muted mb-4">
                 Ingresa el código de 6 dígitos que enviamos a {user?.email}.
               </p>
-              <OtpInput value={code} onChange={setCode} boxClassName="theme-soft border border-white/10 text-white" autoFocus />
+              <OtpInput value={code} onChange={setCode} boxClassName="theme-soft border border-white/10 theme-text-primary" autoFocus />
               <button
                 type="button"
                 onClick={() => void handleRequestCode()}

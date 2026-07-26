@@ -256,6 +256,12 @@ class NotificationSocketClient {
     this.promotionRefreshTimer = window.setTimeout(() => {
       this.promotionRefreshTimer = null
       useLibraryStore.getState().fetchActivePromotions().catch(() => null)
+      // Sin esto, el DJ/master parado en el Centro de Promociones (tab
+      // Pendientes/Vendidas/Rechazadas) no ve una compra nueva ni una
+      // liberación/rechazo hasta recargar — la vista debe reaccionar sola.
+      const permissions = useAuthStore.getState().user?.permissions ?? []
+      const scope = permissions.includes('dj_master_access') ? 'all' : undefined
+      useLibraryStore.getState().fetchPromotionSales(scope).catch(() => null)
     }, 350)
   }
 

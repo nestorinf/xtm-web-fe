@@ -3,9 +3,16 @@
   <head>
     <meta charset="UTF-8" />
     <link rel="icon" type="image/svg+xml" href="/vite.svg" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon-180.png" />
     <link rel="apple-touch-icon" href="/pwa-192x192.png" />
     <link rel="apple-touch-icon" sizes="512x512" href="/pwa-512x512.png" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <!-- interactive-widget=resizes-content: without this, fixed-position bottom
+         sheets don't account for the on-screen keyboard — the layout viewport
+         stays full-height while the keyboard covers part of it, so a button
+         right below a focused input (e.g. "Crear carpeta") renders in one spot
+         but its actual tappable area sits elsewhere/off-screen, silently
+         eating taps (no click, no error, nothing in the console). -->
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, interactive-widget=resizes-content" />
     <meta name="theme-color" content="#000000" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
@@ -57,7 +64,18 @@
       webkit-playsinline
       style="position:fixed;left:2px;bottom:0;width:1px;height:1px;opacity:0.01;pointer-events:none;z-index:-1;"
     ></audio>
-    <div id="root"></div>
+    <div id="root">
+      <!-- Static fallback shown between the native iOS launch image (which the OS
+           dismisses at first paint) and React's first render. Without this the user
+           sees a bare black screen while main.tsx/App.tsx (25+ eagerly-imported
+           views) parse and execute. React replaces this whole node on mount, so
+           nothing needs to remove it manually. -->
+      <div style="position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:20px;background:#000;">
+        <img src="/pwa-192x192.png" alt="" width="88" height="88" style="border-radius:22px;" />
+        <div style="width:28px;height:28px;border-radius:50%;border:3px solid rgba(158,254,60,0.25);border-top-color:#9efe3c;animation:xtm-boot-spin 0.8s linear infinite;"></div>
+      </div>
+      <style>@keyframes xtm-boot-spin{to{transform:rotate(360deg)}}</style>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

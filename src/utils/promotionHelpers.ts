@@ -14,6 +14,11 @@ export type PromotionEditorState = {
   active: boolean
   priceNow: string
   currencyIds: string[]
+  // Tipo de promoción (Standard/Especial/Retro...): cuando está seleccionado,
+  // el precio y las monedas se resuelven en el backend desde
+  // track_promotion_price_configs — priceNow/currencyIds dejan de editarse a
+  // mano. Vacío = carpeta pública, o promoción legacy sin tipo.
+  promotionTypeId: string
   coverFile: File | null
   coverPreview: string
   originalTitle: string
@@ -57,25 +62,27 @@ export const formatDateInputValue = (date: Date | null): string => {
   return `${year}-${month}-${day}`
 }
 
+// Decimal por coma (formato regional): el usuario teclea "12,50", no "12.50".
+// Un punto tecleado también se acepta y se normaliza a coma para mostrar.
 export const normalizePromotionPriceInput = (raw: string): string => {
-  const cleaned = String(raw || '').replace(',', '.').replace(/[^0-9.]/g, '')
+  const cleaned = String(raw || '').replace('.', ',').replace(/[^0-9,]/g, '')
   if (!cleaned) return ''
-  const parts = cleaned.split('.')
+  const parts = cleaned.split(',')
   const integerPart = String(parts[0] || '0').replace(/^0+(?=\d)/, '')
   const decimalPart = parts.slice(1).join('').slice(0, 2)
-  if (!cleaned.includes('.')) return integerPart || '0'
-  return `${integerPart || '0'}.${decimalPart}`
+  if (!cleaned.includes(',')) return integerPart || '0'
+  return `${integerPart || '0'},${decimalPart}`
 }
 
 export const parsePromotionPrice = (value: string): number => {
   const normalized = normalizePromotionPriceInput(value)
   if (!normalized) return 0
-  const parsed = Number(normalized)
+  const parsed = Number(normalized.replace(',', '.'))
   if (!Number.isFinite(parsed)) return 0
   return Math.max(0, parsed)
 }
 
-export const formatPromotionPrice = (value: string): string => parsePromotionPrice(value).toFixed(2)
+export const formatPromotionPrice = (value: string): string => parsePromotionPrice(value).toFixed(2).replace('.', ',')
 
 // Formato venezolano para montos mostrados en pantalla (punto de miles, coma
 // decimal): 6258.05 -> "6.258,05". No usar en inputs editables tipo number,
@@ -97,6 +104,7 @@ export const formatAmount = (value: number | string | null | undefined): string 
 // getters en hora local desplaza el día en cualquier timezone detrás de UTC
 // (ej. "2026-07-02T00:00:00.000Z" se leía como 1 de julio en Venezuela, UTC-4).
 export const formatDateDisplay = (value: string | Date | null | undefined): string => {
+  console.log('date', value)
   const date = value instanceof Date ? value : new Date(String(value || ''))
   if (Number.isNaN(date.getTime())) return ''
   const day = String(date.getUTCDate()).padStart(2, '0')

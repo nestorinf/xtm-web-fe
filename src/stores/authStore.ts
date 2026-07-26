@@ -18,6 +18,7 @@ interface AuthUser {
   mfaEnabled?: boolean
   menus?: MenuItem[]
   membershipCurrentDueDate?: string | null
+  termsAccepted?: boolean
 }
 type AuthRole = AuthUser['role']
 
@@ -102,18 +103,31 @@ export const shouldRefreshTokenSoon = (token: string | null, windowMs = 5 * 60 *
   return expiresAt - Date.now() <= windowMs
 }
 
-// Día-a-día exacto (no comparación de timestamps con horas distintas) — mismo
-// criterio "day-level" que ya usa el backend para vencimientos de membresía.
+// membershipCurrentDueDate viaja anclado a medianoche UTC (mismo criterio que
+// formatDateDisplay, que lee sus componentes con getUTC*) — representa un día
+// de calendario, no un instante. "Hoy"/"mañana" en cambio son el día de
+// calendario LOCAL del usuario. Comparar todo con Date.setHours (hora local)
+// mezclaba ambos criterios: en un huso negativo (ej. Venezuela, UTC-4) el
+// vencimiento se leía un día antes de lo real. day() normaliza cada lado a un
+// número de día de calendario usando la fuente correcta para cada uno.
+const utcDay = (date: Date) => Math.floor(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()) / 86400000)
+const localDay = (date: Date) => Math.floor(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / 86400000)
+
 export const isMembershipExpiringTomorrow = (dueDateIso?: string | null): boolean => {
   if (!dueDateIso) return false
   const due = new Date(dueDateIso)
   if (Number.isNaN(due.getTime())) return false
-  const startOfDue = new Date(due)
-  startOfDue.setHours(0, 0, 0, 0)
-  const startOfTomorrow = new Date()
-  startOfTomorrow.setDate(startOfTomorrow.getDate() + 1)
-  startOfTomorrow.setHours(0, 0, 0, 0)
-  return startOfDue.getTime() === startOfTomorrow.getTime()
+  return utcDay(due) === localDay(new Date()) + 1
+}
+
+// El usuario solo puede reportar su pago si la membresía ya venció o le
+// faltan 3 días o menos — mismo criterio day-level. Sin fecha previa (nunca
+// pagó) siempre se permite: es el primer pago.
+export const canReportMembershipPayment = (dueDateIso?: string | null): boolean => {
+  if (!dueDateIso) return true
+  const due = new Date(dueDateIso)
+  if (Number.isNaN(due.getTime())) return true
+  return utcDay(due) - localDay(new Date()) <= 3
 }
 
 const patchUserFromToken = (token: string | null, user: AuthUser | null): AuthUser | null => {
@@ -140,8 +154,10 @@ interface AuthState {
   isAuthenticated: boolean
   hasHydrated: boolean
   setHasHydrated: (value: boolean) => void
-  login: (email: string, password: string, forceLogin?: boolean) => Promise<{ mustChangePassword: boolean } | { mfaRequired: true; challengeId: string; expiresAt: string } | { sessionConflict: true; deviceInfo: { userAgent?: string | null; ipAddress?: string | null; lastSeenAt?: string } }>
+  login: (email: string, password: string, forceLogin?: boolean) => Promise<{ mustChangePassword: boolean } | { mfaRequired: true; challengeId: string; expiresAt: string } | { sessionConflict: true; deviceInfo: { userAgent?: string | null; ipAddress?: string | null; lastSeenAt?: string } } | { termsRequired: true }>
   verifyLoginMfa: (challengeId: string, code: string) => Promise<{ mustChangePassword: boolean }>
+  precheckTerms: (email: string, password: string) => Promise<{ termsAccepted: boolean }>
+  acceptTerms: (email: string, password: string) => Promise<void>
   register: (data: { name: string; lastName: string; email: string; cedula: string; password: string; requestedRole: 'INSTRUCTOR' | 'DJ' }) => Promise<void>
   changePassword: (currentPassword: string, newPassword: string, confirmPassword?: string, mfaCode?: string, username?: string) => Promise<void>
   requestPasswordChange: (currentPassword: string, newPassword: string, confirmPassword: string, mfaCode?: string) => Promise<{ challengeId: string }>
@@ -281,6 +297,9 @@ export const useAuthStore = create<AuthState>()(
             expiresAt: String(data.expiresAt || ''),
           }
         }
+        if (data?.termsRequired) {
+          return { termsRequired: true }
+        }
         const nextUser = patchUserFromToken(data.token, data.user)
         const nextMenus: MenuItem[] = Array.isArray(data?.menus)
           ? data.menus
@@ -289,7 +308,9 @@ export const useAuthStore = create<AuthState>()(
             : []
         persistMenus(nextMenus)
         set({ token: data.token, user: nextUser, menus: nextMenus, isAuthenticated: true })
-        return { mustChangePassword: Boolean(nextUser?.mustChangePassword ?? data.mustChangePassword) }
+        return {
+          mustChangePassword: Boolean(nextUser?.mustChangePassword ?? data.mustChangePassword),
+        }
       },
 
       verifyLoginMfa: async (challengeId, code) => {
@@ -309,7 +330,37 @@ export const useAuthStore = create<AuthState>()(
             : []
         persistMenus(nextMenus)
         set({ token: data.token, user: nextUser, menus: nextMenus, isAuthenticated: true })
-        return { mustChangePassword: Boolean(nextUser?.mustChangePassword ?? data.mustChangePassword) }
+        return {
+          mustChangePassword: Boolean(nextUser?.mustChangePassword ?? data.mustChangePassword),
+        }
+      },
+
+      // Sin token todavía: valida credenciales igual que /login pero nunca
+      // crea sesión — le dice al frontend si hay que mostrar /terms antes de
+      // llamar al login real.
+      precheckTerms: async (email, password) => {
+        const res = await fetch(getAuthApiUrl('/auth/terms/precheck'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email, password }),
+          credentials: 'include',
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) throw new Error(data.error || 'Error al iniciar sesión')
+        return { termsAccepted: Boolean(data.termsAccepted) }
+      },
+
+      // Igual, sin token: revalida credenciales y marca termsAcceptedAt. El
+      // caller debe llamar a login() después para obtener el token real.
+      acceptTerms: async (email, password) => {
+        const res = await fetch(getAuthApiUrl('/auth/terms/accept'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email, password }),
+          credentials: 'include',
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) throw new Error(data.error || 'No se pudo registrar la aceptación')
       },
 
       register: async ({ name, lastName, email, cedula, password, requestedRole }) => {

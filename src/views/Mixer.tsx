@@ -163,7 +163,7 @@ function ActionsDropdown({
           e.stopPropagation()
           onToggle()
         }}
-        className="w-10 h-10 rounded-full theme-soft theme-pressable text-white flex items-center justify-center border border-white/10 transition-all active:scale-95 shadow-[0_4px_14px_rgba(0,0,0,0.28)]"
+        className="w-10 h-10 rounded-full theme-soft theme-pressable theme-text-primary flex items-center justify-center border border-white/10 transition-all active:scale-95 shadow-[0_4px_14px_rgba(0,0,0,0.28)]"
         title="Más acciones"
       >
         <Icon name="more_vert" className="text-[20px]" />
@@ -999,7 +999,7 @@ export default function Mixer() {
     for (let i = 0; i < total; i++) {
       const x = i * (barW + gap)
       const amp = Math.abs(Math.sin(i * 0.35) * (H * 0.38) + Math.sin(i * 0.12) * (H * 0.18) + 3)
-      ctx.fillStyle = i < total * 0.55 ? 'rgba(164,212,108,0.65)' : 'rgba(22,52,140,0.65)'
+      ctx.fillStyle = i < total * 0.55 ? 'rgba(158,254,60,0.65)' : 'rgba(0,0,232,0.65)'
       ctx.beginPath()
       if (ctx.roundRect) ctx.roundRect(x, (H - amp) / 2, barW, amp, 1)
       else ctx.rect(x, (H - amp) / 2, barW, amp)
@@ -1467,7 +1467,7 @@ export default function Mixer() {
 
       <div className="flex flex-nowrap items-center gap-2 px-4 py-3 overflow-x-auto no-scrollbar rounded-2xl mx-3 theme-nav-panel">
         <button onClick={playFromStart}
-          className="shrink-0 ml-1 w-10 h-10 rounded-full flex items-center justify-center shadow-[0_0_20px_rgba(100,132,255,0.35),inset_0_1px_0_rgba(255,255,255,0.25)] bg-gradient-to-br from-xtreme-blue to-[#6f8fff]">
+          className="shrink-0 ml-1 w-10 h-10 rounded-full flex items-center justify-center shadow-[0_0_20px_rgba(0,0,232,0.35),inset_0_1px_0_rgba(255,255,255,0.25)] bg-gradient-to-br from-xtreme-blue to-[#3d3dff]">
           <Icon name={isPlaying && currentIdx >= 0 ? 'pause' : 'play_arrow'} className="text-white text-2xl" />
         </button>
         <button
@@ -1824,17 +1824,6 @@ export default function Mixer() {
                               onClick={(e) => {
                                 e.stopPropagation()
                                 setOpenActionsMenuId(null)
-                                void downloadOne(song)
-                              }}
-                              className="w-full text-left theme-pressable flex items-center gap-2"
-                            >
-                              <Icon name="download" className={cachedTrackIds[song.id] ? 'text-xtreme-green' : 'text-white'} />
-                              <span>Descargar</span>
-                            </button>
-                            <button
-                              onClick={(e) => {
-                                e.stopPropagation()
-                                setOpenActionsMenuId(null)
                                 removeTrackAt(idx)
                               }}
                               className="w-full text-left theme-pressable text-red-300 flex items-center gap-2"
@@ -1860,7 +1849,7 @@ export default function Mixer() {
                                 const amp = Math.abs(Math.sin(i * 0.7) * 12 + 3)
                                 return (
                                   <div key={i} className="w-[3px] rounded-sm shrink-0"
-                                    style={{ height: `${amp}px`, backgroundColor: i < 18 ? 'rgba(164,212,108,0.5)' : 'rgba(22,52,140,0.5)' }} />
+                                    style={{ height: `${amp}px`, backgroundColor: i < 18 ? 'rgba(158,254,60,0.5)' : 'rgba(0,0,232,0.5)' }} />
                                 )
                               })}
                             </div>
@@ -1876,8 +1865,8 @@ export default function Mixer() {
                               <canvas ref={c => { if (c) drawWave(c) }} className="absolute inset-0 w-full h-full" />
                               <svg className="absolute inset-0 w-full h-full pointer-events-none" viewBox="0 0 100 30" preserveAspectRatio="none">
                                 <defs>
-                                  <linearGradient id="gA" x1="0" x2="1"><stop offset="0%" stopColor="#a4d46c" stopOpacity="0.9" /><stop offset="100%" stopColor="#a4d46c" stopOpacity="0" /></linearGradient>
-                                  <linearGradient id="gB" x1="0" x2="1"><stop offset="0%" stopColor="#16348c" stopOpacity="0" /><stop offset="100%" stopColor="#16348c" stopOpacity="0.9" /></linearGradient>
+                                  <linearGradient id="gA" x1="0" x2="1"><stop offset="0%" stopColor="#9efe3c" stopOpacity="0.9" /><stop offset="100%" stopColor="#9efe3c" stopOpacity="0" /></linearGradient>
+                                  <linearGradient id="gB" x1="0" x2="1"><stop offset="0%" stopColor="#0000e8" stopOpacity="0" /><stop offset="100%" stopColor="#0000e8" stopOpacity="0.9" /></linearGradient>
                                 </defs>
                                 <path d="M0,5 C25,5 40,15 55,28" stroke="url(#gA)" strokeWidth="1" fill="none" />
                                 <path d="M45,28 C60,15 75,5 100,5" stroke="url(#gB)" strokeWidth="1" fill="none" />
@@ -2446,7 +2435,7 @@ export default function Mixer() {
               value={clipMixName}
               onChange={(e) => setClipMixName(e.target.value)}
               placeholder="Nombre del recorte"
-              className="w-full theme-surface px-4 py-3 rounded-xl border border-gray-800 focus:border-xtreme-green outline-none text-white mb-4"
+              className="w-full theme-surface px-4 py-3 rounded-xl border focus:border-xtreme-green outline-none mb-4"
             />
 
             <div className="rounded-xl border border-white/10 theme-surface p-3 mb-4">

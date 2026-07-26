@@ -29,8 +29,30 @@ const publishSwStatus = () => {
 }
 
 const registerServiceWorker = () => {
+  // registerType is 'prompt' (see vite.config.ts) specifically so a new SW never
+  // force-reloads mid-session. NADA debe recargar la página por su cuenta: una
+  // recarga automática (updateSW(true)) en el momento equivocado — datos cortos,
+  // wifi recién caído, iOS standalone con navigator.onLine mintiendo — deja el
+  // index.html/bundle a medio cargar => pantalla en blanco, y encima corta la
+  // reproducción en curso. Regla dura: una reproducción NUNCA se detiene por la
+  // red ni por una actualización.
+  //
+  // Con 'prompt' el SW nuevo simplemente queda "waiting" y toma el control solo
+  // en el próximo arranque limpio de la app (cuando el navegador ya no tiene la
+  // página vieja controlada — típicamente al reabrirla de cero). No hay reload
+  // mid-sesión, no hay pantalla en blanco por red inestable, no se corta audio.
+  // Por eso onNeedRefresh solo loguea: registrar un SW nuevo NO lo activa.
+  // No guardamos el retorno de registerSW: nunca queremos invocar updateSW(true)
+  // (activar el SW nuevo == reload forzado). Solo nos interesa el efecto de
+  // registrar/refrescar el SW en segundo plano.
   registerSW({
     immediate: true,
+    onNeedRefresh() {
+      // Deliberadamente NO activamos el SW nuevo aquí: hacerlo forzaría un reload
+      // que puede cortar la música / dejar pantalla en blanco. El SW queda en
+      // espera y se aplica solo en el próximo arranque limpio de la app.
+      console.info('[pwa] new version waiting, will apply on next clean launch')
+    },
     onRegisteredSW(swUrl, registration) {
       swStatus.registered = true
       publishSwStatus()

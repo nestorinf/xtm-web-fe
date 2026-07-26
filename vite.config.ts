@@ -6,11 +6,17 @@ export default defineConfig({
   plugins: [
     react(),
     VitePWA({
-      registerType: 'autoUpdate',
+      // 'prompt' (not 'autoUpdate'): autoUpdate makes vite-plugin-pwa's runtime call
+      // window.location.reload() the instant a new SW activates — which the browser
+      // re-checks for right when the PWA resumes from background, causing an
+      // unannounced blank-screen reload exactly on that resume. The app already has
+      // its own user-facing update banner (App.tsx forceRefreshApp), so the SW just
+      // needs to register and update in the background without forcing a reload.
+      registerType: 'prompt',
       includeAssets: ['favicon.ico', 'pwa-192x192.png', 'pwa-512x512.png'],
       manifest: {
-        name: 'XTM',
-        short_name: 'XTM',
+        name: 'Xtreme Bike Music',
+        short_name: 'Xtreme Bike Music',
         description: 'Tu música, en cualquier momento',
         theme_color: '#000000',
         background_color: '#000000',

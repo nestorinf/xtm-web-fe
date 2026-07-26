@@ -1,10 +1,15 @@
 import { useEffect, useRef, useState } from 'react'
-import { useLibraryStore, type BankAccountItem } from '../stores/libraryStore'
-import { formatAmount } from '../utils/promotionHelpers'
+import DatePicker from 'react-datepicker'
+import { useLibraryStore, type BankAccountItem, type MembershipPaymentRequestItem } from '../stores/libraryStore'
+import { useAuthStore, canReportMembershipPayment } from '../stores/authStore'
+import { formatAmount, parseDateInputValue, formatDateInputValue, formatDateDisplay } from '../utils/promotionHelpers'
+import 'react-datepicker/dist/react-datepicker.css'
 
 const Icon = ({ name, className = '' }: { name: string; className?: string }) => (
   <span className={`material-icons ${className}`}>{name}</span>
 )
+
+export type MembershipStatus = 'none' | 'solvent' | 'grace' | 'expired'
 
 export type MembershipUserOption = {
   id: string
@@ -12,6 +17,8 @@ export type MembershipUserOption = {
   lastName: string
   email: string
   cedula?: string
+  membershipCurrentDueDate?: string | null
+  membershipStatus?: MembershipStatus
 }
 
 type FieldErrors = {
@@ -27,7 +34,7 @@ type FieldErrors = {
 const todayIso = () => new Date().toISOString().slice(0, 10)
 const minPaymentDateIso = () => {
   const d = new Date()
-  d.setDate(d.getDate() - 3)
+  d.setDate(d.getDate() - 30)
   return d.toISOString().slice(0, 10)
 }
 
@@ -49,6 +56,13 @@ export default function MembershipPaymentForm(props: Props) {
   const users = mode === 'admin' ? props.users : []
   const initialUserId = mode === 'admin' ? props.initialUserId : undefined
 
+  // Self-service: no se puede reportar un pago mientras la membresía
+  // propia todavía no esté por vencer (más de 3 días de margen). El registro
+  // manual de admin (mode 'admin') no aplica esta restricción — es una
+  // acción de confianza para corregir/registrar casos fuera de flujo.
+  const ownDueDate = useAuthStore((s) => s.user?.membershipCurrentDueDate)
+  const canSubmitSelfPayment = mode !== 'self' || canReportMembershipPayment(ownDueDate)
+
   const currencies = useLibraryStore((s) => s.currencies)
   const fetchCurrencies = useLibraryStore((s) => s.fetchCurrencies)
   const membershipPaymentTypes = useLibraryStore((s) => s.membershipPaymentTypes)
@@ -60,6 +74,7 @@ export default function MembershipPaymentForm(props: Props) {
   const previewMembershipAmount = useLibraryStore((s) => s.previewMembershipAmount)
   const submitMembershipPayment = useLibraryStore((s) => s.submitMembershipPayment)
   const registerMembershipPaymentManual = useLibraryStore((s) => s.registerMembershipPaymentManual)
+  const reviewMembershipPaymentRequest = useLibraryStore((s) => s.reviewMembershipPaymentRequest)
 
   const [loading, setLoading] = useState(true)
   const [userId, setUserId] = useState(initialUserId || '')
@@ -84,6 +99,21 @@ export default function MembershipPaymentForm(props: Props) {
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({})
+  // Diálogo (solo admin): tras registrar el pago, se pregunta si quiere fijar el
+  // vencimiento a la fecha de pago seleccionada. Guarda los datos a mostrar y el
+  // contexto necesario para reenviar con overrideDueDate.
+  const [dueDatePrompt, setDueDatePrompt] = useState<{
+    name: string
+    firstPaymentDate: string | null
+    selectedPaymentDate: string
+    payload: Parameters<typeof registerMembershipPaymentManual>[1]
+    userId: string
+  } | null>(null)
+  const [overriding, setOverriding] = useState(false)
+  // Diálogo (solo admin): el usuario ya tenía una solicitud PENDING; se muestra
+  // para aprobar ESA en vez de crear un pago duplicado.
+  const [pendingPrompt, setPendingPrompt] = useState<{ name: string; request: MembershipPaymentRequestItem } | null>(null)
+  const [approvingPending, setApprovingPending] = useState(false)
 
   useEffect(() => {
     if (initialUserId) setUserId(initialUserId)
@@ -141,6 +171,26 @@ export default function MembershipPaymentForm(props: Props) {
   )
 
   const selectedUser = mode === 'admin' ? users.find((u) => u.id === userId) || null : null
+  // Estado de membresía del usuario elegido (calculado en backend con el mismo
+  // criterio de gracia hábil del login). Solvente ⇒ no tiene sentido registrar
+  // un pago todavía, así que el botón queda deshabilitado.
+  const selectedUserStatus = selectedUser?.membershipStatus ?? null
+  const isSelectedUserSolvent = selectedUserStatus === 'solvent'
+  const dueDateBadge = (() => {
+    if (mode !== 'admin' || !selectedUser) return null
+    if (!selectedUser.membershipCurrentDueDate || selectedUserStatus === 'none') {
+      return { text: 'Sin vencimiento registrado (primer pago)', cls: 'theme-soft theme-text-secondary border border-white/10' }
+    }
+    const dateTxt = formatDateDisplay(selectedUser.membershipCurrentDueDate)
+    if (selectedUserStatus === 'expired') {
+      return { text: `Vencida el ${dateTxt}`, cls: 'bg-red-500/15 text-red-300 border border-red-400/40' }
+    }
+    if (selectedUserStatus === 'grace') {
+      return { text: `Vence ${dateTxt} · en periodo de gracia`, cls: 'bg-amber-500/15 text-amber-300 border border-amber-400/40' }
+    }
+    // solvent
+    return { text: `Solvente · vence el ${dateTxt}`, cls: 'bg-emerald-500/15 text-emerald-300 border border-emerald-400/40' }
+  })()
 
   const filteredUsers = (() => {
     const q = userQuery.trim().toLowerCase()
@@ -234,7 +284,7 @@ export default function MembershipPaymentForm(props: Props) {
         const bankName = selectedAccount?.isDigital
           ? (selectedAccount.providerName || 'Cuenta digital')
           : (selectedAccount?.bank?.bankName || '')
-        await registerMembershipPaymentManual(userId, {
+        const payload = {
           paymentDate,
           referenceNo: referenceNo.trim(),
           bankName,
@@ -243,8 +293,30 @@ export default function MembershipPaymentForm(props: Props) {
           bankAccountId,
           paymentTypeId,
           payerBank: showPayerBank ? payerBank.trim() : undefined,
-        })
+        }
+        const result = await registerMembershipPaymentManual(userId, payload)
+        // El usuario ya tenía una solicitud PENDING: no se registró un pago
+        // nuevo. Se muestra la solicitud existente para aprobar ESA.
+        if ('pendingRequest' in result) {
+          setPendingPrompt({
+            name: selectedUser ? `${selectedUser.name} ${selectedUser.lastName}` : '',
+            request: result.pendingRequest,
+          })
+          setSubmitting(false)
+          return
+        }
         setMessage('Pago registrado')
+        // Ofrecer actualizar el vencimiento a la fecha de pago seleccionada.
+        setDueDatePrompt({
+          name: selectedUser ? `${selectedUser.name} ${selectedUser.lastName}` : '',
+          firstPaymentDate: result.firstPaymentDate,
+          selectedPaymentDate: paymentDate,
+          payload,
+          userId,
+        })
+        // No reseteamos ni cerramos todavía: el diálogo maneja el cierre.
+        setSubmitting(false)
+        return
       }
       resetFields()
       onSubmitted?.()
@@ -252,6 +324,54 @@ export default function MembershipPaymentForm(props: Props) {
       setError(e?.message || 'No se pudo procesar el pago')
     } finally {
       setSubmitting(false)
+    }
+  }
+
+  // Confirmación del diálogo: reenvía el mismo pago con overrideDueDate para que
+  // el backend fije el vencimiento a la fecha seleccionada.
+  const confirmOverrideDueDate = async () => {
+    if (!dueDatePrompt) return
+    setOverriding(true)
+    setError('')
+    try {
+      await registerMembershipPaymentManual(dueDatePrompt.userId, {
+        ...dueDatePrompt.payload,
+        overrideDueDate: true,
+      })
+      setMessage('Pago registrado y fecha de vencimiento actualizada')
+    } catch (e: any) {
+      setError(e?.message || 'No se pudo actualizar la fecha de vencimiento')
+    } finally {
+      setOverriding(false)
+      setDueDatePrompt(null)
+      resetFields()
+      onSubmitted?.()
+    }
+  }
+
+  // Rechazo del diálogo: el pago ya quedó registrado con el vencimiento normal.
+  const dismissOverrideDueDate = () => {
+    setDueDatePrompt(null)
+    resetFields()
+    onSubmitted?.()
+  }
+
+  // El admin aprueba la solicitud PENDING existente en vez de crear un pago
+  // duplicado. Reusa el mismo flujo de aprobación de la revisión de membresía.
+  const approvePendingRequest = async () => {
+    if (!pendingPrompt) return
+    setApprovingPending(true)
+    setError('')
+    try {
+      await reviewMembershipPaymentRequest(pendingPrompt.request.id, 'APPROVE')
+      setMessage('Solicitud de pago aprobada')
+      setPendingPrompt(null)
+      resetFields()
+      onSubmitted?.()
+    } catch (e: any) {
+      setError(e?.message || 'No se pudo aprobar la solicitud pendiente')
+    } finally {
+      setApprovingPending(false)
     }
   }
 
@@ -309,6 +429,11 @@ export default function MembershipPaymentForm(props: Props) {
             </div>
           )}
           {fieldErrors.userId && <p className="text-xs text-red-400 mt-1">{fieldErrors.userId}</p>}
+          {dueDateBadge && (
+            <div className={`mt-2 rounded-lg px-3 py-2 text-xs font-semibold ${dueDateBadge.cls}`}>
+              {dueDateBadge.text}
+            </div>
+          )}
         </div>
       )}
 
@@ -323,6 +448,7 @@ export default function MembershipPaymentForm(props: Props) {
             <p className="text-2xl font-black text-xtreme-green mt-1">
               {formatAmount(preview.totalAmount)} {selectedCurrency.iso4217}
             </p>
+            <p className="text-sm theme-text-secondary mt-1">Monto Ref: {formatAmount(preview.configuredAmount)}</p>
             {preview.billingRateAverage && (
               <p className="text-xs theme-text-secondary mt-1">Tasa aplicada: {preview.billingRateAverage} - {selectedCurrency.iso4217}</p>
             )}
@@ -458,16 +584,21 @@ export default function MembershipPaymentForm(props: Props) {
       <div>
         <label className="text-xs theme-text-muted font-semibold uppercase tracking-wider">Fecha del pago</label>
         <div className="relative mt-1">
-          <Icon name="calendar_month" className="absolute left-3 top-1/2 -translate-y-1/2 text-lg theme-text-secondary pointer-events-none" />
-          <input
-            type="date"
-            value={paymentDate}
-            min={minPaymentDateIso()}
-            max={todayIso()}
-            onChange={(e) => {
-              setPaymentDate(e.target.value)
+          <Icon name="calendar_month" className="absolute left-3 top-1/2 -translate-y-1/2 text-lg theme-text-secondary pointer-events-none z-10" />
+          <DatePicker
+            selected={parseDateInputValue(paymentDate)}
+            onChange={(date) => {
+              setPaymentDate(formatDateInputValue(date as Date | null))
               setFieldErrors((prev) => ({ ...prev, paymentDate: undefined }))
             }}
+            minDate={parseDateInputValue(minPaymentDateIso()) || undefined}
+            maxDate={parseDateInputValue(todayIso()) || undefined}
+            dateFormat="dd/MM/yyyy"
+            placeholderText="Fecha del pago"
+            calendarClassName="xtm-datepicker theme-surface border border-white/10"
+            popperClassName="z-[290]"
+            autoComplete="off"
+            wrapperClassName="w-full"
             className="w-full theme-surface border rounded-xl pl-10 pr-4 py-3 text-sm outline-none"
           />
         </div>
@@ -476,14 +607,20 @@ export default function MembershipPaymentForm(props: Props) {
 
       <button
         onClick={() => void handleSubmit()}
-        disabled={submitting}
+        disabled={submitting || !canSubmitSelfPayment || isSelectedUserSolvent}
         className="w-full btn-base btn-primary py-3 rounded-xl disabled:opacity-60"
       >
         {submitting ? (mode === 'self' ? 'Enviando...' : 'Registrando...') : (mode === 'self' ? 'Enviar pago' : 'Registrar pago')}
       </button>
       <p className="text-[11px] theme-text-muted -mt-2">
         <Icon name="info" className="text-xs align-middle mr-1" />
-        {mode === 'self' ? 'Días de pago permitidos: hoy y hasta 3 días atrás.' : 'Días de pago permitidos: hoy y hasta 3 días atrás. Este registro se aplica de inmediato, sin pasar por validación.'}
+        {mode === 'self'
+          ? (canSubmitSelfPayment
+            ? 'Días de pago permitidos: hoy y hasta 3 días atrás.'
+            : 'Todavía no puedes reportar tu pago: solo se habilita cuando falten 3 días o menos para tu vencimiento.')
+          : (isSelectedUserSolvent
+            ? 'Este usuario está solvente: su membresía aún no vence, no aplica registrar un pago todavía.'
+            : 'Días de pago permitidos: hoy y hasta 3 días atrás. Este registro se aplica de inmediato, sin pasar por validación.')}
       </p>
 
       {detailAccount && (() => {
@@ -567,6 +704,96 @@ export default function MembershipPaymentForm(props: Props) {
           </div>
         )
       })()}
+
+      {dueDatePrompt && (
+        <div className="fixed inset-0 z-[120] flex items-center justify-center bg-black/60 px-4">
+          <div className="w-full max-w-sm rounded-2xl theme-surface border border-white/10 p-5 space-y-4">
+            <h3 className="text-base font-bold">Actualizar fecha de vencimiento</h3>
+            <p className="text-sm theme-text-secondary">
+              ¿Deseas actualizar la fecha de vencimiento de la membresía de este usuario a la fecha seleccionada?
+            </p>
+            <div className="space-y-2">
+              <div className="theme-soft rounded-lg px-3 py-2">
+                <p className="text-[11px] uppercase tracking-wider theme-text-muted">Usuario</p>
+                <p className="text-sm font-semibold">{dueDatePrompt.name}</p>
+              </div>
+              <div className="theme-soft rounded-lg px-3 py-2">
+                <p className="text-[11px] uppercase tracking-wider theme-text-muted">Fecha seleccionada (nuevo vencimiento)</p>
+                <p className="text-sm font-semibold">
+                  {formatDateDisplay(dueDatePrompt.selectedPaymentDate)}
+                  {dueDatePrompt.firstPaymentDate
+                    ? <span className="theme-text-muted font-normal"> · 1er pago: {formatDateDisplay(dueDatePrompt.firstPaymentDate)}</span>
+                    : null}
+                </p>
+              </div>
+            </div>
+            <div className="flex gap-2 pt-1">
+              <button
+                onClick={dismissOverrideDueDate}
+                disabled={overriding}
+                className="flex-1 theme-soft border border-white/10 rounded-xl py-2.5 text-sm font-bold disabled:opacity-60"
+              >
+                No, mantener
+              </button>
+              <button
+                onClick={() => void confirmOverrideDueDate()}
+                disabled={overriding}
+                className="flex-1 btn-base btn-primary rounded-xl py-2.5 text-sm font-bold disabled:opacity-60"
+              >
+                {overriding ? 'Actualizando...' : 'Sí, actualizar'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {pendingPrompt && (
+        <div className="fixed inset-0 z-[120] flex items-center justify-center bg-black/60 px-4">
+          <div className="w-full max-w-sm rounded-2xl theme-surface border border-white/10 p-5 space-y-4">
+            <h3 className="text-base font-bold">Solicitud de pago pendiente</h3>
+            <p className="text-sm theme-text-secondary">
+              <span className="font-semibold">{pendingPrompt.name}</span> ya tiene una solicitud de pago pendiente. Revisa los datos y apruébala en lugar de registrar un pago nuevo.
+            </p>
+            <div className="space-y-2">
+              <div className="theme-soft rounded-lg px-3 py-2 flex justify-between gap-2">
+                <span className="text-xs theme-text-muted">Fecha de pago</span>
+                <span className="text-sm font-semibold">{formatDateDisplay(pendingPrompt.request.paymentDate)}</span>
+              </div>
+              <div className="theme-soft rounded-lg px-3 py-2 flex justify-between gap-2">
+                <span className="text-xs theme-text-muted">Referencia</span>
+                <span className="text-sm font-semibold">{pendingPrompt.request.referenceNo}</span>
+              </div>
+              <div className="theme-soft rounded-lg px-3 py-2 flex justify-between gap-2">
+                <span className="text-xs theme-text-muted">Banco</span>
+                <span className="text-sm font-semibold">{pendingPrompt.request.bankName}</span>
+              </div>
+              <div className="theme-soft rounded-lg px-3 py-2 flex justify-between gap-2">
+                <span className="text-xs theme-text-muted">Monto</span>
+                <span className="text-sm font-semibold">
+                  {formatAmount(pendingPrompt.request.amount)}
+                  {pendingPrompt.request.currency?.iso4217 ? ` ${pendingPrompt.request.currency.iso4217}` : ''}
+                </span>
+              </div>
+            </div>
+            <div className="flex gap-2 pt-1">
+              <button
+                onClick={() => setPendingPrompt(null)}
+                disabled={approvingPending}
+                className="flex-1 theme-soft border border-white/10 rounded-xl py-2.5 text-sm font-bold disabled:opacity-60"
+              >
+                Cerrar
+              </button>
+              <button
+                onClick={() => void approvePendingRequest()}
+                disabled={approvingPending}
+                className="flex-1 btn-base btn-primary rounded-xl py-2.5 text-sm font-bold disabled:opacity-60"
+              >
+                {approvingPending ? 'Aprobando...' : 'Aprobar este pago'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

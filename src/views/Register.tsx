@@ -164,7 +164,7 @@ export default function Register() {
           </div>
           {error && <p className="text-red-400 text-sm">{error}</p>}
           <button type="submit" disabled={loading}
-            className="w-full btn-base btn-primary py-3.5 rounded-xl flex items-center justify-center disabled:opacity-50 mt-2 shadow-[0_10px_20px_rgba(164,212,108,0.28)]">
+            className="w-full btn-base btn-primary py-3.5 rounded-xl flex items-center justify-center disabled:opacity-50 mt-2 shadow-[0_10px_20px_rgba(158,254,60,0.28)]">
             {loading ? <div className="w-5 h-5 border-2 border-black border-t-transparent rounded-full animate-spin" /> : 'Registrarme'}
           </button>
         </form>

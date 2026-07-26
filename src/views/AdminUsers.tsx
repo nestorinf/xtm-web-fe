@@ -36,6 +36,7 @@ type AdminUser = {
   cedula: string
   role: 'ROOT' | 'ADMINISTRADOR' | 'INSTRUCTOR' | 'DJ' | null
   djApproved: boolean
+  mustChangePassword?: boolean
   subscriptionActive: boolean
   subscriptionStartedAt?: string | null
   paymentHistory?: PaymentHistoryItem[]
@@ -52,6 +53,8 @@ export default function AdminUsers() {
   const getHeaders = useAuthStore((s) => s.getHeaders)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+  const [resendingId, setResendingId] = useState<string | null>(null)
   const [users, setUsers] = useState<AdminUser[]>([])
   const [confirmSubscriptionAction, setConfirmSubscriptionAction] = useState<{ user: AdminUser; active: boolean } | null>(null)
   const [confirmDjAction, setConfirmDjAction] = useState<{ user: AdminUser; approved: boolean } | null>(null)
@@ -150,7 +153,7 @@ export default function AdminUsers() {
   }
 
   const updateSubscription = async (user: AdminUser, active: boolean) => {
-    if (user.role === 'ADMINISTRADOR' || user.role === 'ROOT') return
+    if (user.role === 'ROOT') return
     try {
       const body: Record<string, any> = { subscriptionActive: active }
       const res = await fetch(getApiUrl(`/auth/admin/users/${user.id}/subscription`), {
@@ -163,6 +166,28 @@ export default function AdminUsers() {
       await fetchUsers()
     } catch (e: any) {
       setError(e.message || 'No se pudo actualizar suscripción')
+    }
+  }
+
+  // Reenvía la clave temporal a un usuario que aún no ingresó por primera vez.
+  // El backend valida (mustChangePassword) y regenera la clave; reusa el mismo
+  // correo de creación.
+  const resendTempPassword = async (user: AdminUser) => {
+    setError('')
+    setNotice('')
+    setResendingId(user.id)
+    try {
+      const res = await fetch(getApiUrl(`/auth/admin/users/${user.id}/resend-temp-password`), {
+        method: 'POST',
+        headers: getHeaders(),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(data.error || 'No se pudo reenviar la contraseña')
+      setNotice(`Se reenvió la clave temporal a ${user.email}`)
+    } catch (e: any) {
+      setError(e.message || 'No se pudo reenviar la contraseña')
+    } finally {
+      setResendingId(null)
     }
   }
 
@@ -232,6 +257,7 @@ export default function AdminUsers() {
       </div>
 
       {error && <p className="text-sm text-red-300">{error}</p>}
+      {notice && <p className="text-sm text-green-300">{notice}</p>}
       {loading && <p className="text-sm theme-text-secondary">Cargando usuarios...</p>}
       {!loading && filteredUsers.length === 0 && (
         <p className="text-sm theme-text-secondary text-center py-6">No se encontraron usuarios con ese filtro.</p>
@@ -261,7 +287,7 @@ export default function AdminUsers() {
                     <p className="text-xs theme-text-secondary">Rol: {u.role || 'SIN ROL'} · Cédula: {u.cedula}</p>
                     <p className="text-xs theme-text-secondary">
                       DJ aprobado: {u.djApproved ? 'Sí' : 'No'} · Suscripción:{' '}
-                      {u.role === 'ADMINISTRADOR' || u.role === 'ROOT'
+                      {u.role === 'ROOT'
                         ? <span className="font-semibold">No aplica</span>
                         : u.subscriptionActive
                           ? <span className="text-emerald-400 font-semibold">Activa</span>
@@ -273,10 +299,20 @@ export default function AdminUsers() {
               <Icon name={isExpanded ? 'expand_less' : 'expand_more'} className="text-2xl theme-text-secondary shrink-0" />
             </button>
 
-            {isExpanded && (u.role !== 'ADMINISTRADOR' && u.role !== 'ROOT' ? (
+            {isExpanded && (u.role !== 'ROOT' ? (
               <>
                 {canEditUsers && (
                 <div className="mt-3 flex flex-wrap gap-2">
+                  {(u.mustChangePassword || u.subscriptionActive) && (
+                    <button
+                      onClick={() => resendTempPassword(u)}
+                      disabled={resendingId === u.id}
+                      className="theme-soft border border-amber-400/40 text-amber-300 rounded-lg px-3 py-2 text-xs font-bold inline-flex items-center gap-1 disabled:opacity-50"
+                    >
+                      <Icon name="mail" className="text-sm" />
+                      {resendingId === u.id ? 'Enviando...' : 'Reenviar contraseña'}
+                    </button>
+                  )}
                   {u.role === 'DJ' && (
                     <button
                       onClick={() => setConfirmDjAction({ user: u, approved: !u.djApproved })}
@@ -289,7 +325,7 @@ export default function AdminUsers() {
                   )}
                   {canValidateMembership && (
                     <button
-                      onClick={() => navigate(`/admin/membership/requests?userId=${u.id}`)}
+                      onClick={() => navigate(`/admin/membership/history?userId=${u.id}`)}
                       className="btn-base btn-primary rounded-lg px-3 py-2 text-xs font-bold"
                     >
                       Ver membresía
@@ -336,7 +372,7 @@ export default function AdminUsers() {
               </>
             ) : (
               <div className="mt-3 pt-2 border-t border-white/10">
-                <p className="text-xs theme-text-secondary">Suscripción e historial de pagos: No aplica para ADMINISTRADOR.</p>
+                <p className="text-xs theme-text-secondary">Suscripción e historial de pagos: No aplica para ROOT.</p>
               </div>
             ))}
           </div>

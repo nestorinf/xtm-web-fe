@@ -107,6 +107,12 @@ export interface DjSoldPlaylist {
   isPinned?: boolean
   pinnedAt?: string
   coverUrl?: string
+  // Un DJ sin dj_master_access no puede modificar (solo reproducir) una
+  // carpeta propia que en realidad creó un Admin/Root en su nombre.
+  createdByAdminOrRoot?: boolean
+  // Ya tiene una promoción (sin importar si está activa o no) — el selector
+  // de "crear promoción" la excluye para no ofrecer duplicados.
+  hasPromotion?: boolean
   djUser?: UserSummary
   tracks: Track[]
 }
@@ -122,6 +128,7 @@ export interface DjSharedPlaylist {
   albumName?: string
   albumCreatedAt?: string | null
   coverUrl?: string
+  hasPromotion?: boolean
   djUser: UserSummary
   toUser: UserSummary
   tracks: Track[]
@@ -200,7 +207,7 @@ export interface BankAccountItem {
 }
 
 export const formatCurrencySelectorLabel = (currency: { rate: string; iso4217: string }) =>
-  `(${currency.rate}) - ${currency.iso4217}`
+  `${currency.iso4217}`
 
 export interface MembershipSettingsItem {
   id: string
@@ -245,7 +252,26 @@ export interface MembershipPaymentRequestItem {
 // vivo al momento de leer (no una tasa congelada al crear la promoción).
 export interface PromotionCurrencyOption {
   currency: CurrencyItem
+  // Precio configurado para esta moneda según el tipo de promoción
+  // (track_promotion_price_configs); en promociones sin tipo, cae al
+  // priceNow manual de la promoción.
+  amount: number
   activeBillingRate: { average: number; dateRate: string | null; rateName: string } | null
+}
+
+export interface PromotionTypeItem {
+  id: string
+  name: string
+  active: boolean
+}
+
+export interface PromotionPriceConfigItem {
+  id: string
+  promotionTypeId: string
+  currencyId: string
+  currency?: CurrencyItem
+  amount: number
+  active: boolean
 }
 
 // Cómo pagó el comprador — declarado al comprar (PurchasePromotionSheet), se
@@ -279,9 +305,16 @@ export interface TrackPromotionItem {
   priceNow: number
   // Carpeta pública: la promoción se entrega gratis y no tiene Vendidas/Pendientes.
   isPublic?: boolean
+  // Tipo de promoción (Standard/Especial/Retro...): cuando está presente, el
+  // precio/monedas se resolvieron desde track_promotion_price_configs.
+  promotionType?: { id: string; name: string } | null
   currencies: PromotionCurrencyOption[]
   createdAt?: string
   updatedAt?: string
+  // Un DJ sin dj_master_access no puede editar/aprobar/rechazar/liberar/
+  // reproducir una promoción creada por Admin/Root, aunque viva en su propia
+  // carpeta (dj_master_access permite crear en carpeta ajena).
+  createdByAdminOrRoot?: boolean
   track: TrackPromotionTrackRef
   tracks?: TrackPromotionTrackRef[]
   djUser: UserSummary
@@ -315,6 +348,7 @@ export interface PromotionSaleItem {
     propagate: boolean
     active: boolean
     priceNow: number
+    promotionType?: { id: string; name: string } | null
     currencies: PromotionCurrencyOption[]
     djUser?: UserSummary
     track: TrackPromotionTrackRef
@@ -438,6 +472,8 @@ interface LibraryState {
   myPromotions: TrackPromotionItem[]
   purchasedPromotions: TrackPromotionItem[]
   promotionSales: PromotionSaleItem[]
+  promotionTypes: PromotionTypeItem[]
+  promotionPriceConfigs: PromotionPriceConfigItem[]
   currencies: CurrencyItem[]
   billingRates: BillingRateItem[]
   bankAccounts: BankAccountItem[]
@@ -483,6 +519,12 @@ interface LibraryState {
   fetchCurrencies: () => Promise<void>
   createCurrency: (payload: { currency: string; rate: string; iso4217: string; active?: boolean; isCheckRateApi?: boolean; currencyToId?: string | null }) => Promise<CurrencyItem>
   updateCurrency: (currencyId: string, payload: { currency?: string; rate?: string; iso4217?: string; active?: boolean; isCheckRateApi?: boolean; currencyToId?: string | null }) => Promise<CurrencyItem>
+  fetchPromotionTypes: () => Promise<void>
+  createPromotionType: (payload: { name: string; active?: boolean }) => Promise<PromotionTypeItem>
+  updatePromotionType: (typeId: string, payload: { name?: string; active?: boolean }) => Promise<PromotionTypeItem>
+  fetchPromotionPriceConfigs: (promotionTypeId?: string) => Promise<void>
+  createPromotionPriceConfig: (payload: { promotionTypeId: string; currencyId: string; amount: number; active?: boolean }) => Promise<PromotionPriceConfigItem>
+  updatePromotionPriceConfig: (configId: string, payload: { amount?: number; active?: boolean }) => Promise<PromotionPriceConfigItem>
   fetchDolarApiUrl: () => Promise<string>
   fetchBillingRates: () => Promise<void>
   previewBillingRate: (currencyId: string) => Promise<{ average: number | null; dateRate: string | null }>
@@ -542,7 +584,7 @@ interface LibraryState {
     payerBank?: string
   }) => Promise<void>
   fetchMyMembershipPayments: () => Promise<void>
-  fetchAllMembershipPaymentRequests: (status?: 'PENDING' | 'APPROVED' | 'REJECTED') => Promise<void>
+  fetchAllMembershipPaymentRequests: (status?: 'PENDING' | 'APPROVED' | 'REJECTED', userId?: string) => Promise<void>
   reviewMembershipPaymentRequest: (requestId: string, action: 'APPROVE' | 'REJECT') => Promise<void>
   updateMembershipDueDate: (userId: string, currentDueDate: string) => Promise<void>
   registerMembershipPaymentManual: (userId: string, payload: {
@@ -554,7 +596,8 @@ interface LibraryState {
     bankAccountId?: string
     paymentTypeId?: string
     payerBank?: string
-  }) => Promise<void>
+    overrideDueDate?: boolean
+  }) => Promise<{ firstPaymentDate: string | null; currentDueDate: string | null } | { pendingRequest: MembershipPaymentRequestItem }>
   fetchDiscoverUsers: (query?: string) => Promise<void>
   fetchSocialProfile: (userId: string) => Promise<void>
   followUser: (userId: string) => Promise<void>
@@ -570,6 +613,10 @@ interface LibraryState {
     propagate: boolean
     priceNow: number
     currencyIds?: string[]
+    // Tipo de promoción: cuando se manda, el precio/monedas se resuelven en el
+    // backend desde track_promotion_price_configs — priceNow/currencyIds se
+    // ignoran en ese caso (solo aplican al flujo manual legacy).
+    promotionTypeId?: string
     coverFile?: File | null
   }) => Promise<TrackPromotionItem>
   updatePromotion: (promotionId: string, payload: {
@@ -580,9 +627,11 @@ interface LibraryState {
     active: boolean
     priceNow: number
     currencyIds?: string[]
+    promotionTypeId?: string
     coverFile?: File | null
   }) => Promise<TrackPromotionItem>
   togglePromotionPropagate: (promotionId: string, payload: { propagate: boolean; active?: boolean }) => Promise<void>
+  voidPromotion: (promotionId: string, reason: string) => Promise<void>
   buyPromotionTrack: (promotionId: string, payment?: {
     bankAccountId: string
     payerBank: string
@@ -941,6 +990,27 @@ const mapMembershipPaymentRequestFromApi = (item: any): MembershipPaymentRequest
     : undefined,
 })
 
+const mapPromotionTypeFromApi = (item: any): PromotionTypeItem | null =>
+  item
+    ? {
+      id: String(item?.id || ''),
+      name: String(item?.name || ''),
+      active: item?.active !== false,
+    }
+    : null
+
+const mapPromotionPriceConfigFromApi = (item: any): PromotionPriceConfigItem | null =>
+  item
+    ? {
+      id: String(item?.id || ''),
+      promotionTypeId: String(item?.promotionTypeId || ''),
+      currencyId: String(item?.currencyId || ''),
+      amount: Number(item?.amount || 0),
+      active: item?.active !== false,
+      currency: mapCurrencyFromApi(item?.currency) || undefined,
+    }
+    : null
+
 const mapPromotionCurrenciesFromApi = (raw: any): PromotionCurrencyOption[] =>
   Array.isArray(raw)
     ? raw
@@ -949,6 +1019,7 @@ const mapPromotionCurrenciesFromApi = (raw: any): PromotionCurrencyOption[] =>
         if (!currency) return null
         return {
           currency,
+          amount: Number(c?.amount || 0),
           activeBillingRate: c?.activeBillingRate
             ? {
               average: Number(c.activeBillingRate.average || 0),
@@ -1002,9 +1073,11 @@ const mapPromotionFromApi = (item: any): TrackPromotionItem => ({
   active: item?.active !== false,
   priceNow: Number(item?.priceNow || 0),
   isPublic: !!item?.isPublic,
+  promotionType: item?.promotionType ? { id: String(item.promotionType.id), name: String(item.promotionType.name || '') } : null,
   currencies: mapPromotionCurrenciesFromApi(item?.currencies),
   createdAt: item?.createdAt,
   updatedAt: item?.updatedAt,
+  createdByAdminOrRoot: !!item?.createdByAdminOrRoot,
   djUser: {
     id: String(item?.djUser?.id || ''),
     name: String(item?.djUser?.name || ''),
@@ -1105,6 +1178,8 @@ export const useLibraryStore = create<LibraryState>()(
       myPromotions: [],
       purchasedPromotions: [],
       promotionSales: [],
+      promotionTypes: [],
+      promotionPriceConfigs: [],
       currencies: [],
       billingRates: [],
       bankAccounts: [],
@@ -1445,6 +1520,9 @@ export const useLibraryStore = create<LibraryState>()(
               propagate: !!row?.promotion?.propagate,
               active: row?.promotion?.active !== false,
               priceNow: Number(row?.promotion?.priceNow || 0),
+              promotionType: row?.promotion?.promotionType
+                ? { id: String(row.promotion.promotionType.id), name: String(row.promotion.promotionType.name || '') }
+                : null,
               currencies: mapPromotionCurrenciesFromApi(row?.promotion?.currencies),
               djUser: row?.promotion?.djUser
                 ? {
@@ -1515,6 +1593,87 @@ export const useLibraryStore = create<LibraryState>()(
         const currency = mapCurrencyFromApi(data.data)!
         await get().fetchCurrencies()
         return currency
+      },
+
+      fetchPromotionTypes: async () => {
+        if (isOfflineMode()) return
+        if (!hasActiveSession()) return
+        const headers = useAuthStore.getState().getHeaders()
+        const res = await fetchWithTimeout(getApiUrl('/billing/promotion-types'), { headers })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) return
+        const promotionTypes = Array.isArray(data?.data) ? data.data.map(mapPromotionTypeFromApi).filter(Boolean) as PromotionTypeItem[] : []
+        set({ promotionTypes })
+      },
+
+      createPromotionType: async (payload) => {
+        const headers = useAuthStore.getState().getHeaders()
+        const res = await fetch(getApiUrl('/billing/promotion-types'), {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payload),
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok || !data?.data) throw new Error(data?.error || 'No se pudo crear el tipo de promoción')
+        const type = mapPromotionTypeFromApi(data.data)!
+        await get().fetchPromotionTypes()
+        return type
+      },
+
+      updatePromotionType: async (typeId, payload) => {
+        const headers = useAuthStore.getState().getHeaders()
+        const res = await fetch(getApiUrl(`/billing/promotion-types/${typeId}`), {
+          method: 'PATCH',
+          headers,
+          body: JSON.stringify(payload),
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok || !data?.data) throw new Error(data?.error || 'No se pudo actualizar el tipo de promoción')
+        const type = mapPromotionTypeFromApi(data.data)!
+        await get().fetchPromotionTypes()
+        return type
+      },
+
+      fetchPromotionPriceConfigs: async (promotionTypeId) => {
+        if (isOfflineMode()) return
+        if (!hasActiveSession()) return
+        const headers = useAuthStore.getState().getHeaders()
+        const url = promotionTypeId
+          ? getApiUrl(`/billing/promotion-price-configs?promotionTypeId=${promotionTypeId}`)
+          : getApiUrl('/billing/promotion-price-configs')
+        const res = await fetchWithTimeout(url, { headers })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) return
+        const configs = Array.isArray(data?.data) ? data.data.map(mapPromotionPriceConfigFromApi).filter(Boolean) as PromotionPriceConfigItem[] : []
+        set({ promotionPriceConfigs: configs })
+      },
+
+      createPromotionPriceConfig: async (payload) => {
+        const headers = useAuthStore.getState().getHeaders()
+        const res = await fetch(getApiUrl('/billing/promotion-price-configs'), {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payload),
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok || !data?.data) throw new Error(data?.error || 'No se pudo guardar el precio de la promoción')
+        const config = mapPromotionPriceConfigFromApi(data.data)!
+        await get().fetchPromotionPriceConfigs(payload.promotionTypeId)
+        return config
+      },
+
+      updatePromotionPriceConfig: async (configId, payload) => {
+        const headers = useAuthStore.getState().getHeaders()
+        const res = await fetch(getApiUrl(`/billing/promotion-price-configs/${configId}`), {
+          method: 'PATCH',
+          headers,
+          body: JSON.stringify(payload),
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok || !data?.data) throw new Error(data?.error || 'No se pudo actualizar el precio de la promoción')
+        const config = mapPromotionPriceConfigFromApi(data.data)!
+        await get().fetchPromotionPriceConfigs(config.promotionTypeId)
+        return config
       },
 
       fetchDolarApiUrl: async () => {
@@ -1796,11 +1955,14 @@ export const useLibraryStore = create<LibraryState>()(
         set({ myMembershipPaymentRequests: requests })
       },
 
-      fetchAllMembershipPaymentRequests: async (status) => {
+      fetchAllMembershipPaymentRequests: async (status, userId) => {
         if (isOfflineMode()) return
         if (!hasActiveSession()) return
         const headers = useAuthStore.getState().getHeaders()
-        const qs = status ? `?status=${status}` : ''
+        const params = new URLSearchParams()
+        if (status) params.set('status', status)
+        if (userId) params.set('userId', userId)
+        const qs = params.toString() ? `?${params.toString()}` : ''
         const res = await fetchWithTimeout(getApiUrl(`/auth/admin/membership/payment-requests${qs}`), { headers })
         const data = await res.json().catch(() => ({}))
         if (!res.ok) return
@@ -1839,7 +2001,17 @@ export const useLibraryStore = create<LibraryState>()(
           body: JSON.stringify(payload),
         })
         const data = await res.json().catch(() => ({}))
+        // El usuario ya tiene una solicitud PENDING: el backend no registra un
+        // pago nuevo (evita el duplicado) y devuelve la solicitud existente para
+        // que el admin apruebe ESA.
+        if (res.status === 409 && data?.code === 'PENDING_REQUEST_EXISTS') {
+          return { pendingRequest: mapMembershipPaymentRequestFromApi(data.pendingRequest) }
+        }
         if (!res.ok) throw new Error(data?.error || 'No se pudo registrar el pago')
+        return {
+          firstPaymentDate: data?.firstPaymentDate ?? null,
+          currentDueDate: data?.currentDueDate ?? null,
+        }
       },
 
       fetchDiscoverUsers: async (query) => {
@@ -1970,6 +2142,7 @@ export const useLibraryStore = create<LibraryState>()(
         form.append('propagate', String(!!payload.propagate))
         form.append('priceNow', String(Number(payload.priceNow || 0)))
         if (payload.currencyIds?.length) form.append('currencyIds', JSON.stringify(payload.currencyIds))
+        if (payload.promotionTypeId) form.append('promotionTypeId', payload.promotionTypeId)
         if (payload.coverFile) form.append('cover', payload.coverFile)
         const res = await fetch(getApiUrl('/library/promotions'), {
           method: 'POST',
@@ -1995,6 +2168,7 @@ export const useLibraryStore = create<LibraryState>()(
         form.append('active', String(!!payload.active))
         form.append('priceNow', String(Number(payload.priceNow || 0)))
         if (payload.currencyIds) form.append('currencyIds', JSON.stringify(payload.currencyIds))
+        if (payload.promotionTypeId) form.append('promotionTypeId', payload.promotionTypeId)
         if (payload.coverFile) form.append('cover', payload.coverFile)
         const res = await fetch(getApiUrl(`/library/promotions/${promotionId}`), {
           method: 'PATCH',
@@ -2023,6 +2197,23 @@ export const useLibraryStore = create<LibraryState>()(
         const data = await res.json().catch(() => ({}))
         if (!res.ok) throw new Error(data?.error || 'No se pudo cambiar estado de promoción')
         await Promise.all([get().fetchMyPromotions(), get().fetchActivePromotions()])
+      },
+
+      voidPromotion: async (promotionId, reason) => {
+        const headers = useAuthStore.getState().getHeaders()
+        const res = await fetch(getApiUrl(`/library/promotions/${promotionId}/void`), {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ reason }),
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) throw new Error(data?.error || 'No se pudo anular la promoción')
+        await Promise.all([
+          get().fetchMyPromotions(),
+          get().fetchActivePromotions(),
+          get().fetchDjSoldPlaylists(),
+          get().fetchDjSharedPlaylists(),
+        ])
       },
 
       buyPromotionTrack: async (promotionId, payment) => {
@@ -2566,7 +2757,7 @@ export const useLibraryStore = create<LibraryState>()(
             playlistTrackOrder: restOrder,
           }
         })
-        await Promise.all(localTracks.map((track) => deleteOfflineTrackBlob(track).catch(() => {})))
+        await Promise.all(localTracks.map((track) => deleteOfflineTrackBlob(track).catch(() => { })))
         await fetch(getApiUrl(`/library/playlists/${playlistId}`), { method: 'DELETE', headers }).catch(console.error)
       },
 
@@ -2622,7 +2813,7 @@ export const useLibraryStore = create<LibraryState>()(
               : p
           ),
         }))
-        if (track) await deleteOfflineTrackBlob(track).catch(() => {})
+        if (track) await deleteOfflineTrackBlob(track).catch(() => { })
       },
 
       reorderLikedSongs: async (trackIds) => {

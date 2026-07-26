@@ -23,6 +23,8 @@ export default function CreateUserAdmin() {
   const hasPermission = useAuthStore((s) => s.hasPermission)
   const canCreateUsers = hasPermission('gen_users_create')
   const getHeaders = useAuthStore((s) => s.getHeaders)
+  const authRole = useAuthStore((s) => s.user?.role)
+  const canAssignAdminRole = authRole === 'ROOT' || authRole === 'ADMINISTRADOR'
 
   const [form, setForm] = useState<CreateUserForm>(EMPTY_FORM)
   const [fieldErrors, setFieldErrors] = useState<Partial<Record<keyof CreateUserForm, string>>>({})
@@ -146,7 +148,7 @@ export default function CreateUserAdmin() {
             >
               <option value="INSTRUCTOR">Instructor</option>
               <option value="DJ">DJ</option>
-              <option value="ADMINISTRADOR">Administrador</option>
+              {canAssignAdminRole && <option value="ADMINISTRADOR">Administrador</option>}
             </select>
             {fieldErrors.requestedRole && <p className="mt-1 text-xs text-red-300">{fieldErrors.requestedRole}</p>}
           </div>

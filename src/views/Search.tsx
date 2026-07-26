@@ -282,8 +282,17 @@ export default function Search() {
     if (source === searchSource) return
     setSearchSource(source)
     setBrowseAll(false)
+    // Always clear stale results from the previous tab first — otherwise "Explorar
+    // todo XTM" (empty query) left its results/hasSearched showing after switching
+    // back to Explorar, since there was no term to trigger a re-search below.
+    setResults([])
+    setSearchPage(0)
     const term = query.trim()
-    if (!term) return
+    if (!term) {
+      setHasSearched(false)
+      lastSearched.current = ''
+      return
+    }
     // Re-run the current query against the chosen source immediately.
     lastSearched.current = ''
     void handleSearch(term, false, source)
@@ -487,7 +496,7 @@ export default function Search() {
                       </div>
                     </div>
                     <div className="min-w-0 cursor-pointer" onClick={() => playSong(song)}>
-                      <p className={`marquee-title text-[15px] font-semibold ${active ? 'text-xtreme-green' : 'text-white'}`}>
+                      <p className={`marquee-title text-[15px] font-semibold ${active ? 'text-xtreme-green' : 'theme-text-primary'}`}>
                         <span className="marquee-title-track">
                           <span>{song.title}</span>
                           <span aria-hidden="true">{song.title}</span>
@@ -591,15 +600,15 @@ export default function Search() {
               <div className="flex items-center justify-between mb-3">
                 <h2 className="text-lg font-bold">Búsquedas recientes</h2>
                 <button onClick={() => { setRecentSearches([]); localStorage.removeItem('xtreme-recent') }}
-                  className="text-xs text-gray-500 hover:text-white">Borrar todo</button>
+                  className="text-xs theme-text-muted hover:text-xtreme-green">Borrar todo</button>
               </div>
               <div className="space-y-1 list-end-safe">
                 {recentSearches.map(r => (
-                  <div key={r} className="flex items-center space-x-3 py-2.5 px-2 rounded-xl hover:bg-[#1a1a1a] cursor-pointer"
+                  <div key={r} className="flex items-center space-x-3 py-2.5 px-2 rounded-xl hover:bg-white/5 cursor-pointer"
                     onClick={() => handleSearch(r)}>
-                    <Icon name="history" className="text-gray-500 text-xl" />
-                    <span className="flex-1 text-sm text-gray-200">{r}</span>
-                    <button onClick={e => { e.stopPropagation(); removeRecent(r) }} className="text-gray-600 hover:text-white">
+                    <Icon name="history" className="theme-text-muted text-xl" />
+                    <span className="flex-1 text-sm theme-text-primary">{r}</span>
+                    <button onClick={e => { e.stopPropagation(); removeRecent(r) }} className="theme-text-muted hover:text-xtreme-green">
                       <Icon name="close" className="text-base" />
                     </button>
                   </div>
@@ -608,8 +617,8 @@ export default function Search() {
             </>
           ) : (
             <div className="flex flex-col items-center justify-center py-16 text-center">
-              <Icon name="search" className="text-6xl text-gray-800 mb-4" />
-              <p className="text-gray-500 text-sm">Busca tus artistas, canciones o podcasts favoritos</p>
+              <Icon name="search" className="text-6xl theme-text-muted opacity-40 mb-4" />
+              <p className="theme-text-muted text-sm">Busca tus artistas, canciones o podcasts favoritos</p>
             </div>
           )}
         </div>
@@ -657,7 +666,7 @@ export default function Search() {
           <div className="absolute inset-0 bg-black/60" onClick={() => setSheetSong(null)} />
           <div className={`transform transition-transform duration-300 ease-out ${sheetSongEntered ? 'translate-y-0' : 'translate-y-full'}`}>
             <div
-              className="relative liquid-glass-strong rounded-t-2xl text-white overflow-y-auto no-scrollbar overscroll-contain max-h-[calc(100dvh-96px)]"
+              className="relative liquid-glass-strong rounded-t-2xl theme-text-primary overflow-y-auto no-scrollbar overscroll-contain max-h-[calc(100dvh-96px)]"
               style={{
                 paddingBottom: hasMiniPlayer
                   ? 'calc(max(env(safe-area-inset-bottom),12px) + 168px)'
@@ -672,23 +681,23 @@ export default function Search() {
               }}
             >
               <div className="w-12 h-1 rounded-full bg-white/20 mx-auto mt-3 mb-1" />
-              <div className="flex items-center px-5 py-4 border-b border-gray-800">
+              <div className="flex items-center px-5 py-4 border-b border-white/10">
                 <img src={sheetSong.thumbnail} alt={sheetSong.title} className="w-12 h-12 rounded object-cover mr-4" />
                 <div className="min-w-0">
                   <p className="font-bold truncate">{sheetSong.title}</p>
-                  <p className="text-sm text-gray-400 truncate">{sheetSong.channel || 'Sin canal'} · {formatTrackMeta(sheetSong)}</p>
+                  <p className="text-sm theme-text-muted truncate">{sheetSong.channel || 'Sin canal'} · {formatTrackMeta(sheetSong)}</p>
                 </div>
               </div>
               <div className="py-2">
                 {[
-                  ...(canLike ? [{ icon: isLiked(sheetSong.id) ? 'favorite' : 'favorite_border', label: isLiked(sheetSong.id) ? 'Quitar de Me Gusta' : 'Guardar en Me Gusta', color: isLiked(sheetSong.id) ? 'text-xtreme-green' : 'text-gray-300', action: () => { toggleLike(sheetSong); setSheetSong(null) } }] : []),
-                  ...(canManagePlaylists ? [{ icon: 'playlist_add', label: 'Agregar a Playlist', color: 'text-gray-300', action: () => openPlaylistDialog(sheetSong) }] : []),
-                  { icon: 'queue_music', label: 'Agregar a cola', color: 'text-gray-300', action: () => addToQueue(sheetSong) },
+                  ...(canLike ? [{ icon: isLiked(sheetSong.id) ? 'favorite' : 'favorite_border', label: isLiked(sheetSong.id) ? 'Quitar de Me Gusta' : 'Guardar en Me Gusta', color: isLiked(sheetSong.id) ? 'text-xtreme-green' : 'theme-text-secondary', action: () => { toggleLike(sheetSong); setSheetSong(null) } }] : []),
+                  ...(canManagePlaylists ? [{ icon: 'playlist_add', label: 'Agregar a Playlist', color: 'theme-text-secondary', action: () => openPlaylistDialog(sheetSong) }] : []),
+                  { icon: 'queue_music', label: 'Agregar a cola', color: 'theme-text-secondary', action: () => addToQueue(sheetSong) },
                 ].map(item => (
                   <button key={item.label} onClick={item.action}
                     className="w-full flex items-center space-x-4 px-5 py-3.5 hover:bg-white/5 transition-colors">
                     <Icon name={item.icon} className={`${item.color} text-xl`} />
-                    <span className="font-semibold text-white">{item.label}</span>
+                    <span className="font-semibold theme-text-primary">{item.label}</span>
                   </button>
                 ))}
               </div>
@@ -740,7 +749,7 @@ export default function Search() {
         >
           <div className="absolute inset-0 bg-black/60" onClick={() => { setShareSong(null); setShareUserQuery('') }} />
           <div
-            className="relative liquid-glass-strong rounded-t-2xl text-white p-5 max-h-[calc(100dvh-96px)] overflow-y-auto no-scrollbar overscroll-contain"
+            className="relative liquid-glass-strong rounded-t-2xl theme-text-primary p-5 max-h-[calc(100dvh-96px)] overflow-y-auto no-scrollbar overscroll-contain"
             style={{
               paddingBottom: 'calc(max(env(safe-area-inset-bottom),12px) + 104px)',
               transform: `translateY(${shareSwipeOffsetY}px)`,
@@ -754,14 +763,14 @@ export default function Search() {
           >
             <div className="w-12 h-1 rounded-full bg-white/20 mx-auto mb-3" />
             <h3 className="font-bold text-lg mb-1">Compartir "{shareSong.title}"</h3>
-            <p className="text-xs text-gray-400 mb-3">Busca un usuario y selecciónalo para compartir.</p>
-            <div className="mb-4 h-11 rounded-xl bg-[#1d2230]/70 border border-white/10 px-3 flex items-center gap-2">
-              <Icon name="search" className="text-gray-300" />
+            <p className="text-xs theme-text-muted mb-3">Busca un usuario y selecciónalo para compartir.</p>
+            <div className="mb-4 h-11 rounded-xl theme-soft border border-white/10 px-3 flex items-center gap-2">
+              <Icon name="search" className="theme-text-secondary" />
               <input
                 value={shareUserQuery}
                 onChange={(e) => setShareUserQuery(e.target.value)}
                 placeholder="Buscar por nombre o correo"
-                className="flex-1 bg-transparent outline-none text-sm placeholder:text-gray-400"
+                className="flex-1 bg-transparent outline-none text-sm theme-text-primary"
               />
             </div>
             {filteredShareUsers.map((u) => (
@@ -770,18 +779,18 @@ export default function Search() {
                 onClick={() => void shareTrackToUser(shareSong, u.id)}
                 className="w-full flex items-center gap-3 p-3 rounded-xl hover:bg-white/5 text-left"
               >
-                <div className="w-10 h-10 rounded-full bg-[#1f2937] flex items-center justify-center">
+                <div className="w-10 h-10 rounded-full theme-soft flex items-center justify-center">
                   <Icon name="person" className="text-xtreme-blue" />
                 </div>
                 <div className="flex-1 min-w-0">
                   <p className="font-semibold truncate">{u.name} {u.lastName}</p>
-                  <p className="text-xs text-gray-400 truncate">{u.email}{u.username ? ` · @${u.username}` : ''}</p>
+                  <p className="text-xs theme-text-muted truncate">{u.email}{u.username ? ` · @${u.username}` : ''}</p>
                 </div>
                 <Icon name="send" className="text-xtreme-green" />
               </button>
             ))}
-            {!shareUserQuery.trim() && <p className="text-sm text-gray-500">Escribe para buscar usuarios.</p>}
-            {shareUserQuery.trim() && filteredShareUsers.length === 0 && <p className="text-sm text-gray-500">No hay coincidencias.</p>}
+            {!shareUserQuery.trim() && <p className="text-sm theme-text-muted">Escribe para buscar usuarios.</p>}
+            {shareUserQuery.trim() && filteredShareUsers.length === 0 && <p className="text-sm theme-text-muted">No hay coincidencias.</p>}
           </div>
         </div>
       )}
@@ -791,7 +800,7 @@ export default function Search() {
         <div className="fixed inset-0 z-[130] flex flex-col justify-end">
           <div className="absolute inset-0 bg-black/60" onClick={() => setPlaylistOpen(false)} />
           <div
-            className="relative liquid-glass-strong rounded-t-2xl text-white p-5 max-h-[calc(100dvh-140px)] overflow-y-auto no-scrollbar overscroll-contain"
+            className="relative liquid-glass-strong rounded-t-2xl theme-text-primary p-5 max-h-[calc(100dvh-140px)] overflow-y-auto no-scrollbar overscroll-contain"
             style={{ marginBottom: hasMiniPlayer ? 'calc(max(env(safe-area-inset-bottom),8px) + 66px)' : 'max(env(safe-area-inset-bottom),8px)' }}
           >
             <h3 className="font-bold text-lg mb-4">Agregar a Playlist</h3>
@@ -799,7 +808,7 @@ export default function Search() {
               <input value={newPlaylist} onChange={e => setNewPlaylist(e.target.value)}
                 onKeyDown={e => e.key === 'Enter' && createAndAdd()}
                 placeholder="Crear nueva playlist..."
-                className="flex-1 bg-[#222] rounded-lg px-4 py-2.5 text-sm text-white outline-none border border-gray-700 focus:border-xtreme-green" />
+                className="flex-1 theme-surface rounded-lg px-4 py-2.5 text-sm outline-none border focus:border-xtreme-green" />
               <button onClick={createAndAdd} className="bg-xtreme-green text-black p-2.5 rounded-lg font-bold">
                 <Icon name="add" />
               </button>
@@ -807,18 +816,18 @@ export default function Search() {
             <div className="space-y-1 list-end-safe pb-[calc(max(env(safe-area-inset-bottom),12px)+12px)]">
               {playlists.map(pl => (
                 <button key={pl.id} onClick={() => addToExisting(pl.id)}
-                  className="w-full flex items-center space-x-3 p-2.5 rounded-xl hover:bg-[#1f1f1f] transition-colors">
-                  <div className="w-10 h-10 bg-[#282828] rounded flex items-center justify-center flex-shrink-0">
+                  className="w-full flex items-center space-x-3 p-2.5 rounded-xl hover:bg-white/5 transition-colors">
+                  <div className="w-10 h-10 theme-soft rounded flex items-center justify-center flex-shrink-0">
                     <Icon name="queue_music" className="text-xtreme-blue text-lg" />
                   </div>
                   <div className="text-left">
-                    <p className="font-semibold text-sm text-white">{pl.name}</p>
-                    <p className="text-xs text-gray-500">{pl.tracks.length} canciones</p>
+                    <p className="font-semibold text-sm theme-text-primary">{pl.name}</p>
+                    <p className="text-xs theme-text-muted">{pl.tracks.length} canciones</p>
                   </div>
                 </button>
               ))}
               {playlists.length === 0 && (
-                <p className="text-center text-gray-600 text-sm py-4">Escribe arriba para crear tu primera playlist</p>
+                <p className="text-center theme-text-muted text-sm py-4">Escribe arriba para crear tu primera playlist</p>
               )}
             </div>
           </div>
