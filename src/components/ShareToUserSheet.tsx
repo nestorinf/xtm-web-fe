@@ -1,4 +1,5 @@
 import { useMemo, useRef, useState } from 'react'
+import Backdrop from './Backdrop'
 import { useLibraryStore } from '../stores/libraryStore'
 
 const Icon = ({ name, className = '' }: { name: string; className?: string }) => (
@@ -94,7 +95,7 @@ export default function ShareToUserSheet({
         startYRef.current = 0
       }}
     >
-      <div className="absolute inset-0 bg-black/40" onClick={onClose} />
+      <Backdrop className="absolute inset-0 bg-black/40" onClose={onClose} />
       <div
         className="relative liquid-glass-strong rounded-t-2xl p-5 pb-[calc(max(env(safe-area-inset-bottom),10px)+65px)] max-h-[calc(100dvh-110px)] overflow-y-auto no-scrollbar overscroll-contain"
         style={{ marginBottom: hasMiniPlayer ? 'calc(max(env(safe-area-inset-bottom),0px) + 65px)' : 'max(env(safe-area-inset-bottom), 0px)' }}
@@ -122,7 +123,7 @@ export default function ShareToUserSheet({
                   <div className="flex-1 min-w-0">
                     <p className="font-semibold truncate">{item.name}</p>
                     <p className="text-xs text-gray-400 truncate">
-                      {item.trackCount} canciones{item.kind === 'playlist' ? (item.isPublic ? ' · Pública' : ' · Privada') : ' · Subida'}
+                      {item.trackCount} canciones{item.kind === 'playlist' ? ' · Privada' : ' · Subida'}
                     </p>
                   </div>
                   <Icon name={checked ? 'check_circle' : 'radio_button_unchecked'} className={checked ? 'text-xtreme-green text-[20px]' : 'text-gray-500 text-[20px]'} />

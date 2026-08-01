@@ -1,10 +1,8 @@
 import { useEffect, useState } from 'react'
 import { createPortal } from 'react-dom'
-import DatePicker from 'react-datepicker'
+import WheelDatePicker from './WheelDatePicker'
 import { useLibraryStore, type TrackPromotionItem } from '../stores/libraryStore'
-import { formatAmount, formatDateDisplay, parseDateInputValue, formatDateInputValue } from '../utils/promotionHelpers'
-import { resolveCurrencyAmount } from './PromotionDetailSheet'
-import 'react-datepicker/dist/react-datepicker.css'
+import { formatAmount, formatDateDisplay, parseDateInputValue, formatDateInputValue, resolveCurrencyAmount } from '../utils/promotionHelpers'
 
 const Icon = ({ name, className = '' }: { name: string; className?: string }) => (
   <span className={`material-icons ${className}`}>{name}</span>
@@ -150,6 +148,12 @@ export default function PurchasePromotionSheet({
     if (!referenceNo.trim()) errors.referenceNo = 'Indica el número de referencia'
     if (!amountNum || amountNum <= 0) errors.amount = 'Indica el monto pagado'
     if (!paymentDate) errors.paymentDate = 'Indica la fecha del pago'
+    // Sin tasa vigente el backend responde 409; cortarlo acá evita que el usuario llene todo
+    // el formulario para recibir el error al final.
+    if (selectedCurrencyEntry && resolveCurrencyAmount(selectedCurrencyEntry) == null) {
+      setError('No hay tasa de cambio vigente para esta moneda. Debe cargarse la tasa del día.')
+      return
+    }
     setFieldErrors(errors)
     if (Object.keys(errors).length > 0) return
     setSubmitting(true)
@@ -219,7 +223,11 @@ export default function PurchasePromotionSheet({
                       <p className="text-sm theme-text-secondary">{c.currency.iso4217}</p>
                       <p className="text-xs theme-text-muted">Monto Ref: {c.currency.iso4217} - {formatAmount(c.amount)}</p>
                     </div>
-                    <span className="font-bold text-sm">{formatAmount(resolveCurrencyAmount(c))}</span>
+                    {resolveCurrencyAmount(c) == null ? (
+                      <span className="text-xs text-amber-300 text-right">Sin tasa vigente del día</span>
+                    ) : (
+                      <span className="font-bold text-sm">{formatAmount(resolveCurrencyAmount(c))}</span>
+                    )}
                   </div>
                 ))}
                 <p className="text-xs theme-text-secondary mt-1">
@@ -257,13 +265,17 @@ export default function PurchasePromotionSheet({
                 <button
                   key={c.currency.id}
                   type="button"
+                  // Deshabilitar acá es mejor UX que dejar elegir y fallar con 409 al enviar:
+                  // sin tasa vigente no existe un monto correcto que cobrar.
+                  disabled={resolveCurrencyAmount(c) == null}
                   onClick={() => handleCurrencyChange(c.currency.id)}
-                  className={`px-3 py-2 rounded-lg text-sm font-bold border transition-colors ${selectedCurrencyId === c.currency.id
+                  className={`px-3 py-2 rounded-lg text-sm font-bold border transition-colors disabled:opacity-40 ${selectedCurrencyId === c.currency.id
                     ? 'bg-xtreme-green text-black border-transparent'
                     : 'theme-soft border-white/10 theme-text-secondary'
                     }`}
                 >
-                  {c.currency.iso4217} {formatAmount(resolveCurrencyAmount(c))}
+                  {c.currency.iso4217}{' '}
+                  {resolveCurrencyAmount(c) == null ? 'sin tasa' : formatAmount(resolveCurrencyAmount(c))}
                 </button>
               ))}
             </div>
@@ -412,20 +424,16 @@ export default function PurchasePromotionSheet({
               </div>
               <div>
                 <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Fecha del pago</label>
-                <DatePicker
-                  selected={parseDateInputValue(paymentDate)}
+                <WheelDatePicker
+                  value={parseDateInputValue(paymentDate)}
                   onChange={(date) => {
-                    setPaymentDate(formatDateInputValue(date as Date | null))
+                    setPaymentDate(formatDateInputValue(date))
                     setFieldErrors((prev) => ({ ...prev, paymentDate: undefined }))
                   }}
-                  maxDate={parseDateInputValue(new Date().toISOString().slice(0, 10)) || undefined}
-                  dateFormat="dd/MM/yyyy"
-                  placeholderText="Fecha del pago"
-                  calendarClassName="xtm-datepicker theme-surface border border-white/10"
-                  popperClassName="z-[290]"
-                  autoComplete="off"
-                  wrapperClassName="w-full"
-                  className="w-full mt-1 theme-surface border rounded-lg px-4 py-3 text-sm outline-none"
+                  maxDate={parseDateInputValue(new Date().toISOString().slice(0, 10))}
+                  placeholder="Fecha del pago"
+                  className="mt-1 theme-surface border rounded-lg px-4 py-3 text-sm"
+                  invalid={!!fieldErrors.paymentDate}
                 />
                 {fieldErrors.paymentDate && <p className="text-xs text-red-400 mt-1">{fieldErrors.paymentDate}</p>}
               </div>
@@ -438,7 +446,7 @@ export default function PurchasePromotionSheet({
               <button
                 type="button"
                 onClick={() => void handleConfirm()}
-                disabled={submitting}
+                disabled={submitting || (!!selectedCurrencyEntry && resolveCurrencyAmount(selectedCurrencyEntry) == null)}
                 className="w-full bg-xtreme-green text-black font-bold py-3 rounded-xl disabled:opacity-60"
               >
                 {submitting ? 'Confirmando...' : 'Confirmar compra'}

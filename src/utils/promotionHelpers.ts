@@ -104,13 +104,66 @@ export const formatAmount = (value: number | string | null | undefined): string 
 // getters en hora local desplaza el día en cualquier timezone detrás de UTC
 // (ej. "2026-07-02T00:00:00.000Z" se leía como 1 de julio en Venezuela, UTC-4).
 export const formatDateDisplay = (value: string | Date | null | undefined): string => {
-  console.log('date', value)
   const date = value instanceof Date ? value : new Date(String(value || ''))
   if (Number.isNaN(date.getTime())) return ''
   const day = String(date.getUTCDate()).padStart(2, '0')
   const month = String(date.getUTCMonth() + 1).padStart(2, '0')
   const year = date.getUTCFullYear()
   return `${day}/${month}/${year}`
+}
+
+// Para INSTANTES reales (createdAt, reviewedAt, releasedAt...) hay que formatear en hora
+// LOCAL, no en UTC. formatDateDisplay usa getters UTC a propósito, pero eso solo vale
+// para fechas de calendario (vencimiento, fecha de pago, lanzamiento), guardadas a
+// medianoche UTC. Aplicado a un instante adelantaba un día: una compra registrada a las
+// 20:30 en Venezuela (UTC-4) ya es el día siguiente en UTC, y se mostraba con +1.
+export const formatTimestampDisplay = (value: string | Date | null | undefined): string => {
+  const date = value instanceof Date ? value : new Date(String(value || ''))
+  if (Number.isNaN(date.getTime())) return ''
+  const day = String(date.getDate()).padStart(2, '0')
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  return `${day}/${month}/${date.getFullYear()}`
+}
+
+// Monto real a pagar en esta moneda: si tiene una tasa activa (ej. VES, que fluctúa),
+// el precio configurado para el tipo de promoción se multiplica por esa tasa; sin tasa
+// (ej. USD, moneda base) se muestra el precio configurado tal cual.
+//
+// Vive acá y no en PromotionDetailSheet.tsx: exportar una función que no es componente
+// desde un módulo de componente rompe Fast Refresh de Vite, y esa invalidación escalaba
+// a RECARGA COMPLETA de la app con cualquier edición en el árbol de App.tsx. Se tipa de
+// forma estructural (no se importa PromotionCurrencyOption) para no acoplar este módulo
+// de utilidades al store.
+// Devuelve null cuando la moneda REQUIERE tasa y la vigente falta o venció: en ese caso no
+// existe un monto correcto que mostrar, y devolver el precio sin convertir mostraría ~700x
+// menos en VES. Los llamadores deben tratar null como "sin monto disponible", no como 0.
+export const resolveCurrencyAmount = (c: {
+  amount: number
+  activeBillingRate: { average: number } | null
+  requiresBillingRate?: boolean
+  rateStale?: boolean
+}): number | null => {
+  if (c.requiresBillingRate && (c.rateStale || !c.activeBillingRate)) return null
+  return c.activeBillingRate ? c.amount * c.activeBillingRate.average : c.amount
+}
+
+// ¿La promoción se puede comprar hoy? Solo aplica a promociones de pago: si TODAS sus monedas
+// requieren tasa y ninguna la tiene vigente, no hay monto que cobrar → el botón Comprar debe
+// quedar deshabilitado. Con al menos una moneda con tasa vigente (o una moneda fija), sí.
+// Las promociones gratis (priceNow<=0) no dependen de tasa, así que siempre son comprables.
+export const promotionHasPurchasableCurrency = (promotion: {
+  priceNow?: number
+  currencies?: Array<{
+    amount: number
+    activeBillingRate: { average: number } | null
+    requiresBillingRate?: boolean
+    rateStale?: boolean
+  }>
+}): boolean => {
+  if (Number(promotion.priceNow || 0) <= 0) return true
+  const currencies = promotion.currencies || []
+  if (!currencies.length) return true // sin monedas configuradas no es este el bloqueo
+  return currencies.some((c) => resolveCurrencyAmount(c) != null)
 }
 
 export const hasPromotionKeyChanges = (

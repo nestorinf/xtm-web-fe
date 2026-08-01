@@ -2,7 +2,8 @@ import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useAuthStore, isMembershipExpiringTomorrow } from '../stores/authStore'
 import { useLibraryStore, type MembershipPaymentRequestItem } from '../stores/libraryStore'
-import { formatAmount, formatDateDisplay } from '../utils/promotionHelpers'
+import { formatAmount, formatDateDisplay, formatTimestampDisplay } from '../utils/promotionHelpers'
+import Backdrop from '../components/Backdrop'
 import MembershipPaymentForm from '../components/MembershipPaymentForm'
 
 const Icon = ({ name, className = '' }: { name: string; className?: string }) => (
@@ -14,7 +15,9 @@ const statusMeta = (status: MembershipPaymentRequestItem['status']) =>
     ? { label: 'APROBADO', cls: 'text-emerald-300 bg-emerald-500/15 border-emerald-400/25' }
     : status === 'REJECTED'
       ? { label: 'RECHAZADO', cls: 'text-red-300 bg-red-500/15 border-red-400/25' }
-      : { label: 'PENDIENTE', cls: 'text-amber-300 bg-amber-500/15 border-amber-400/25' }
+      : status === 'DUPLICATE'
+        ? { label: 'DUPLICADO', cls: 'text-orange-300 bg-orange-500/15 border-orange-400/25' }
+        : { label: 'PENDIENTE', cls: 'text-amber-300 bg-amber-500/15 border-amber-400/25' }
 
 export default function MembershipPayment() {
   const navigate = useNavigate()
@@ -33,6 +36,17 @@ export default function MembershipPayment() {
 
   useEffect(() => {
     loadHistory()
+  }, [fetchMyMembershipPayments])
+
+  // Reactividad: cuando el admin aprueba o rechaza el pago, el usuario recibe la
+  // notificación por socket y su historial debe cambiar de estado solo. Sin tocar
+  // `historyLoading` para no mostrar el spinner sobre una lista ya visible.
+  useEffect(() => {
+    const onMembershipChange = () => {
+      fetchMyMembershipPayments().catch(() => null)
+    }
+    window.addEventListener('xtm:membership:refresh', onMembershipChange)
+    return () => window.removeEventListener('xtm:membership:refresh', onMembershipChange)
   }, [fetchMyMembershipPayments])
 
   const expiringTomorrow = isMembershipExpiringTomorrow(authUser?.membershipCurrentDueDate)
@@ -105,13 +119,10 @@ export default function MembershipPayment() {
       </div>
 
       {detailRequest && (
-        <div
-          className="fixed inset-0 z-[300] flex items-end sm:items-center justify-center bg-black/60 px-4 py-6"
-          onClick={() => setDetailRequestId('')}
-        >
+        <div className="fixed inset-0 z-[300] flex items-end sm:items-center justify-center px-4 py-6">
+          <Backdrop className="absolute inset-0 bg-black/60" onClose={() => setDetailRequestId('')} />
           <div
-            className="w-full max-w-md theme-surface border border-white/15 rounded-2xl p-4"
-            onClick={(e) => e.stopPropagation()}
+            className="relative w-full max-w-md theme-surface border border-white/15 rounded-2xl p-4"
           >
             <div className="flex items-center justify-between gap-2 mb-3">
               <h3 className="text-lg font-extrabold">Detalle del pago</h3>
@@ -129,7 +140,7 @@ export default function MembershipPayment() {
               {detailRequest.configuredAmount != null && (
                 <p><span className="theme-text-muted">Monto configurado: </span>{formatAmount(detailRequest.configuredAmount)}</p>
               )}
-              {detailRequest.billingRate?.average && (
+              {!!detailRequest.billingRate?.average && (
                 <p><span className="theme-text-muted">Tasa aplicada: </span>{detailRequest.billingRate.average}</p>
               )}
               <p><span className="theme-text-muted">Tipo de pago: </span>{detailRequest.paymentType?.name || '—'}</p>
@@ -148,9 +159,9 @@ export default function MembershipPayment() {
               )}
               <p><span className="theme-text-muted">Referencia: </span>{detailRequest.referenceNo}</p>
               <p><span className="theme-text-muted">Fecha de pago: </span>{formatDateDisplay(detailRequest.paymentDate)}</p>
-              <p><span className="theme-text-muted">Registrado: </span>{formatDateDisplay(detailRequest.createdAt)}</p>
+              <p><span className="theme-text-muted">Registrado: </span>{formatTimestampDisplay(detailRequest.createdAt)}</p>
               {detailRequest.reviewedAt && (
-                <p><span className="theme-text-muted">Revisado: </span>{formatDateDisplay(detailRequest.reviewedAt)}</p>
+                <p><span className="theme-text-muted">Revisado: </span>{formatTimestampDisplay(detailRequest.reviewedAt)}</p>
               )}
             </div>
           </div>

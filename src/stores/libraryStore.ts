@@ -11,6 +11,7 @@ try {
   localStorage.removeItem('xtm_dj_albums_v1')
 } catch { }
 import { getEffectiveTrackBpm } from '../utils/bpmStore'
+import { randomIdSuffix } from '../utils/secureRandom'
 import { deleteOfflineTrackBlob, saveOfflineTrackBlob } from '../offlineStorage'
 
 export interface Track {
@@ -43,6 +44,13 @@ export interface UserSummary {
   email: string
   username?: string | null
   avatarUrl?: string | null
+  // Rol aplanado ('INSTRUCTOR' | 'DJ' | 'ADMINISTRADOR' | 'ROOT'). Solo lo devuelven
+  // algunos endpoints; se usa para listar solo instructores al compartir una carpeta.
+  role?: string | null
+  // Solo los devuelve /library/users. Compartir una carpeta exige suscripción activa,
+  // así que se usan para no ofrecer destinatarios que el backend va a rechazar.
+  subscriptionActive?: boolean | null
+  subscriptionStartedAt?: string | null
 }
 
 // Feature "Seguir usuarios": descubrir DJ/Instructores, seguirlos, ver su
@@ -113,6 +121,9 @@ export interface DjSoldPlaylist {
   // Ya tiene una promoción (sin importar si está activa o no) — el selector
   // de "crear promoción" la excluye para no ofrecer duplicados.
   hasPromotion?: boolean
+  // false mientras la carpeta no tiene promoción activa: el dueño/admin/master la ven
+  // igual (para promocionarla) pero los instructores/suscriptores no. Útil para un badge.
+  isAvailable?: boolean
   djUser?: UserSummary
   tracks: Track[]
 }
@@ -170,7 +181,47 @@ export interface BillingRateItem {
   dateRate: string | null
   available: boolean
   active: boolean
+  // MANUAL = la cargó un humano; API = la trajo el worker de sincronización.
+  source: 'MANUAL' | 'API'
   currency?: CurrencyItem
+}
+
+// Moneda cuyo cobro está detenido por falta de tasa vigente. `pendingRate` es la tasa de hoy
+// que el worker ya creó pero está sin activar: permite ofrecer "Activar" en un clic en vez de
+// obligar al admin a teclear el valor otra vez.
+export interface StaleRateInfo {
+  currencyId: string
+  currency: string
+  iso4217: string
+  availableRate: { id: string; dateRate: string | null; average: number; rateName: string } | null
+  pendingRate: { id: string; dateRate: string | null; average: number; rateName: string } | null
+}
+
+export interface BillingRatesHealth {
+  stale: StaleRateInfo[]
+  blocking: boolean
+}
+
+export interface BillingRateSyncSettings {
+  enabled: boolean
+  autoActivate: boolean
+  alertTime: string
+  syncFrom: string
+  syncTo: string
+  excludedWeekdays: number[]
+  notifyByApp: boolean
+  notifyByEmail: boolean
+  lastRunAt: string | null
+  lastRunTrigger: string | null
+  lastRunSummary: {
+    trigger?: string
+    at?: string
+    results?: Array<{ currencyId: number; iso4217: string; status: string; average?: number; mode?: 'api' | 'api-fallback' | 'fixed' }>
+  } | null
+  // Monedas con tasa automática. No es una columna de settings: son las que tienen
+  // isCheckRateApi=true (una sola fuente de verdad con la pantalla de Monedas).
+  currencyIds: string[]
+  currencies: Array<{ id: string; currency: string; iso4217: string; isCheckRateApi: boolean }>
 }
 
 export interface BankItem {
@@ -236,7 +287,10 @@ export interface MembershipPaymentRequestItem {
   bankName: string
   amount: number
   referenceNo: string
-  status: 'PENDING' | 'APPROVED' | 'REJECTED'
+  // DUPLICATE: pago que fue aprobado y luego se detectó como el mismo pago bancario
+  // que otro (misma referencia). No cuenta como pago válido y su efecto sobre el
+  // vencimiento ya fue revertido.
+  status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'DUPLICATE'
   reviewedAt?: string | null
   createdAt: string
   currency?: CurrencyItem | null
@@ -257,6 +311,10 @@ export interface PromotionCurrencyOption {
   // priceNow manual de la promoción.
   amount: number
   activeBillingRate: { average: number; dateRate: string | null; rateName: string } | null
+  // ¿Esta moneda necesita tasa de cambio para poder cobrar? (isCheckRateApi)
+  requiresBillingRate: boolean
+  // Cobro detenido: requiere tasa y la disponible falta o es de un día ya cerrado.
+  rateStale: boolean
 }
 
 export interface PromotionTypeItem {
@@ -433,6 +491,15 @@ export interface Playlist {
   tracks: Track[]
 }
 
+// Entrada del directorio de DJs. Los contadores los calcula el backend por agregación:
+// la pantalla de DJs ya no necesita cargar el contenido de todos los DJs para mostrarlos.
+export interface DjDirectoryEntry extends UserSummary {
+  publicFolderCount?: number
+  privateFolderCount?: number
+  folderCount?: number
+  promotionCount?: number
+}
+
 // Categoría de Biblioteca: agrupa playlists reales (no contiene canciones
 // directamente). Solo categorías custom creadas por el usuario (p.ej.
 // "Clases"). Las 4 estándar (Todos, Me Gusta, Playlists, Compartidas) son
@@ -476,6 +543,8 @@ interface LibraryState {
   promotionPriceConfigs: PromotionPriceConfigItem[]
   currencies: CurrencyItem[]
   billingRates: BillingRateItem[]
+  billingRatesHealth: BillingRatesHealth | null
+  billingRateSyncSettings: BillingRateSyncSettings | null
   bankAccounts: BankAccountItem[]
   banks: BankItem[]
   membershipSettings: MembershipSettingsItem | null
@@ -484,7 +553,7 @@ interface LibraryState {
   myMembershipPaymentRequests: MembershipPaymentRequestItem[]
   allMembershipPaymentRequests: MembershipPaymentRequestItem[]
   users: UserSummary[]
-  djsDirectory: UserSummary[]
+  djsDirectory: DjDirectoryEntry[]
   notifications: NotificationItem[]
   sharedPlaylists: SharedPlaylist[]
   discoverUsers: SocialUser[]
@@ -530,6 +599,10 @@ interface LibraryState {
   previewBillingRate: (currencyId: string) => Promise<{ average: number | null; dateRate: string | null }>
   createBillingRate: (payload: { currencyId: string; rateName: string; average: number; dateRate?: string }) => Promise<BillingRateItem>
   updateBillingRate: (rateId: string, payload: { rateName?: string; average?: number; dateRate?: string | null; available?: boolean; active?: boolean }) => Promise<BillingRateItem>
+  fetchBillingRatesHealth: () => Promise<void>
+  fetchBillingRateSyncSettings: () => Promise<void>
+  updateBillingRateSyncSettings: (payload: Partial<Pick<BillingRateSyncSettings, 'enabled' | 'autoActivate' | 'alertTime' | 'syncFrom' | 'syncTo' | 'excludedWeekdays' | 'notifyByApp' | 'notifyByEmail'>> & { currencyIds?: string[] }) => Promise<void>
+  runBillingRateSyncNow: () => Promise<BillingRateSyncSettings['lastRunSummary']>
   fetchBanks: () => Promise<void>
   createBank: (payload: { bankName: string; bankCode: string; active?: boolean }) => Promise<BankItem>
   updateBank: (bankId: string, payload: { bankName?: string; bankCode?: string; active?: boolean }) => Promise<BankItem>
@@ -584,8 +657,11 @@ interface LibraryState {
     payerBank?: string
   }) => Promise<void>
   fetchMyMembershipPayments: () => Promise<void>
-  fetchAllMembershipPaymentRequests: (status?: 'PENDING' | 'APPROVED' | 'REJECTED', userId?: string) => Promise<void>
-  reviewMembershipPaymentRequest: (requestId: string, action: 'APPROVE' | 'REJECT') => Promise<void>
+  fetchAllMembershipPaymentRequests: (status?: 'PENDING' | 'APPROVED' | 'REJECTED' | 'DUPLICATE', userId?: string) => Promise<void>
+  // refreshStatus: filtro con el que recargar la cola después de revisar. Sin él la
+  // recarga trae TODOS los estados y la vista queda mostrando solicitudes que no
+  // corresponden al tab activo.
+  reviewMembershipPaymentRequest: (requestId: string, action: 'APPROVE' | 'REJECT', refreshStatus?: 'PENDING' | 'APPROVED' | 'REJECTED' | 'DUPLICATE') => Promise<void>
   updateMembershipDueDate: (userId: string, currentDueDate: string) => Promise<void>
   registerMembershipPaymentManual: (userId: string, payload: {
     paymentDate: string
@@ -596,8 +672,21 @@ interface LibraryState {
     bankAccountId?: string
     paymentTypeId?: string
     payerBank?: string
+    // Reancla el ciclo a la fecha de pago (nuevo vencimiento = esa fecha + 1 mes). La fecha
+    // resultante la deriva el backend; acá solo viaja la decisión.
     overrideDueDate?: boolean
-  }) => Promise<{ firstPaymentDate: string | null; currentDueDate: string | null } | { pendingRequest: MembershipPaymentRequestItem }>
+  }) => Promise<
+    | {
+      isFirstPayment?: boolean
+      firstPaymentDate: string | null
+      currentDueDate: string | null
+    }
+    | { pendingRequest: MembershipPaymentRequestItem }
+    | { duplicates: MembershipPaymentRequestItem[] }
+  >
+  // Marca como DUPLICATE los pagos aprobados que comparten referencia con el elegido,
+  // revirtiendo el ciclo que cada uno sumó al vencimiento.
+  resolveDuplicatePayments: (userId: string, keepRequestId: string) => Promise<{ duplicatedIds: number[]; currentDueDate: string | null }>
   fetchDiscoverUsers: (query?: string) => Promise<void>
   fetchSocialProfile: (userId: string) => Promise<void>
   followUser: (userId: string) => Promise<void>
@@ -659,7 +748,9 @@ interface LibraryState {
   deleteDjSoldPlaylist: (playlistId: string) => Promise<void>
   deleteDjSoldTrack: (playlistId: string, trackId: string) => Promise<void>
   reorderDjSoldTracks: (playlistId: string, trackIds: string[]) => Promise<void>
-  shareDjSoldPlaylist: (playlistId: string, toUserIds: string[], albumName?: string) => Promise<void>
+  // allowLateSubscribers: el admin confirmó compartir igual con instructores cuya
+  // suscripción empezó después de la fecha de la carpeta (el backend los filtra si no).
+  shareDjSoldPlaylist: (playlistId: string, toUserIds: string[], albumName?: string, options?: { allowLateSubscribers?: boolean }) => Promise<void>
   broadcastDjSoldPlaylistPublic: (playlistId: string) => Promise<number>
   setDjSoldVisibility: (playlistId: string, isPublic: boolean) => Promise<void>
   approveDjSoldShare: (shareId: string, action: 'approve' | 'reject') => Promise<void>
@@ -667,7 +758,6 @@ interface LibraryState {
   toggleLike: (track: Track) => Promise<void>
   createPlaylist: (name: string, firstTrack?: Track, isPublic?: boolean, libraryCategoryId?: string | null) => Promise<void>
   renamePlaylist: (playlistId: string, name: string) => Promise<void>
-  setPlaylistVisibility: (playlistId: string, isPublic: boolean) => Promise<void>
   setPlaylistPinned: (playlistId: string, isPinned: boolean) => Promise<void>
   addToPlaylist: (playlistId: string, track: Track) => Promise<void>
   removeFromPlaylist: (playlistId: string, trackId: string) => Promise<void>
@@ -781,7 +871,8 @@ const uploadWithProgress = (
   url: string,
   formData: FormData,
   token: string | null,
-  onProgress?: (percent: number) => void
+  onProgress?: (percent: number) => void,
+  isRetry = false
 ): Promise<any> =>
   new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest()
@@ -804,9 +895,30 @@ const uploadWithProgress = (
       if (xhr.status >= 200 && xhr.status < 300) {
         onProgress?.(100)
         resolve(data)
-      } else {
-        reject(new Error(data.error || 'No se pudo subir archivos'))
+        return
       }
+      // XMLHttpRequest no pasa por el interceptor global de fetch, asi que el 401 se
+      // recupera aca: se refresca la sesion y se reintenta la subida UNA vez con el token
+      // nuevo. Sin esto, una subida larga que cruza el vencimiento del token se perdia.
+      if (xhr.status === 401 && !isRetry) {
+        // Sin notifyOnUnauthorized: recuperar no es decidir que la sesion murio. Eso queda
+        // para el socket (revocacion explicita) y ensureFreshSessionOrRecover.
+        useAuthStore
+          .getState()
+          .refreshSession()
+          .then((refreshed) => {
+            if (!refreshed) {
+              reject(new Error('No se pudo subir. Reintenta en unos segundos.'))
+              return
+            }
+            uploadWithProgress(url, formData, useAuthStore.getState().token, onProgress, true)
+              .then(resolve)
+              .catch(reject)
+          })
+          .catch(() => reject(new Error(data.error || 'No se pudo subir archivos')))
+        return
+      }
+      reject(new Error(data.error || 'No se pudo subir archivos'))
     }
 
     xhr.onerror = () => reject(new Error('Error de red al subir archivos'))
@@ -899,9 +1011,30 @@ const mapBillingRateFromApi = (item: any): BillingRateItem | null =>
       dateRate: item?.dateRate ? String(item.dateRate) : null,
       available: item?.available !== false,
       active: item?.active !== false,
+      source: item?.source === 'API' ? 'API' : 'MANUAL',
       currency: mapCurrencyFromApi(item?.currency) || undefined,
     }
     : null
+
+const mapStaleRateFromApi = (item: any): StaleRateInfo | null => {
+  if (!item) return null
+  const mapRate = (raw: any) =>
+    raw
+      ? {
+        id: String(raw?.id || ''),
+        dateRate: raw?.dateRate ? String(raw.dateRate) : null,
+        average: Number(raw?.average || 0),
+        rateName: String(raw?.rateName || ''),
+      }
+      : null
+  return {
+    currencyId: String(item?.currencyId || ''),
+    currency: String(item?.currency || ''),
+    iso4217: String(item?.iso4217 || ''),
+    availableRate: mapRate(item?.availableRate),
+    pendingRate: mapRate(item?.pendingRate),
+  }
+}
 
 const mapMembershipPaymentTypeFromApi = (item: any): MembershipPaymentTypeItem | null =>
   item
@@ -1027,6 +1160,8 @@ const mapPromotionCurrenciesFromApi = (raw: any): PromotionCurrencyOption[] =>
               rateName: String(c.activeBillingRate.rateName || ''),
             }
             : null,
+          requiresBillingRate: !!c?.requiresBillingRate,
+          rateStale: !!c?.rateStale,
         }
       })
       .filter(Boolean) as PromotionCurrencyOption[]
@@ -1137,7 +1272,7 @@ const resolveNotificationId = (item: any): string => {
   const userId = String(item?.userId ?? '').trim()
   const createdAt = String(item?.createdAt ?? '').trim()
   if (eventId) return [eventId, userId || 'u', createdAt || 't'].join(':')
-  return `local:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`
+  return `local:${Date.now()}:${randomIdSuffix(6)}`
 }
 
 const normalizeNotificationItem = (item: any): NotificationItem => ({
@@ -1182,6 +1317,8 @@ export const useLibraryStore = create<LibraryState>()(
       promotionPriceConfigs: [],
       currencies: [],
       billingRates: [],
+      billingRatesHealth: null,
+      billingRateSyncSettings: null,
       bankAccounts: [],
       banks: [],
       membershipSettings: null,
@@ -1212,6 +1349,15 @@ export const useLibraryStore = create<LibraryState>()(
             fetchWithTimeout(getApiUrl('/library/categories'), { headers }),
             fetchWithTimeout(getApiUrl('/library/uploaded-playlists'), { headers }),
           ])
+          // Sin este chequeo un 401 (o cualquier error) dejaba `data` en undefined, el
+          // `|| []` de abajo lo convertia en arreglo vacio y la biblioteca se BORRABA en
+          // pantalla. Preferimos conservar lo que ya estaba y reintentar despues.
+          if (!likesRes.ok || !plRes.ok || !categoriesRes.ok || !uploadedRes.ok) {
+            console.error(
+              `fetchLibrary: respuesta no OK likes=${likesRes.status} playlists=${plRes.status} categories=${categoriesRes.status} uploaded=${uploadedRes.status}`
+            )
+            return
+          }
           const [likesData, plData, categoriesData, uploadedData] = await Promise.all([
             likesRes.json(),
             plRes.json(),
@@ -1245,6 +1391,7 @@ export const useLibraryStore = create<LibraryState>()(
         try {
           const headers = useAuthStore.getState().getHeaders()
           const res = await fetchWithTimeout(getApiUrl('/library/likes'), { headers })
+          if (!res.ok) return
           const data = await res.json()
           set({ likedSongs: withPersistBucketTracks(data.data || []) })
         } catch (e) {
@@ -1348,11 +1495,14 @@ export const useLibraryStore = create<LibraryState>()(
       respondShare: async (shareId, action) => {
         if (!hasActiveSession()) return
         const headers = useAuthStore.getState().getHeaders()
-        await fetch(getApiUrl(`/library/shares/${shareId}/respond`), {
+        const res = await fetch(getApiUrl(`/library/shares/${shareId}/respond`), {
           method: 'POST',
           headers,
           body: JSON.stringify({ action }),
         })
+        // Sin este chequeo un 403/404 se veia como exito: la notificacion se descartaba
+        // y la playlist nunca aparecia en Compartidas.
+        if (!res.ok) throw new Error('No se pudo responder la invitacion')
         if (action === 'accept') await get().fetchSharedPlaylists()
       },
 
@@ -1425,14 +1575,21 @@ export const useLibraryStore = create<LibraryState>()(
         // Single source: the flat list returns full carpetas (tracks for playback) and the
         // album name per carpeta. mapDjSharedFromApi reads albumName in any shape the
         // backend uses, so the instructor groups correctly without a second request.
-        const res = await fetchWithTimeout(getApiUrl('/library/dj-sold/shared'), { headers })
+        // Timeout más largo que el resto: este feed devuelve carpetas con sus pistas y es
+        // el más pesado de la biblioteca. Con el timeout general de 7 s, un abort dejaba
+        // `djSharedPlaylists` vacío y la pantalla de DJs mostraba solo promociones, sin
+        // ningún indicio del fallo.
+        const res = await fetchWithTimeout(getApiUrl('/library/dj-sold/shared'), { headers }, 25000)
         const data = await res.json().catch(() => ({}))
-        if (res.ok) {
-          // The backend is the single source of truth for subscription visibility
-          // (date-only gate). No extra client-side filtering — that double-gated and
-          // dropped valid carpetas.
-          set({ djSharedPlaylists: (data.data || []).map(mapDjSharedFromApi) })
+        if (!res.ok) {
+          // No se deja el estado anterior en silencio: quien llama necesita poder
+          // distinguir "no hay carpetas" de "no se pudieron traer".
+          throw new Error(data?.error || 'No se pudieron cargar las carpetas compartidas')
         }
+        // The backend is the single source of truth for subscription visibility
+        // (date-only gate). No extra client-side filtering — that double-gated and
+        // dropped valid carpetas.
+        set({ djSharedPlaylists: (data.data || []).map(mapDjSharedFromApi) })
       },
 
       removeDjSharedPlaylist: async (shareId) => {
@@ -1734,6 +1891,81 @@ export const useLibraryStore = create<LibraryState>()(
         return rate
       },
 
+      fetchBillingRatesHealth: async () => {
+        if (isOfflineMode()) return
+        if (!hasActiveSession()) return
+        const headers = useAuthStore.getState().getHeaders()
+        const res = await fetchWithTimeout(getApiUrl('/billing/rates/health'), { headers })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) return
+        const stale = Array.isArray(data?.data?.stale)
+          ? (data.data.stale.map(mapStaleRateFromApi).filter(Boolean) as StaleRateInfo[])
+          : []
+        set({ billingRatesHealth: { stale, blocking: !!data?.data?.blocking } })
+      },
+
+      fetchBillingRateSyncSettings: async () => {
+        if (isOfflineMode()) return
+        if (!hasActiveSession()) return
+        const headers = useAuthStore.getState().getHeaders()
+        const res = await fetchWithTimeout(getApiUrl('/billing/rates/sync-settings'), { headers })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok || !data?.data) return
+        const raw = data.data
+        set({
+          billingRateSyncSettings: {
+            enabled: raw.enabled !== false,
+            autoActivate: !!raw.autoActivate,
+            alertTime: String(raw.alertTime || '20:00'),
+            syncFrom: String(raw.syncFrom || '00:00'),
+            syncTo: String(raw.syncTo || '05:00'),
+            excludedWeekdays: Array.isArray(raw.excludedWeekdays) ? raw.excludedWeekdays.map(Number) : [],
+            notifyByApp: raw.notifyByApp !== false,
+            notifyByEmail: raw.notifyByEmail !== false,
+            lastRunAt: raw.lastRunAt ? String(raw.lastRunAt) : null,
+            lastRunTrigger: raw.lastRunTrigger ? String(raw.lastRunTrigger) : null,
+            lastRunSummary: raw.lastRunSummary || null,
+            currencyIds: Array.isArray(raw.currencyIds) ? raw.currencyIds.map(String) : [],
+            currencies: Array.isArray(raw.currencies)
+              ? raw.currencies.map((c: any) => ({
+                id: String(c?.id || ''),
+                currency: String(c?.currency || ''),
+                iso4217: String(c?.iso4217 || ''),
+                isCheckRateApi: !!c?.isCheckRateApi,
+              }))
+              : [],
+          },
+        })
+      },
+
+      updateBillingRateSyncSettings: async (payload) => {
+        const headers = useAuthStore.getState().getHeaders()
+        const res = await fetch(getApiUrl('/billing/rates/sync-settings'), {
+          method: 'PATCH',
+          headers,
+          body: JSON.stringify(payload),
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) throw new Error(data?.error || 'No se pudo guardar la configuración')
+        // Refetch en vez de merge local: currencyIds se derivan de Currency, así que el
+        // servidor es el único que sabe el estado resultante.
+        await get().fetchBillingRateSyncSettings()
+        await get().fetchCurrencies()
+      },
+
+      runBillingRateSyncNow: async () => {
+        const headers = useAuthStore.getState().getHeaders()
+        const res = await fetch(getApiUrl('/billing/rates/sync-run'), { method: 'POST', headers })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) throw new Error(data?.error || 'No se pudo ejecutar la sincronización')
+        await Promise.all([
+          get().fetchBillingRates(),
+          get().fetchBillingRatesHealth(),
+          get().fetchBillingRateSyncSettings(),
+        ])
+        return data?.data || null
+      },
+
       fetchBanks: async () => {
         if (isOfflineMode()) return
         if (!hasActiveSession()) return
@@ -1923,7 +2155,13 @@ export const useLibraryStore = create<LibraryState>()(
         const headers = useAuthStore.getState().getHeaders()
         const res = await fetchWithTimeout(getApiUrl(`/membership/preview?currencyId=${currencyId}`), { headers }, 12_000)
         const data = await res.json().catch(() => ({}))
-        if (!res.ok || !data?.data) throw new Error(data?.error || 'No se pudo calcular el monto de membresía')
+        if (!res.ok || !data?.data) {
+          // Adjuntamos el code (p.ej. MISSING_BILLING_RATE) para que el formulario
+          // pueda deshabilitar "Registrar pago" cuando no hay tasa vigente del día.
+          const err = new Error(data?.error || 'No se pudo calcular el monto de membresía') as Error & { code?: string }
+          err.code = data?.code
+          throw err
+        }
         return {
           configuredAmount: Number(data.data.configuredAmount || 0),
           billingRateId: data.data.billingRateId ? String(data.data.billingRateId) : null,
@@ -1970,7 +2208,7 @@ export const useLibraryStore = create<LibraryState>()(
         set({ allMembershipPaymentRequests: requests })
       },
 
-      reviewMembershipPaymentRequest: async (requestId, action) => {
+      reviewMembershipPaymentRequest: async (requestId, action, refreshStatus) => {
         const headers = useAuthStore.getState().getHeaders()
         const res = await fetch(getApiUrl(`/auth/admin/membership/payment-requests/${requestId}/review`), {
           method: 'POST',
@@ -1979,7 +2217,7 @@ export const useLibraryStore = create<LibraryState>()(
         })
         const data = await res.json().catch(() => ({}))
         if (!res.ok) throw new Error(data?.error || 'No se pudo procesar la solicitud')
-        await get().fetchAllMembershipPaymentRequests()
+        await get().fetchAllMembershipPaymentRequests(refreshStatus)
       },
 
       updateMembershipDueDate: async (userId, currentDueDate) => {
@@ -2007,9 +2245,30 @@ export const useLibraryStore = create<LibraryState>()(
         if (res.status === 409 && data?.code === 'PENDING_REQUEST_EXISTS') {
           return { pendingRequest: mapMembershipPaymentRequestFromApi(data.pendingRequest) }
         }
+        // La referencia ya está usada por uno o más pagos aprobados. No es un error a
+        // mostrar y ya: el admin necesita ver cuáles son para decidir cuál conservar.
+        if (res.status === 409 && data?.code === 'DUPLICATE_REFERENCE' && Array.isArray(data?.duplicates)) {
+          return { duplicates: data.duplicates.map(mapMembershipPaymentRequestFromApi) }
+        }
         if (!res.ok) throw new Error(data?.error || 'No se pudo registrar el pago')
         return {
+          isFirstPayment: !!data?.isFirstPayment,
           firstPaymentDate: data?.firstPaymentDate ?? null,
+          currentDueDate: data?.currentDueDate ?? null,
+        }
+      },
+
+      resolveDuplicatePayments: async (userId, keepRequestId) => {
+        const headers = useAuthStore.getState().getHeaders()
+        const res = await fetch(getApiUrl(`/auth/admin/users/${userId}/payments/resolve-duplicates`), {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ keepRequestId }),
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) throw new Error(data?.error || 'No se pudieron resolver los pagos duplicados')
+        return {
+          duplicatedIds: Array.isArray(data?.duplicatedIds) ? data.duplicatedIds : [],
           currentDueDate: data?.currentDueDate ?? null,
         }
       },
@@ -2478,28 +2737,25 @@ export const useLibraryStore = create<LibraryState>()(
         })
         const data = await res.json().catch(() => ({}))
         if (!res.ok) throw new Error(data.error || 'No se pudo eliminar la canción de la pista')
+        const removeTrackFromMatchingPlaylist = (playlist: DjSoldPlaylist): DjSoldPlaylist =>
+          String(playlist.id) === String(playlistId)
+            ? { ...playlist, tracks: playlist.tracks.filter((track) => String(track.trackId || track.id) !== String(trackId)) }
+            : playlist
         set((s) => ({
-          djSoldPlaylists: s.djSoldPlaylists.map((playlist) =>
-            String(playlist.id) === String(playlistId)
-              ? { ...playlist, tracks: playlist.tracks.filter((track) => String(track.trackId || track.id) !== String(trackId)) }
-              : playlist
-          ),
+          djSoldPlaylists: s.djSoldPlaylists.map(removeTrackFromMatchingPlaylist),
         }))
       },
 
       reorderDjSoldTracks: async (playlistId, trackIds) => {
         const headers = useAuthStore.getState().getHeaders()
+        const reorderMatchingPlaylistTracks = (playlist: DjSoldPlaylist): DjSoldPlaylist => {
+          if (String(playlist.id) !== String(playlistId)) return playlist
+          const rank = new Map(trackIds.map((id, index) => [String(id), index]))
+          const sorted = [...playlist.tracks].sort((a, b) => trackOrderRank(rank, a) - trackOrderRank(rank, b))
+          return { ...playlist, tracks: sorted }
+        }
         set((s) => ({
-          djSoldPlaylists: s.djSoldPlaylists.map((playlist) => {
-            if (String(playlist.id) !== String(playlistId)) return playlist
-            const rank = new Map(trackIds.map((id, index) => [String(id), index]))
-            const sorted = [...playlist.tracks].sort((a, b) => {
-              const ra = trackOrderRank(rank, a)
-              const rb = trackOrderRank(rank, b)
-              return ra - rb
-            })
-            return { ...playlist, tracks: sorted }
-          }),
+          djSoldPlaylists: s.djSoldPlaylists.map(reorderMatchingPlaylistTracks),
         }))
         const res = await fetch(getApiUrl(`/library/dj-sold/playlists/${playlistId}/reorder`), {
           method: 'PATCH',
@@ -2510,7 +2766,7 @@ export const useLibraryStore = create<LibraryState>()(
         if (!res.ok) throw new Error(data.error || 'No se pudo guardar el orden de la pista')
       },
 
-      shareDjSoldPlaylist: async (playlistId, toUserIds, albumName) => {
+      shareDjSoldPlaylist: async (playlistId, toUserIds, albumName, options) => {
         if (!Array.isArray(toUserIds) || toUserIds.length === 0) {
           throw new Error('Selecciona al menos un usuario')
         }
@@ -2520,10 +2776,27 @@ export const useLibraryStore = create<LibraryState>()(
           headers,
           // albumName lets the receiving instructor group carpetas under the DJ's real
           // album name (the DJ knows it from their local album).
-          body: JSON.stringify({ toUserIds, ...(albumName ? { albumName } : {}) }),
+          body: JSON.stringify({
+            toUserIds,
+            ...(albumName ? { albumName } : {}),
+            ...(options?.allowLateSubscribers ? { allowLateSubscribers: true } : {}),
+          }),
         })
         const data = await res.json().catch(() => ({}))
-        if (!res.ok) throw new Error(data.error || 'No se pudo compartir pista de DJ')
+        if (!res.ok) {
+          const err = new Error(data.error || 'No se pudo compartir pista de DJ') as Error & {
+            code?: string
+            lateSubscribers?: Array<{ id: number; email: string; subscriptionStartedAt: string | null }>
+            folderCreatedAt?: string | null
+          }
+          // El backend es el dueño de la regla de fecha: cuando responde LATE_SUBSCRIBERS
+          // adjunta a quiénes afecta, para que la UI pueda preguntar y reintentar con el
+          // override en vez de mostrar un error genérico.
+          err.code = data?.code
+          err.lateSubscribers = Array.isArray(data?.lateSubscribers) ? data.lateSubscribers : undefined
+          err.folderCreatedAt = data?.folderCreatedAt ?? null
+          throw err
+        }
       },
 
       broadcastDjSoldPlaylistPublic: async (playlistId) => {
@@ -2574,16 +2847,20 @@ export const useLibraryStore = create<LibraryState>()(
         const headers = useAuthStore.getState().getHeaders()
         const targetId = String(track.id || '')
         const liked = get().likedSongs.some((t) => String(t.id) === targetId || String(t.trackId || '') === targetId)
+        const isNotTargetTrack = (t: Track) => String(t.id) !== targetId && String(t.trackId || '') !== targetId
+        // Si el DELETE falla, revierte el unlike optimista reinsertando la pista.
+        // Extraído para acotar el anidamiento; comportamiento idéntico al original.
+        const restoreLikeOnDeleteFailure = (e: unknown) => {
+          const persistedTrack = withPersistBucket(track)
+          set((s) => ({ likedSongs: [persistedTrack, ...s.likedSongs.filter(isNotTargetTrack)] }))
+          console.error(e)
+        }
         if (liked) {
-          set((s) => ({ likedSongs: s.likedSongs.filter((t) => String(t.id) !== targetId && String(t.trackId || '') !== targetId) }))
-          await fetch(getApiUrl(`/library/likes/${encodeURIComponent(targetId)}`), { method: 'DELETE', headers }).catch((e) => {
-            const persistedTrack = withPersistBucket(track)
-            set((s) => ({ likedSongs: [persistedTrack, ...s.likedSongs.filter((t) => String(t.id) !== targetId && String(t.trackId || '') !== targetId)] }))
-            console.error(e)
-          })
+          set((s) => ({ likedSongs: s.likedSongs.filter(isNotTargetTrack) }))
+          await fetch(getApiUrl(`/library/likes/${encodeURIComponent(targetId)}`), { method: 'DELETE', headers }).catch(restoreLikeOnDeleteFailure)
         } else {
           const persistedTrack = withPersistBucket(track)
-          set((s) => ({ likedSongs: [persistedTrack, ...s.likedSongs.filter((t) => String(t.id) !== targetId && String(t.trackId || '') !== targetId)] }))
+          set((s) => ({ likedSongs: [persistedTrack, ...s.likedSongs.filter(isNotTargetTrack)] }))
           const res = await fetch(getApiUrl('/library/likes'), {
             method: 'POST',
             headers,
@@ -2593,7 +2870,7 @@ export const useLibraryStore = create<LibraryState>()(
             return null
           })
           if (!res?.ok) {
-            set((s) => ({ likedSongs: s.likedSongs.filter((t) => String(t.id) !== targetId && String(t.trackId || '') !== targetId) }))
+            set((s) => ({ likedSongs: s.likedSongs.filter(isNotTargetTrack) }))
           }
         }
         // If "Me gusta" is the collection currently playing, keep the queue in sync so a
@@ -2664,19 +2941,6 @@ export const useLibraryStore = create<LibraryState>()(
         }))
       },
 
-      setPlaylistVisibility: async (playlistId, isPublic) => {
-        const headers = useAuthStore.getState().getHeaders()
-        const res = await fetch(getApiUrl(`/library/playlists/${playlistId}/visibility`), {
-          method: 'PATCH',
-          headers,
-          body: JSON.stringify({ isPublic }),
-        })
-        if (!res.ok) throw new Error('No se pudo cambiar visibilidad')
-        set((s) => ({
-          playlists: s.playlists.map((p) => (p.id === playlistId ? { ...p, isPublic } : p)),
-        }))
-      },
-
       setPlaylistPinned: async (playlistId, isPinned) => {
         const headers = useAuthStore.getState().getHeaders()
         const res = await fetch(getApiUrl(`/library/playlists/${playlistId}/pin`), {
@@ -2700,14 +2964,14 @@ export const useLibraryStore = create<LibraryState>()(
       addToPlaylist: async (playlistId, track) => {
         const headers = useAuthStore.getState().getHeaders()
         const persistedTrack = withPersistBucket(track)
+        const appendTrackToMatchingPlaylist = (p: Playlist): Playlist =>
+          p.id === playlistId && !p.tracks.some((t) => t.id === track.id)
+            ? { ...p, tracks: [...p.tracks, persistedTrack] }
+            : p
         set((s) => {
           const existingOrder = s.playlistTrackOrder[playlistId]
           return {
-            playlists: s.playlists.map((p) =>
-              p.id === playlistId && !p.tracks.some((t) => t.id === track.id)
-                ? { ...p, tracks: [...p.tracks, persistedTrack] }
-                : p
-            ),
+            playlists: s.playlists.map(appendTrackToMatchingPlaylist),
             playlistTrackOrder: existingOrder?.length
               ? { ...s.playlistTrackOrder, [playlistId]: [...existingOrder, trackOrderKey(persistedTrack)] }
               : s.playlistTrackOrder,
@@ -2727,12 +2991,12 @@ export const useLibraryStore = create<LibraryState>()(
       removeFromPlaylist: async (playlistId, trackId) => {
         const headers = useAuthStore.getState().getHeaders()
         const resolvedYtId = String(trackId || '')
+        const removeTrackFromMatchingPlaylist = (p: Playlist): Playlist =>
+          String(p.id) === String(playlistId)
+            ? { ...p, tracks: p.tracks.filter((t) => String(t.id) !== resolvedYtId && String(t.trackId || '') !== resolvedYtId) }
+            : p
         set((s) => ({
-          playlists: s.playlists.map((p) =>
-            String(p.id) === String(playlistId)
-              ? { ...p, tracks: p.tracks.filter((t) => String(t.id) !== resolvedYtId && String(t.trackId || '') !== resolvedYtId) }
-              : p
-          ),
+          playlists: s.playlists.map(removeTrackFromMatchingPlaylist),
           playlistTrackOrder: {
             ...s.playlistTrackOrder,
             [playlistId]: (s.playlistTrackOrder[playlistId] || []).filter((key) => key !== resolvedYtId),
@@ -2762,7 +3026,7 @@ export const useLibraryStore = create<LibraryState>()(
       },
 
       addLocalTrackToPlaylist: async (playlistId, file) => {
-        const localId = `local_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+        const localId = `local_${Date.now()}_${randomIdSuffix(6)}`
         const durationRaw = await readAudioDurationRaw(file)
         const track: Track = {
           id: localId,
@@ -2774,6 +3038,8 @@ export const useLibraryStore = create<LibraryState>()(
           isLocalOnly: true,
         }
         await saveOfflineTrackBlob(track, track.url, file)
+        const appendLocalTrackToMatchingPlaylist = (p: Playlist): Playlist =>
+          String(p.id) === String(playlistId) ? { ...p, tracks: [...p.tracks, track] } : p
         set((s) => {
           const playlist = s.playlists.find((p) => String(p.id) === String(playlistId))
           const existingOrder = s.playlistTrackOrder[playlistId]
@@ -2789,15 +3055,17 @@ export const useLibraryStore = create<LibraryState>()(
               ...s.playlistTrackOrder,
               [playlistId]: [...baseOrder, trackOrderKey(track)],
             },
-            playlists: s.playlists.map((p) =>
-              String(p.id) === String(playlistId) ? { ...p, tracks: [...p.tracks, track] } : p
-            ),
+            playlists: s.playlists.map(appendLocalTrackToMatchingPlaylist),
           }
         })
       },
 
       removeLocalTrackFromPlaylist: async (playlistId, trackId) => {
         const track = (get().localPlaylistTracks[playlistId] || []).find((t) => String(t.id) === String(trackId))
+        const removeLocalTrackFromMatchingPlaylist = (p: Playlist): Playlist =>
+          String(p.id) === String(playlistId)
+            ? { ...p, tracks: p.tracks.filter((t) => String(t.id) !== String(trackId)) }
+            : p
         set((s) => ({
           localPlaylistTracks: {
             ...s.localPlaylistTracks,
@@ -2807,11 +3075,7 @@ export const useLibraryStore = create<LibraryState>()(
             ...s.playlistTrackOrder,
             [playlistId]: (s.playlistTrackOrder[playlistId] || []).filter((key) => key !== String(trackId)),
           },
-          playlists: s.playlists.map((p) =>
-            String(p.id) === String(playlistId)
-              ? { ...p, tracks: p.tracks.filter((t) => String(t.id) !== String(trackId)) }
-              : p
-          ),
+          playlists: s.playlists.map(removeLocalTrackFromMatchingPlaylist),
         }))
         if (track) await deleteOfflineTrackBlob(track).catch(() => { })
       },
@@ -2820,11 +3084,7 @@ export const useLibraryStore = create<LibraryState>()(
         const headers = useAuthStore.getState().getHeaders()
         set((s) => {
           const rank = new Map(trackIds.map((id, index) => [String(id), index]))
-          const sorted = [...s.likedSongs].sort((a, b) => {
-            const ra = trackOrderRank(rank, a)
-            const rb = trackOrderRank(rank, b)
-            return ra - rb
-          })
+          const sorted = [...s.likedSongs].sort((a, b) => trackOrderRank(rank, a) - trackOrderRank(rank, b))
           return { likedSongs: sorted }
         })
         const res = await fetch(getApiUrl('/library/likes/reorder'), {
@@ -2842,18 +3102,15 @@ export const useLibraryStore = create<LibraryState>()(
       reorderPlaylistTracks: async (playlistId, trackIds) => {
         const headers = useAuthStore.getState().getHeaders()
         let remoteIds: string[] = []
+        const reorderMatchingPlaylistTracks = (playlist: Playlist): Playlist => {
+          if (String(playlist.id) !== String(playlistId)) return playlist
+          const rank = new Map(trackIds.map((id, index) => [String(id), index]))
+          const sorted = [...playlist.tracks].sort((a, b) => trackOrderRank(rank, a) - trackOrderRank(rank, b))
+          remoteIds = sorted.filter((t) => !t.isLocalOnly).map(trackOrderKey).filter(Boolean)
+          return { ...playlist, tracks: sorted }
+        }
         set((s) => ({
-          playlists: s.playlists.map((playlist) => {
-            if (String(playlist.id) !== String(playlistId)) return playlist
-            const rank = new Map(trackIds.map((id, index) => [String(id), index]))
-            const sorted = [...playlist.tracks].sort((a, b) => {
-              const ra = trackOrderRank(rank, a)
-              const rb = trackOrderRank(rank, b)
-              return ra - rb
-            })
-            remoteIds = sorted.filter((t) => !t.isLocalOnly).map(trackOrderKey).filter(Boolean)
-            return { ...playlist, tracks: sorted }
-          }),
+          playlists: s.playlists.map(reorderMatchingPlaylistTracks),
           playlistTrackOrder: { ...s.playlistTrackOrder, [playlistId]: trackIds },
         }))
         const res = await fetch(getApiUrl(`/library/playlists/${playlistId}/reorder`), {
@@ -2953,11 +3210,15 @@ export const useLibraryStore = create<LibraryState>()(
 
       shareUploadedPlaylist: async (uploadedPlaylistId, toUserId) => {
         const headers = useAuthStore.getState().getHeaders()
-        await fetch(getApiUrl(`/library/uploaded-playlists/${uploadedPlaylistId}/share`), {
+        const res = await fetch(getApiUrl(`/library/uploaded-playlists/${uploadedPlaylistId}/share`), {
           method: 'POST',
           headers,
           body: JSON.stringify({ toUserId }),
         })
+        const data = await res.json().catch(() => ({}))
+        // Igual que sharePlaylist: sin esto un 409 (ya compartida) pasaba en silencio
+        // y la UI decia "Contenido compartido".
+        if (!res.ok) throw new Error(data.error || 'No se pudo compartir')
       },
 
       deleteUploadedPlaylist: async (uploadedPlaylistId) => {
@@ -2979,28 +3240,25 @@ export const useLibraryStore = create<LibraryState>()(
           headers,
         })
         if (!res.ok) throw new Error('No se pudo eliminar la cancion')
+        const removeTrackFromMatchingUploadedPlaylist = (p: UploadedPlaylist): UploadedPlaylist =>
+          String(p.id) === String(uploadedPlaylistId)
+            ? { ...p, tracks: p.tracks.filter((t) => String(t.trackId || t.id) !== String(trackId) && String(t.id) !== String(trackId)) }
+            : p
         set((s) => ({
-          uploadedPlaylists: s.uploadedPlaylists.map((p) =>
-            String(p.id) === String(uploadedPlaylistId)
-              ? { ...p, tracks: p.tracks.filter((t) => String(t.trackId || t.id) !== String(trackId) && String(t.id) !== String(trackId)) }
-              : p
-          ),
+          uploadedPlaylists: s.uploadedPlaylists.map(removeTrackFromMatchingUploadedPlaylist),
         }))
       },
 
       reorderUploadedTracks: async (uploadedPlaylistId, trackIds) => {
         const headers = useAuthStore.getState().getHeaders()
+        const reorderMatchingUploadedTracks = (playlist: UploadedPlaylist): UploadedPlaylist => {
+          if (String(playlist.id) !== String(uploadedPlaylistId)) return playlist
+          const rank = new Map(trackIds.map((id, index) => [String(id), index]))
+          const sorted = [...playlist.tracks].sort((a, b) => trackOrderRank(rank, a) - trackOrderRank(rank, b))
+          return { ...playlist, tracks: sorted }
+        }
         set((s) => ({
-          uploadedPlaylists: s.uploadedPlaylists.map((playlist) => {
-            if (String(playlist.id) !== String(uploadedPlaylistId)) return playlist
-            const rank = new Map(trackIds.map((id, index) => [String(id), index]))
-            const sorted = [...playlist.tracks].sort((a, b) => {
-              const ra = trackOrderRank(rank, a)
-              const rb = trackOrderRank(rank, b)
-              return ra - rb
-            })
-            return { ...playlist, tracks: sorted }
-          }),
+          uploadedPlaylists: s.uploadedPlaylists.map(reorderMatchingUploadedTracks),
         }))
         const res = await fetch(getApiUrl(`/library/uploaded-playlists/${uploadedPlaylistId}/reorder`), {
           method: 'PATCH',
@@ -3025,17 +3283,17 @@ export const useLibraryStore = create<LibraryState>()(
         )
 
         const newTracks = data.tracks || []
+        const appendTracksToMatchingUploadedPlaylist = (p: UploadedPlaylist): UploadedPlaylist =>
+          String(p.id) === String(uploadedPlaylistId) ? { ...p, tracks: [...p.tracks, ...newTracks] } : p
         set((s) => ({
-          uploadedPlaylists: s.uploadedPlaylists.map((p) =>
-            String(p.id) === String(uploadedPlaylistId) ? { ...p, tracks: [...p.tracks, ...newTracks] } : p
-          ),
+          uploadedPlaylists: s.uploadedPlaylists.map(appendTracksToMatchingUploadedPlaylist),
         }))
       },
 
       createUploadDraft: (name, files = []) => {
         set((s) => ({
           uploadDrafts: [
-            { id: `draft_${Date.now()}_${Math.random().toString(36).slice(2)}`, name, files, createdAt: Date.now() },
+            { id: `draft_${Date.now()}_${randomIdSuffix(10)}`, name, files, createdAt: Date.now() },
             ...s.uploadDrafts,
           ],
         }))
@@ -3043,34 +3301,37 @@ export const useLibraryStore = create<LibraryState>()(
 
       appendFilesToUploadDraft: (id, files) => {
         if (!files.length) return
+        const appendFilesToMatchingDraft = (draft: UploadDraft): UploadDraft => {
+          if (draft.id !== id) return draft
+          const keyed = new Map<string, File>()
+          ;[...draft.files, ...files].forEach((file) => {
+            keyed.set(`${file.name}:${file.size}:${file.lastModified}`, file)
+          })
+          return { ...draft, files: Array.from(keyed.values()) }
+        }
         set((s) => ({
-          uploadDrafts: s.uploadDrafts.map((draft) => {
-            if (draft.id !== id) return draft
-            const keyed = new Map<string, File>()
-              ;[...draft.files, ...files].forEach((file) => {
-                keyed.set(`${file.name}:${file.size}:${file.lastModified}`, file)
-              })
-            return { ...draft, files: Array.from(keyed.values()) }
-          }),
+          uploadDrafts: s.uploadDrafts.map(appendFilesToMatchingDraft),
         }))
       },
 
       removeFileFromUploadDraft: (id, fileName) => {
+        const removeFileFromMatchingDraft = (draft: UploadDraft): UploadDraft => {
+          if (draft.id !== id) return draft
+          return { ...draft, files: draft.files.filter((file) => file.name !== fileName) }
+        }
         set((s) => ({
-          uploadDrafts: s.uploadDrafts.map((draft) => {
-            if (draft.id !== id) return draft
-            return { ...draft, files: draft.files.filter((file) => file.name !== fileName) }
-          }),
+          uploadDrafts: s.uploadDrafts.map(removeFileFromMatchingDraft),
         }))
       },
 
       removeFileAtFromUploadDraft: (id, fileIndex) => {
+        const removeFileAtFromMatchingDraft = (draft: UploadDraft): UploadDraft => {
+          if (draft.id !== id) return draft
+          if (fileIndex < 0 || fileIndex >= draft.files.length) return draft
+          return { ...draft, files: draft.files.filter((_, idx) => idx !== fileIndex) }
+        }
         set((s) => ({
-          uploadDrafts: s.uploadDrafts.map((draft) => {
-            if (draft.id !== id) return draft
-            if (fileIndex < 0 || fileIndex >= draft.files.length) return draft
-            return { ...draft, files: draft.files.filter((_, idx) => idx !== fileIndex) }
-          }),
+          uploadDrafts: s.uploadDrafts.map(removeFileAtFromMatchingDraft),
         }))
       },
 
@@ -3115,6 +3376,8 @@ export const useLibraryStore = create<LibraryState>()(
           promotionSales: [],
           currencies: [],
           billingRates: [],
+          billingRatesHealth: null,
+          billingRateSyncSettings: null,
           bankAccounts: [],
           banks: [],
           users: [],

@@ -1,4 +1,5 @@
 import { io, Socket } from 'socket.io-client'
+import { randomIdSuffix } from '../utils/secureRandom'
 import { NOTIFICATION_SOCKET_PATH, NOTIFICATION_SOCKET_RUNTIME_URL } from '../config'
 import { getSessionIdFromToken, useAuthStore } from '../stores/authStore'
 import { useLibraryStore, type NotificationItem } from '../stores/libraryStore'
@@ -113,7 +114,7 @@ class NotificationSocketClient {
       const fallbackId = String(payload?.eventId || '').trim()
       const userId = String(payload?.userId || '').trim()
       const next: NotificationItem = {
-        id: id || (fallbackId ? `${fallbackId}:${userId || 'u'}` : `socket:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`),
+        id: id || (fallbackId ? `${fallbackId}:${userId || 'u'}` : `socket:${Date.now()}:${randomIdSuffix(6)}`),
         type: (payload?.type as NotificationItem['type']) || 'SYSTEM',
         title: String(payload?.title || ''),
         message: String(payload?.message || ''),
@@ -130,6 +131,9 @@ class NotificationSocketClient {
       }
       if (this.shouldRefreshMixes(next)) {
         this.notifyMixRefresh()
+      }
+      if (this.shouldRefreshMembership(next)) {
+        this.notifyMembershipRefresh(next)
       }
     })
 
@@ -294,6 +298,27 @@ class NotificationSocketClient {
   private notifyMixRefresh() {
     if (typeof window === 'undefined') return
     window.dispatchEvent(new CustomEvent('xtm:mixes:refresh'))
+  }
+
+  private shouldRefreshMembership(notification: NotificationItem) {
+    // membership:payment-request (le llega al admin al recibir un pago por validar),
+    // membership:approved y membership:rejected (le llegan al usuario tras la revisión).
+    return String(notification?.payload?.action || '').startsWith('membership:')
+  }
+
+  // Se emite un evento en vez de refrescar el store directo: la cola de revisión
+  // consulta con el filtro de estado del tab activo, así que refrescar sin ese filtro
+  // desde acá le metería solicitudes de otros estados a la vista. Cada pantalla
+  // recarga con sus propios parámetros, igual que el patrón de los mixes.
+  private notifyMembershipRefresh(notification: NotificationItem) {
+    if (typeof window === 'undefined') return
+    window.dispatchEvent(new CustomEvent('xtm:membership:refresh'))
+    // Aprobación/rechazo cambian la membresía del propio usuario (vencimiento, acceso).
+    // Sin refrescar la sesión seguiría viendo su estado anterior hasta recargar la app.
+    const action = String(notification?.payload?.action || '')
+    if (action === 'membership:approved' || action === 'membership:rejected') {
+      void useAuthStore.getState().refreshSession().catch(() => null)
+    }
   }
 
   private scheduleSharedContentRefresh() {

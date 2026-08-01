@@ -43,7 +43,6 @@ export default function PlaylistDetail() {
   const hasPermission = useAuthStore(s => s.hasPermission)
   const canLike = hasPermission('gen_track_like')
   const deletePlaylist = useLibraryStore(s => s.deletePlaylist)
-  const setPlaylistVisibility = useLibraryStore(s => s.setPlaylistVisibility)
 
   const play = usePlayerStore(s => s.play)
   const playContinuous = usePlayerStore(s => s.playContinuous)
@@ -108,15 +107,6 @@ export default function PlaylistDetail() {
     navigate('/mixer', { state: { addTracks: playlist.tracks } })
   }
 
-  const toggleVisibility = async () => {
-    try {
-      await setPlaylistVisibility(playlist.id, !playlist.isPublic)
-      showToast(`Playlist ${!playlist.isPublic ? 'pública' : 'privada'}`)
-    } catch {
-      showToast('No se pudo cambiar visibilidad')
-    }
-  }
-
   const selectCrossfade = (seconds: number) => {
     if (crossfadeScopeKey) {
       setCrossfadeSecForScope(crossfadeScopeKey, seconds)
@@ -146,9 +136,7 @@ export default function PlaylistDetail() {
           <Icon name="arrow_back" />
         </button>
         <div className="absolute top-4 right-4 space-x-2">
-          <button onClick={toggleVisibility} className="w-10 h-10 bg-black/40 rounded-full flex items-center justify-center backdrop-blur text-gray-200">
-            <Icon name={playlist.isPublic ? 'public' : 'lock'} />
-          </button>
+
           <button onClick={handleDelete} className="w-10 h-10 bg-black/40 rounded-full flex items-center justify-center backdrop-blur text-gray-300 hover:text-red-400">
             <Icon name="delete_outline" />
           </button>
@@ -159,7 +147,7 @@ export default function PlaylistDetail() {
             <Icon name="queue_music" className="text-xtreme-blue text-5xl opacity-50" />
           </div>
           <div>
-            <p className="text-xs font-bold uppercase tracking-widest text-gray-400 mb-1">{playlist.isPublic ? 'Playlist Pública' : 'Playlist Privada'}</p>
+            <p className="text-xs font-bold uppercase tracking-widest text-gray-400 mb-1">Playlist Privada</p>
             <h1 className="text-3xl font-black mb-2 leading-tight">{playlist.name}</h1>
             <div className="flex items-center justify-between gap-2 text-sm text-gray-400">
               <span>{playlist.tracks.length} canciones</span>

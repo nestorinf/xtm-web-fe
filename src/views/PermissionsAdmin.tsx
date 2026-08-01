@@ -113,6 +113,7 @@ const PERMISSION_CATEGORY: Record<string, string> = {
   gen_billing_rate_list: 'Administración',
   gen_billing_rate_create: 'Administración',
   gen_billing_rate_edit: 'Administración',
+  gen_billing_rate_automatic: 'Administración',
 }
 
 const categoryOf = (name: string) => PERMISSION_CATEGORY[name] ?? 'Otros'
@@ -314,6 +315,42 @@ function TabPermisos() {
 
 // ─── Tab: Por Rol ────────────────────────────────────────────────────────────
 
+// Botón de un permiso individual dentro de un rol expandido. Extraído del
+// .map anidado (rol → categoría → permiso) de TabPorRol para acotar su
+// complejidad; el JSX y el criterio de estilos son idénticos al original.
+function PermissionButton({
+  role,
+  perm,
+  isAssigned,
+  isBusy,
+  onToggle,
+}: {
+  role: Role
+  perm: Permission
+  isAssigned: boolean
+  isBusy: boolean
+  onToggle: (roleCode: string, roleId: number, permId: number, isAssigned: boolean) => void
+}) {
+  return (
+    <button
+      onClick={() => onToggle(role.code, role.id, perm.id, isAssigned)}
+      disabled={isBusy}
+      className={`w-full flex items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-all ${isAssigned
+          ? 'bg-xtreme-green/15 border border-xtreme-green/40'
+          : 'bg-white/5 border border-white/10'
+        } ${isBusy ? 'opacity-50' : ''}`}
+    >
+      <Icon
+        name={isBusy ? 'autorenew' : isAssigned ? 'check_circle' : 'radio_button_unchecked'}
+        className={`text-lg shrink-0 ${isBusy ? 'animate-spin' : isAssigned ? 'text-xtreme-green' : 'text-gray-500'}`}
+      />
+      <span className={`text-sm ${isAssigned ? 'theme-text-primary font-semibold' : 'theme-text-muted'}`}>
+        {perm.description || perm.name}
+      </span>
+    </button>
+  )
+}
+
 function TabPorRol() {
   const [roles, setRoles] = useState<Role[]>([])
   const [permissions, setPermissions] = useState<Permission[]>([])
@@ -380,6 +417,32 @@ function TabPorRol() {
 
   if (loading) return <p className="text-sm text-gray-500 text-center py-6">Cargando…</p>
 
+  // Categorías/permisos de un rol expandido. Extraído del .map anidado (rol →
+  // categoría → permiso) para acotar su complejidad; el JSX es idéntico al
+  // original.
+  const renderRolePermissionCategories = (role: Role) => (
+    <div className="space-y-3 pt-1">
+      {groupByCategory(permissions).map(({ category, items }) => (
+        <div key={category} className="space-y-1.5">
+          <p className="text-xs font-bold text-gray-500 uppercase tracking-wide px-1">{category}</p>
+          {items.map((perm) => {
+            const key = `${role.id}:${perm.id}`
+            return (
+              <PermissionButton
+                key={perm.id}
+                role={role}
+                perm={perm}
+                isAssigned={assigned.has(key)}
+                isBusy={busy === key}
+                onToggle={toggle}
+              />
+            )
+          })}
+        </div>
+      ))}
+    </div>
+  )
+
   return (
     <div className="space-y-4">
       {roles.map((role) => {
@@ -398,39 +461,7 @@ function TabPorRol() {
               </p>
               <Icon name={isExpanded ? 'expand_less' : 'expand_more'} className="text-xl text-gray-400 shrink-0" />
             </button>
-            {isExpanded && (
-              <div className="space-y-3 pt-1">
-                {groupByCategory(permissions).map(({ category, items }) => (
-                  <div key={category} className="space-y-1.5">
-                    <p className="text-xs font-bold text-gray-500 uppercase tracking-wide px-1">{category}</p>
-                    {items.map((perm) => {
-                      const key = `${role.id}:${perm.id}`
-                      const isAssigned = assigned.has(key)
-                      const isBusy = busy === key
-                      return (
-                        <button
-                          key={perm.id}
-                          onClick={() => void toggle(role.code, role.id, perm.id, isAssigned)}
-                          disabled={isBusy}
-                          className={`w-full flex items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-all ${isAssigned
-                              ? 'bg-xtreme-green/15 border border-xtreme-green/40'
-                              : 'bg-white/5 border border-white/10'
-                            } ${isBusy ? 'opacity-50' : ''}`}
-                        >
-                          <Icon
-                            name={isBusy ? 'autorenew' : isAssigned ? 'check_circle' : 'radio_button_unchecked'}
-                            className={`text-lg shrink-0 ${isBusy ? 'animate-spin' : isAssigned ? 'text-xtreme-green' : 'text-gray-500'}`}
-                          />
-                          <span className={`text-sm ${isAssigned ? 'theme-text-primary font-semibold' : 'theme-text-muted'}`}>
-                            {perm.description || perm.name}
-                          </span>
-                        </button>
-                      )
-                    })}
-                  </div>
-                ))}
-              </div>
-            )}
+            {isExpanded && renderRolePermissionCategories(role)}
           </div>
         )
       })}
@@ -448,6 +479,71 @@ function TabPorRol() {
 
 const initialOf = (name: string) => (name.trim()[0] || '?').toUpperCase()
 const hueOf = (name: string) => (name.charCodeAt(0) * 47) % 360
+
+// Funciones de módulo: mismas reglas de badge/ícono que tenía inline
+// UserPermissionButton, separadas para que Sonar puntúe su complejidad
+// aparte (mismo criterio usado en el resto de la limpieza de Sonar).
+const permissionBadge = (override: UserPermissionOverride | undefined, comesFromRole: boolean): string | null => {
+  if (override) return override.type === 'DENY' ? 'Excluido' : 'Agregado'
+  if (comesFromRole) return 'Por rol'
+  return null
+}
+
+const permissionBadgeClassName = (override: UserPermissionOverride | undefined) => {
+  if (override?.type === 'DENY') return 'bg-red-500/15 text-red-300'
+  if (override?.type === 'GRANT') return 'bg-xtreme-green/15 text-xtreme-green'
+  return 'bg-white/10 text-gray-400'
+}
+
+const permissionIconName = (isBusy: boolean, effectiveChecked: boolean) =>
+  isBusy ? 'autorenew' : effectiveChecked ? 'check_circle' : 'radio_button_unchecked'
+
+const permissionIconTint = (isBusy: boolean, effectiveChecked: boolean) => {
+  if (isBusy) return ''
+  if (effectiveChecked) return 'text-xtreme-green'
+  return 'text-gray-500'
+}
+
+// Botón de un permiso individual para un usuario (con override GRANT/DENY).
+// Extraído del .map anidado (categoría → permiso) de TabPorUsuario para
+// acotar su complejidad; el JSX y las reglas de badge son idénticas.
+function UserPermissionButton({
+  perm,
+  override,
+  comesFromRole,
+  isBusy,
+  onToggle,
+}: {
+  perm: Permission
+  override: UserPermissionOverride | undefined
+  comesFromRole: boolean
+  isBusy: boolean
+  onToggle: (permId: number) => void
+}) {
+  const effectiveChecked = override ? override.type === 'GRANT' : comesFromRole
+  const badge = permissionBadge(override, comesFromRole)
+  const badgeClassName = permissionBadgeClassName(override)
+
+  const buttonClassName = `w-full flex items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-all ${effectiveChecked
+      ? 'bg-xtreme-green/15 border border-xtreme-green/40'
+      : 'bg-white/5 border border-white/10'
+    } ${isBusy ? 'opacity-50' : ''}`
+  const iconName = permissionIconName(isBusy, effectiveChecked)
+  const iconClassName = `text-lg shrink-0 ${isBusy ? 'animate-spin' : permissionIconTint(isBusy, effectiveChecked)}`
+  const labelClassName = `flex-1 min-w-0 text-sm ${effectiveChecked ? 'theme-text-primary font-semibold' : 'theme-text-muted'}`
+
+  return (
+    <button onClick={() => onToggle(perm.id)} disabled={isBusy} className={buttonClassName}>
+      <Icon name={iconName} className={iconClassName} />
+      <span className={labelClassName}>{perm.description || perm.name}</span>
+      {badge && (
+        <span className={`shrink-0 text-[10px] font-bold px-1.5 py-0.5 rounded-full ${badgeClassName}`}>
+          {badge}
+        </span>
+      )}
+    </button>
+  )
+}
 
 function TabPorUsuario() {
   const [djUsers, setDjUsers] = useState<UserSummary[]>([])
@@ -537,6 +633,35 @@ function TabPorUsuario() {
     }
   }
 
+  // Categorías/permisos con override del usuario seleccionado. Extraído del
+  // .map anidado (usuario → categoría → permiso) para acotar su complejidad;
+  // el JSX es idéntico al original.
+  const renderUserPermissionCategories = () => {
+    // Map en vez de buscar con .find() dentro del .map anidado: mismo resultado,
+    // un nivel menos de función anidada (S2004 marcaba >4 niveles) y evita el
+    // recorrido O(n) de overrides por cada permiso listado.
+    const overrideByPermId = new Map(overrides.map((o) => [o.permissionId, o]))
+    return (
+      <div className="space-y-3">
+        {groupByCategory(allPermissions).map(({ category, items }) => (
+          <div key={category} className="space-y-1.5">
+            <p className="text-xs font-bold text-gray-500 uppercase tracking-wide px-1">{category}</p>
+            {items.map((perm) => (
+              <UserPermissionButton
+                key={perm.id}
+                perm={perm}
+                override={overrideByPermId.get(perm.id)}
+                comesFromRole={rolePermissionIds.includes(perm.id)}
+                isBusy={busy === perm.id}
+                onToggle={toggleOverride}
+              />
+            ))}
+          </div>
+        ))}
+      </div>
+    )
+  }
+
   return (
     <div className="space-y-4">
       {/* Lista de DJs */}
@@ -580,56 +705,7 @@ function TabPorUsuario() {
                     {loadingUser ? (
                       <p className="text-sm text-gray-500 text-center py-4">Cargando…</p>
                     ) : (
-                      <>
-
-                        <div className="space-y-3">
-                          {groupByCategory(allPermissions).map(({ category, items }) => (
-                            <div key={category} className="space-y-1.5">
-                              <p className="text-xs font-bold text-gray-500 uppercase tracking-wide px-1">{category}</p>
-                              {items.map((perm) => {
-                                const override = overrides.find((o) => o.permissionId === perm.id)
-                                const comesFromRole = rolePermissionIds.includes(perm.id)
-                                const effectiveChecked = override ? override.type === 'GRANT' : comesFromRole
-                                const isBusy = busy === perm.id
-                                const badge = override
-                                  ? (override.type === 'DENY' ? 'Excluido' : 'Agregado')
-                                  : (comesFromRole ? 'Por rol' : null)
-                                return (
-                                  <button
-                                    key={perm.id}
-                                    onClick={() => void toggleOverride(perm.id)}
-                                    disabled={isBusy}
-                                    className={`w-full flex items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-all ${effectiveChecked
-                                        ? 'bg-xtreme-green/15 border border-xtreme-green/40'
-                                        : 'bg-white/5 border border-white/10'
-                                      } ${isBusy ? 'opacity-50' : ''}`}
-                                  >
-                                    <Icon
-                                      name={isBusy ? 'autorenew' : effectiveChecked ? 'check_circle' : 'radio_button_unchecked'}
-                                      className={`text-lg shrink-0 ${isBusy ? 'animate-spin' : effectiveChecked ? 'text-xtreme-green' : 'text-gray-500'}`}
-                                    />
-                                    <span className={`flex-1 min-w-0 text-sm ${effectiveChecked ? 'theme-text-primary font-semibold' : 'theme-text-muted'}`}>
-                                      {perm.description || perm.name}
-                                    </span>
-                                    {badge && (
-                                      <span
-                                        className={`shrink-0 text-[10px] font-bold px-1.5 py-0.5 rounded-full ${override?.type === 'DENY'
-                                            ? 'bg-red-500/15 text-red-300'
-                                            : override?.type === 'GRANT'
-                                              ? 'bg-xtreme-green/15 text-xtreme-green'
-                                              : 'bg-white/10 text-gray-400'
-                                          }`}
-                                      >
-                                        {badge}
-                                      </span>
-                                    )}
-                                  </button>
-                                )
-                              })}
-                            </div>
-                          ))}
-                        </div>
-                      </>
+                      renderUserPermissionCategories()
                     )}
                   </div>
                 )}

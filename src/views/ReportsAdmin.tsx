@@ -1,11 +1,10 @@
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import DatePicker from 'react-datepicker'
+import WheelDatePicker from '../components/WheelDatePicker'
 import { useAuthStore } from '../stores/authStore'
 import { useLibraryStore } from '../stores/libraryStore'
 import { getApiUrl } from '../config'
 import { parseDateInputValue, formatDateInputValue } from '../utils/promotionHelpers'
-import 'react-datepicker/dist/react-datepicker.css'
 
 const Icon = ({ name, className = '' }: { name: string; className?: string }) => (
   <span className={`material-icons ${className}`}>{name}</span>
@@ -47,6 +46,9 @@ export default function ReportsAdmin() {
   // promociones — sin seleccionar nada, el reporte sigue trayendo todos.
   const [membershipUserId, setMembershipUserId] = useState('')
   const [promotionDjUserId, setPromotionDjUserId] = useState('')
+  // Sobre qué fecha se aplica el rango en el reporte de promociones: el mismo rango da
+  // resultados distintos según la base, así que se elige explícitamente.
+  const [promotionDateField, setPromotionDateField] = useState<'release' | 'payment'>('release')
   const [membershipUsers, setMembershipUsers] = useState<ReportUserOption[]>([])
   const [exporting, setExporting] = useState<{ key: ReportKey; format: ReportFormat } | null>(null)
   const [error, setError] = useState('')
@@ -81,6 +83,7 @@ export default function ReportsAdmin() {
       if (range.to) params.set('dateTo', range.to)
       if (report.key === 'memberships' && membershipUserId) params.set('userId', membershipUserId)
       if (report.key === 'promotions' && promotionDjUserId) params.set('djUserId', promotionDjUserId)
+      if (report.key === 'promotions') params.set('dateField', promotionDateField)
       const query = params.toString()
       const res = await fetch(getApiUrl(`${report.endpointBase}.${format}${query ? `?${query}` : ''}`), {
         headers: getHeaders(),
@@ -136,32 +139,24 @@ export default function ReportsAdmin() {
               <div className="grid grid-cols-2 gap-2">
                 <div className="min-w-0">
                   <label className="text-[11px] theme-text-secondary font-semibold uppercase tracking-wider">Desde</label>
-                  <DatePicker
-                    selected={parseDateInputValue(range.from)}
-                    onChange={(date) => setRange(report.key, 'from', formatDateInputValue(date as Date | null))}
-                    maxDate={parseDateInputValue(range.to) || undefined}
-                    dateFormat="dd/MM/yyyy"
-                    placeholderText="Desde"
-                    calendarClassName="xtm-datepicker theme-surface border border-white/10"
-                    popperClassName="z-[290]"
-                    autoComplete="off"
-                    wrapperClassName="w-full min-w-0"
-                    className="w-full min-w-0 mt-1 theme-soft border border-white/10 rounded-lg px-2 py-2 text-sm"
+                  <WheelDatePicker
+                    value={parseDateInputValue(range.from)}
+                    onChange={(date) => setRange(report.key, 'from', formatDateInputValue(date))}
+                    maxDate={parseDateInputValue(range.to)}
+                    placeholder="Desde"
+                    clearable
+                    className="mt-1 theme-soft border border-white/10 rounded-lg px-2 py-2 text-sm"
                   />
                 </div>
                 <div className="min-w-0">
                   <label className="text-[11px] theme-text-secondary font-semibold uppercase tracking-wider">Hasta</label>
-                  <DatePicker
-                    selected={parseDateInputValue(range.to)}
-                    onChange={(date) => setRange(report.key, 'to', formatDateInputValue(date as Date | null))}
-                    minDate={parseDateInputValue(range.from) || undefined}
-                    dateFormat="dd/MM/yyyy"
-                    placeholderText="Hasta"
-                    calendarClassName="xtm-datepicker theme-surface border border-white/10"
-                    popperClassName="z-[290]"
-                    autoComplete="off"
-                    wrapperClassName="w-full min-w-0"
-                    className="w-full min-w-0 mt-1 theme-soft border border-white/10 rounded-lg px-2 py-2 text-sm"
+                  <WheelDatePicker
+                    value={parseDateInputValue(range.to)}
+                    onChange={(date) => setRange(report.key, 'to', formatDateInputValue(date))}
+                    minDate={parseDateInputValue(range.from)}
+                    placeholder="Hasta"
+                    clearable
+                    className="mt-1 theme-soft border border-white/10 rounded-lg px-2 py-2 text-sm"
                   />
                 </div>
               </div>
@@ -183,6 +178,37 @@ export default function ReportsAdmin() {
                       </option>
                     ))}
                   </select>
+                </div>
+              )}
+
+              {report.key === 'promotions' && (
+                <div className="min-w-0">
+                  <label className="text-[11px] theme-text-secondary font-semibold uppercase tracking-wider">
+                    El rango aplica a
+                  </label>
+                  <div className="mt-1 flex gap-2">
+                    {([
+                      { key: 'release' as const, label: 'Fecha de lanzamiento' },
+                      { key: 'payment' as const, label: 'Fecha de pago' },
+                    ]).map((opt) => (
+                      <button
+                        key={opt.key}
+                        onClick={() => setPromotionDateField(opt.key)}
+                        className={`flex-1 py-2 rounded-lg text-xs font-bold border ${
+                          promotionDateField === opt.key
+                            ? 'bg-xtreme-green text-black border-transparent'
+                            : 'theme-soft border-white/10 theme-text-secondary'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                  <p className="text-[10px] theme-text-muted mt-1">
+                    {promotionDateField === 'release'
+                      ? 'Promociones lanzadas dentro del rango.'
+                      : 'Promociones con pagos registrados dentro del rango.'}
+                  </p>
                 </div>
               )}
 

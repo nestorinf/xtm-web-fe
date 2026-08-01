@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useLibraryStore, type MembershipPaymentRequestItem } from '../stores/libraryStore'
 import { useAuthStore } from '../stores/authStore'
@@ -10,7 +10,7 @@ const Icon = ({ name, className = '' }: { name: string; className?: string }) =>
   <span className={`material-icons ${className}`}>{name}</span>
 )
 
-type StatusFilter = 'ALL' | 'PENDING' | 'APPROVED' | 'REJECTED'
+type StatusFilter = 'ALL' | 'PENDING' | 'APPROVED' | 'REJECTED' | 'DUPLICATE'
 
 export default function MembershipReview() {
   const navigate = useNavigate()
@@ -27,14 +27,41 @@ export default function MembershipReview() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [reviewingId, setReviewingId] = useState('')
-  const [showManualForm, setShowManualForm] = useState(false)
+  // Llegar con ?userId= significa que vienen de "Activar con pago" en la lista de
+  // usuarios, así que el formulario se abre solo con ese usuario ya seleccionado en
+  // vez de obligar a pulsar el "+" y buscarlo de nuevo.
+  const [showManualForm, setShowManualForm] = useState(() => !!searchParams.get('userId'))
   const [manualUsers, setManualUsers] = useState<MembershipUserOption[]>([])
   const [toast, setToast] = useState('')
+  // Filtro por usuario, en cliente: la cola ya viene cargada por estado, así que buscar
+  // acá evita un round-trip por cada tecla.
+  const [userQuery, setUserQuery] = useState('')
 
   const showToast = (msg: string) => {
     setToast(msg)
     setTimeout(() => setToast(''), 2500)
   }
+
+  // Los usuarios del registro manual traen su vencimiento y su estado de membresía, y el
+  // formulario los usa para decidir si es primer pago y para proyectar las fechas del
+  // diálogo. Por eso hay que RECARGARLOS después de registrar un pago: con la lista vieja,
+  // volver a buscar al mismo usuario mostraría la fecha anterior y, peor, un segundo pago
+  // se calcularía sobre un vencimiento que ya cambió.
+  //
+  // Declarado antes de los efectos que lo referencian: en las deps de un useEffect se
+  // evalúa en tiempo de render, así que declararlo después rompía la pantalla completa.
+  const loadManualUsers = useCallback(async () => {
+    try {
+      const res = await fetch(getApiUrl('/auth/admin/users'), { headers: getHeaders() })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) return
+      const list = (data.data || []) as Array<{ id: string; name: string; lastName: string; email: string; cedula?: string; role: string | null; membershipCurrentDueDate?: string | null; membershipStatus?: 'none' | 'solvent' | 'grace' | 'expired' }>
+      // ADMINISTRADOR ahora paga membresía: solo se excluye ROOT del registro manual.
+      setManualUsers(list.filter((u) => u.role !== 'ROOT'))
+    } catch {
+      // no bloquea la revisión si falla la carga de usuarios para el registro manual
+    }
+  }, [getHeaders])
 
   const load = async (status: StatusFilter) => {
     setLoading(true)
@@ -48,33 +75,46 @@ export default function MembershipReview() {
     }
   }
 
+  const didMountRef = useRef(false)
   useEffect(() => {
     void load(statusFilter)
     // Cambiar de tab cierra el registro manual si estaba abierto — el unmount
-    // del formulario ya limpia sus valores internos.
+    // del formulario ya limpia sus valores internos. Se omite en el montaje: este
+    // efecto también corre entonces, y cerraría el formulario que ?userId= acaba
+    // de abrir.
+    if (!didMountRef.current) {
+      didMountRef.current = true
+      return
+    }
     setShowManualForm(false)
   }, [statusFilter])
 
+  // Reactividad: un pago nuevo por validar llega como notificación por socket, y la cola
+  // debe reflejarlo sin que el admin recargue. Se recarga con el filtro del tab activo
+  // (statusFilter está en las deps, así que el listener siempre usa el vigente) y sin
+  // tocar `loading`, para no parpadear la lista que el admin está leyendo.
   useEffect(() => {
-    void (async () => {
-      try {
-        const res = await fetch(getApiUrl('/auth/admin/users'), { headers: getHeaders() })
-        const data = await res.json().catch(() => ({}))
-        if (!res.ok) return
-        const list = (data.data || []) as Array<{ id: string; name: string; lastName: string; email: string; cedula?: string; role: string | null; membershipCurrentDueDate?: string | null; membershipStatus?: 'none' | 'solvent' | 'grace' | 'expired' }>
-        // ADMINISTRADOR ahora paga membresía: solo se excluye ROOT del registro manual.
-        setManualUsers(list.filter((u) => u.role !== 'ROOT'))
-      } catch {
-        // no bloquea la revisión si falla la carga de usuarios para el registro manual
-      }
-    })()
-  }, [])
+    const onMembershipChange = () => {
+      fetchAllMembershipPaymentRequests(statusFilter === 'ALL' ? undefined : statusFilter).catch(() => null)
+      // También los usuarios: si otro admin validó un pago, su vencimiento cambió.
+      void loadManualUsers()
+    }
+    window.addEventListener('xtm:membership:refresh', onMembershipChange)
+    return () => window.removeEventListener('xtm:membership:refresh', onMembershipChange)
+  }, [statusFilter, fetchAllMembershipPaymentRequests, loadManualUsers])
+
+  useEffect(() => {
+    void loadManualUsers()
+  }, [loadManualUsers])
 
   const handleReview = async (requestId: string, action: 'APPROVE' | 'REJECT') => {
     setReviewingId(requestId)
     try {
-      await reviewMembershipPaymentRequest(requestId, action)
+      await reviewMembershipPaymentRequest(requestId, action, statusFilter === 'ALL' ? undefined : statusFilter)
       showToast(action === 'APPROVE' ? 'Pago validado' : 'Pago rechazado')
+      // Aprobar también mueve el vencimiento del usuario, así que la lista del registro
+      // manual queda vieja igual que al registrar un pago.
+      void loadManualUsers()
     } catch (e: any) {
       setError(e?.message || 'No se pudo procesar la solicitud')
     } finally {
@@ -82,17 +122,36 @@ export default function MembershipReview() {
     }
   }
 
+  // Se busca por nombre, apellido, correo, usuario y referencia del pago: el admin
+  // muchas veces llega con la referencia del comprobante en la mano, no con el nombre.
+  const visibleRequests = (() => {
+    const q = userQuery.trim().toLowerCase()
+    if (!q) return allMembershipPaymentRequests
+    return allMembershipPaymentRequests.filter((r) => {
+      const u = r.user
+      return (
+        `${u?.name || ''} ${u?.lastName || ''}`.toLowerCase().includes(q) ||
+        (u?.email || '').toLowerCase().includes(q) ||
+        (u?.username || '').toLowerCase().includes(q) ||
+        (r.referenceNo || '').toLowerCase().includes(q)
+      )
+    })
+  })()
+
   const statusMeta = (status: MembershipPaymentRequestItem['status']) =>
     status === 'APPROVED'
       ? { label: 'Pago validado', cls: 'text-emerald-300 bg-emerald-500/15 border-emerald-400/25' }
       : status === 'REJECTED'
         ? { label: 'Rechazado', cls: 'text-red-300 bg-red-500/15 border-red-400/25' }
-        : { label: 'Validación de pago', cls: 'text-amber-300 bg-amber-500/15 border-amber-400/25' }
+        : status === 'DUPLICATE'
+          ? { label: 'Duplicado', cls: 'text-orange-300 bg-orange-500/15 border-orange-400/25' }
+          : { label: 'Validación de pago', cls: 'text-amber-300 bg-amber-500/15 border-amber-400/25' }
 
   const filters: { key: StatusFilter; label: string }[] = [
     { key: 'PENDING', label: 'Pendientes' },
     { key: 'APPROVED', label: 'Validados' },
     { key: 'REJECTED', label: 'Rechazados' },
+    { key: 'DUPLICATE', label: 'Duplicados' },
     { key: 'ALL', label: 'Todos' },
   ]
 
@@ -131,6 +190,24 @@ export default function MembershipReview() {
             </button>
           ))}
         </div>
+        <div className="relative mt-2">
+          <Icon name="search" className="absolute left-3 top-1/2 -translate-y-1/2 text-[18px] theme-text-muted pointer-events-none" />
+          <input
+            value={userQuery}
+            onChange={(e) => setUserQuery(e.target.value)}
+            placeholder="Buscar por usuario, correo o referencia..."
+            className="w-full theme-soft border border-white/10 rounded-xl pl-10 pr-9 py-2 text-sm"
+          />
+          {userQuery && (
+            <button
+              onClick={() => setUserQuery('')}
+              className="absolute right-2 top-1/2 -translate-y-1/2 w-7 h-7 rounded-full flex items-center justify-center theme-text-secondary"
+              aria-label="Limpiar búsqueda"
+            >
+              <Icon name="close" className="text-[16px]" />
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="px-4 mt-4 space-y-4">
@@ -144,6 +221,9 @@ export default function MembershipReview() {
                 showToast('Pago registrado')
                 setShowManualForm(false)
                 void load(statusFilter)
+                // Recarga los usuarios para que su vencimiento recién guardado esté al día
+                // si el admin vuelve a buscarlos.
+                void loadManualUsers()
               }}
             />
           </div>
@@ -160,9 +240,16 @@ export default function MembershipReview() {
         {!loading && allMembershipPaymentRequests.length === 0 && (
           <p className="text-sm theme-text-secondary text-center py-6">No hay solicitudes en este estado.</p>
         )}
+        {/* Se distingue "no hay nada en este estado" de "la búsqueda no encontró nada":
+            con un solo mensaje el admin no sabe si limpiar el filtro o cambiar de tab. */}
+        {!loading && allMembershipPaymentRequests.length > 0 && visibleRequests.length === 0 && (
+          <p className="text-sm theme-text-secondary text-center py-6">
+            Ninguna solicitud coincide con «{userQuery.trim()}».
+          </p>
+        )}
 
         <div className="space-y-2">
-          {allMembershipPaymentRequests.map((request) => {
+          {visibleRequests.map((request) => {
             const meta = statusMeta(request.status)
             return (
               <div key={request.id} className="theme-surface rounded-2xl p-3 border border-white/10">

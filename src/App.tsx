@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type TouchEvent } from 'react'
+import Backdrop from './components/Backdrop'
 import { Routes, Route, Link, useLocation, Navigate, useNavigate, useSearchParams } from 'react-router-dom'
 import { usePlayerStore } from './stores/playerStore'
 import { useLibraryStore } from './stores/libraryStore'
@@ -6,12 +7,10 @@ import { getSessionIdFromToken, getTokenExpiresAtMs, useAuthStore } from './stor
 import type { AuthSessionDevice, MenuItem } from './stores/authStore'
 import { cacheTracksInBackground } from './audioCache'
 import { cacheTrackComments, getCachedTrackComments } from './offlineStorage'
-import { formatDateDisplay } from './utils/promotionHelpers'
 import { useLocalStore } from './stores/localStore'
 import Home from './views/Home'
 import Search from './views/Search'
 import Library from './views/Library'
-import Mixer from './views/Mixer'
 import AdminUsers from './views/AdminUsers'
 import DjPromotions from './views/DjPromotions'
 import DjsList from './views/DjsList'
@@ -22,6 +21,7 @@ import Profile from './views/Profile'
 import AppVersions from './views/AppVersions'
 import PermissionsAdmin from './views/PermissionsAdmin'
 import BillingRatesAdmin from './views/BillingRatesAdmin'
+import BillingRateSyncAdmin from './views/BillingRateSyncAdmin'
 import BankAccountsAdmin from './views/BankAccountsAdmin'
 import CurrenciesAdmin from './views/CurrenciesAdmin'
 import BanksAdmin from './views/BanksAdmin'
@@ -34,6 +34,7 @@ import MembershipPaymentTypesAdmin from './views/MembershipPaymentTypesAdmin'
 import MembershipReview from './views/MembershipReview'
 import MembershipHistory from './views/MembershipHistory'
 import PlayerDiagnostics from './views/PlayerDiagnostics'
+import { isPlayerDiagEnabled } from './playerDiagnostics'
 import CustomLibraryAdmin from './views/CustomLibraryAdmin'
 import CreateUserAdmin from './views/CreateUserAdmin'
 import ChangePasswordSelf from './views/ChangePasswordSelf'
@@ -43,7 +44,8 @@ import Terms from './views/Terms'
 import ChangePassword from './views/ChangePassword'
 import ForgotPassword from './views/ForgotPassword'
 import ResetPassword from './views/ResetPassword'
-import TopPromptStack, { topPromptStackOffsetClass, type TopPromptItem } from './components/TopPromptStack'
+import TopPromptStack, { type TopPromptItem } from './components/TopPromptStack'
+import { topPromptStackOffsetClass } from './utils/topPromptLayout'
 import Avatar from './components/Avatar'
 import { getApiUrl } from './config'
 import { notificationSocket } from './services/notificationSocket'
@@ -52,6 +54,32 @@ const Icon = ({ name, className = '', style }: { name: string; className?: strin
   <span className={`material-icons ${className}`} style={style}>{name}</span>
 )
 const SETTINGS_NAV_KEY = '__settings__'
+
+// Confirma que la sesión está realmente muerta antes de mostrar el modal de
+// sesión expirada: un 401 transitorio (radio despertando en background, red
+// inestable, rotación de token en curso) NUNCA debe desloguear. Reintenta el
+// refresh contra la cookie deslizante de 30 días con un delay, y solo si
+// ambos intentos fallan (confirmado) llama a onConfirmedExpired. Extraída del
+// IIFE anidado dentro de onAuthExpired para acotar su complejidad; la
+// secuencia de reintento es idéntica a la original.
+const confirmSessionExpiredWithRetry = async (onConfirmedExpired: () => void) => {
+  const refresh = () => useAuthStore.getState().refreshSession().catch(() => true)
+  // refreshSession returns false ONLY on a confirmed 401 (network errors and
+  // 5xx return true), which is exactly the "really revoked" signal we need.
+  if (await refresh()) return
+  await new Promise((resolve) => setTimeout(resolve, 2000))
+  if (await refresh()) return
+  if (!useAuthStore.getState().isAuthenticated) return
+  onConfirmedExpired()
+}
+const NAV_ICON_BY_PATH: Record<string, string> = {
+  '/': 'home',
+  '/search': 'search',
+}
+const NAV_LABEL_BY_PATH: Record<string, string> = {
+  '/': 'Inicio',
+  '/search': 'Buscar',
+}
 const resolveAvatarUrl = (value: unknown) => {
   const raw = String(value || '').trim()
   if (!raw) return ''
@@ -91,7 +119,7 @@ const readAuthRefreshIntervalMs = () => {
 const AUTH_REFRESH_INTERVAL_MS = readAuthRefreshIntervalMs()
 const AUTH_REFRESH_BEFORE_EXPIRY_MS = 5 * 60 * 1000
 const formatTime = (s: number) => {
-  if (!s || isNaN(s)) return '0:00'
+  if (!s || Number.isNaN(s)) return '0:00'
   const m = Math.floor(s / 60)
   const sec = Math.floor(s % 60)
   return `${m}:${sec < 10 ? '0' : ''}${sec}`
@@ -100,7 +128,7 @@ const formatTime = (s: number) => {
 const parseDurationToSec = (raw?: string | null) => {
   const value = String(raw || '').trim()
   if (!value) return 0
-  const parts = value.split(':').map((part) => Number(part))
+  const parts = value.split(':').map(Number)
   if (parts.some((part) => Number.isNaN(part))) return 0
   if (parts.length === 3) return Math.max(0, parts[0] * 3600 + parts[1] * 60 + parts[2])
   if (parts.length === 2) return Math.max(0, parts[0] * 60 + parts[1])
@@ -151,10 +179,24 @@ type TrackUserComment = {
   updatedAt?: string
 }
 
-function RequireAuth({ children }: { children: React.ReactNode }) {
+function RequireAuth({ children }: Readonly<{ children: React.ReactNode }>) {
   const isAuthenticated = useAuthStore(s => s.isAuthenticated)
   if (!isAuthenticated) return <Navigate to="/login" replace />
   return <>{children}</>
+}
+
+// Funciones de módulo (no closures del componente) para que su complejidad no
+// se sume a la de App — mismo criterio del resto de la limpieza de Sonar.
+const resolveActiveNavPath = (fromSection: string | undefined, pathname: string): string => {
+  if (fromSection) return `/${fromSection}`
+  if (pathname.startsWith('/dj') && !pathname.startsWith('/dj/promotions')) return '/djs'
+  return pathname
+}
+
+const resolveHomeFallbackPath = (canViewSearch: boolean, canViewLibrary: boolean): string => {
+  if (canViewSearch) return '/search'
+  if (canViewLibrary) return '/library'
+  return '/profile'
 }
 
 export default function App() {
@@ -186,8 +228,6 @@ export default function App() {
   // acceso a rutas/acciones se decide con hasPermission(...), no con estos.
   const isRoot = String(authUser?.role || '') === 'ROOT'
   const isDj = authUser?.role === 'DJ'
-  const isInstructor = authUser?.role === 'INSTRUCTOR'
-  const canUseDjMix = hasPermission('gen_mixer_access')
   const canViewDjsDirectory = hasPermission('gen_djs_directory_view')
   const canViewHome = hasPermission('gen_home_view')
   const canViewSearch = hasPermission('gen_search')
@@ -197,7 +237,6 @@ export default function App() {
   const canChangeTheme = hasPermission('user_change_theme')
   const canEditProfile = hasPermission('user_edit_profile')
   const canLikeTrack = hasPermission('gen_track_like')
-  const canShare = hasPermission('gen_playlist_share')
   const canViewPeople = hasPermission('gen_people_view')
   const canViewPlaylistDetail = hasPermission('gen_playlist_detail_view')
   const fetchLibrary = useLibraryStore(s => s.fetchLibrary)
@@ -209,7 +248,6 @@ export default function App() {
   const respondShare = useLibraryStore(s => s.respondShare)
   const fetchSharedPlaylists = useLibraryStore(s => s.fetchSharedPlaylists)
   const getPromotionById = useLibraryStore(s => s.getPromotionById)
-  const fetchDjSharedPlaylists = useLibraryStore(s => s.fetchDjSharedPlaylists)
   const fetchCurrencies = useLibraryStore(s => s.fetchCurrencies)
   const clearLibrarySession = useLibraryStore(s => s.clearSessionData)
 
@@ -295,7 +333,7 @@ export default function App() {
     try {
       return new URL(mfaOtpAuth).searchParams.get('secret') || ''
     } catch {
-      const match = mfaOtpAuth.match(/[?&]secret=([^&]+)/i)
+      const match = /[?&]secret=([^&]+)/i.exec(mfaOtpAuth)
       return match ? decodeURIComponent(match[1]) : ''
     }
   }, [mfaOtpAuth])
@@ -361,7 +399,6 @@ export default function App() {
     const key = normalizeMenuTitle(title)
     if (key === 'INICIO') return '/'
     if (key === 'BUSCAR') return '/search'
-    if (key === 'DJ MIX' || key === 'MIXER') return '/mixer'
     if (key === 'BIBLIOTECA') return '/library'
     return null
   }
@@ -379,10 +416,8 @@ export default function App() {
         if (!to) return null
         return {
           to,
-          icon: String(item.icon || '').trim() || (
-            to === '/' ? 'home' : to === '/search' ? 'search' : to === '/mixer' ? 'graphic_eq' : 'library_music'
-          ),
-          label: String(item.title || '').trim() || (to === '/' ? 'Inicio' : to === '/search' ? 'Buscar' : to === '/mixer' ? 'DJ Mix' : 'Biblioteca'),
+          icon: String(item.icon || '').trim() || (NAV_ICON_BY_PATH[to] ?? 'library_music'),
+          label: String(item.title || '').trim() || (NAV_LABEL_BY_PATH[to] ?? 'Biblioteca'),
         }
       })
       .filter((item): item is { to: string; icon: string; label: string } => !!item)
@@ -391,7 +426,6 @@ export default function App() {
       '/': canViewHome,
       '/search': canViewSearch,
       '/library': canViewLibrary,
-      '/mixer': canUseDjMix,
     }
     const filteredByRole = dbEntries.filter((entry) => navPermissionMap[entry.to] ?? true)
     const merged = filteredByRole.length
@@ -521,26 +555,21 @@ export default function App() {
   const summarizeUserAgent = (value?: string | null) => {
     const ua = String(value || '').trim()
     if (!ua) return 'Dispositivo desconocido'
-    const browser = /CriOS|Chrome/i.test(ua)
-      ? 'Chrome'
-      : /Safari/i.test(ua)
-        ? 'Safari'
-        : /Firefox/i.test(ua)
-          ? 'Firefox'
-          : /Edg/i.test(ua)
-            ? 'Edge'
-            : 'Navegador'
-    const device = /iPhone/i.test(ua)
-      ? 'iPhone'
-      : /iPad/i.test(ua)
-        ? 'iPad'
-        : /Android/i.test(ua)
-          ? 'Android'
-          : /Macintosh|Mac OS/i.test(ua)
-            ? 'Mac'
-            : /Windows/i.test(ua)
-              ? 'Windows'
-              : 'Dispositivo'
+    const browserRules: [RegExp, string][] = [
+      [/CriOS|Chrome/i, 'Chrome'],
+      [/Safari/i, 'Safari'],
+      [/Firefox/i, 'Firefox'],
+      [/Edg/i, 'Edge'],
+    ]
+    const deviceRules: [RegExp, string][] = [
+      [/iPhone/i, 'iPhone'],
+      [/iPad/i, 'iPad'],
+      [/Android/i, 'Android'],
+      [/Macintosh|Mac OS/i, 'Mac'],
+      [/Windows/i, 'Windows'],
+    ]
+    const browser = browserRules.find(([re]) => re.test(ua))?.[1] || 'Navegador'
+    const device = deviceRules.find(([re]) => re.test(ua))?.[1] || 'Dispositivo'
     return `${browser} · ${device}`
   }
 
@@ -591,9 +620,6 @@ export default function App() {
       setRevokingSessionId(null)
     }
   }
-
-  const isTrackMatchId = (track: { id?: string; trackId?: string } | null | undefined, trackId: string) =>
-    !!track && (track.id === trackId || track.trackId === trackId)
 
   useEffect(() => {
     if (isAuthenticated) sessionExpiredLogoutRef.current = false
@@ -678,16 +704,7 @@ export default function App() {
         return
       }
 
-      void (async () => {
-        const refresh = () => useAuthStore.getState().refreshSession().catch(() => true)
-        // refreshSession returns false ONLY on a confirmed 401 (network errors and
-        // 5xx return true), which is exactly the "really revoked" signal we need.
-        if (await refresh()) return
-        await new Promise((resolve) => setTimeout(resolve, 2000))
-        if (await refresh()) return
-        if (!useAuthStore.getState().isAuthenticated) return
-        surfaceExpiredSession()
-      })()
+      void confirmSessionExpiredWithRetry(surfaceExpiredSession)
     }
     window.addEventListener('xtm:auth-expired', onAuthExpired)
     return () => window.removeEventListener('xtm:auth-expired', onAuthExpired)
@@ -897,8 +914,13 @@ export default function App() {
 
   useEffect(() => {
     // Keep auth screens with original look; apply custom themes only after login.
-    document.documentElement.setAttribute('data-theme', isAuthenticated ? theme : 'dark')
+    document.documentElement.dataset.theme = isAuthenticated ? theme : 'dark'
   }, [theme, isAuthenticated])
+
+  // Temas de fondo claro: el logo blanco del header se pierde sobre ellos, así
+  // que se cambia por la variante con el gradiente de marca. Igual que arriba,
+  // el tema solo aplica autenticado (fuera de eso el fondo siempre es oscuro).
+  const isLightTheme = isAuthenticated && (theme === 'light' || theme === 'pink-soft')
 
   useEffect(() => {
     // Only persist the theme while logged in, so it never lingers after logout.
@@ -1071,7 +1093,6 @@ export default function App() {
     currentTrack.channel === 'Render bucket'
   )
   const renderedClipDurationLabel = `Duración ${formatTime(duration || 0)}`
-  const hasMiniPlayer = !!currentTrack && !isExpanded
 
   // DJ "pistas" have no per-track thumbnail — fall back to the cover image loaded on
   // their carpeta (dj-sold for the DJ, dj-shared for the instructor). Used everywhere
@@ -1327,22 +1348,27 @@ export default function App() {
     const shareId = notification?.payload?.shareId
     const notificationId = String(notification?.id || '')
     if (!shareId) return
-    setNotifOpen(false)
-    dismissNotificationLocal(notificationId)
     setNotificationActionBusy(notificationId, true)
-    if (action === 'accept') showPlayerToast('Playlist compartida aceptada')
-    else showPlayerToast('Playlist compartida rechazada')
 
     void (async () => {
       try {
+        // La notificacion se descarta SOLO si el backend confirmo: si falla, sigue
+        // visible y se puede reintentar Aceptar.
         await respondShare(shareId, action)
         if (action === 'accept') {
           await fetchSharedPlaylists()
-          const shared = useLibraryStore.getState().sharedPlaylists.find((s) => s.id === shareId)
+          const shared = useLibraryStore
+            .getState()
+            .sharedPlaylists.find((s) => String(s.id) === String(shareId))
           if (shared) {
             void cacheTracksInBackground(shared.tracks, 40)
           }
         }
+        dismissNotificationLocal(notificationId)
+        setNotifOpen(false)
+        showPlayerToast(
+          action === 'accept' ? 'Playlist compartida aceptada' : 'Playlist compartida rechazada'
+        )
         await markNotificationRead(notificationId)
       } catch {
         showPlayerToast('No se pudo procesar la notificación')
@@ -1438,28 +1464,75 @@ export default function App() {
   }
 
 
-  const handleNotificationOpen = async (notification: any) => {
-    const notificationId = String(notification?.id || '')
+  // Una playlist compartida solo llega a "Compartidas" si el receptor la ACEPTA.
+  // Descartar la notificacion aqui dejaria el share en PENDING y sin forma de
+  // aceptarlo nunca: se mantiene viva hasta que se responda con Aceptar/Rechazar.
+  // El llamador SIEMPRE sale tras invocarla (maneja la notificación por completo).
+  const openSharedPlaylistNotification = (notificationId: string, payload: any) => {
+    const alreadyAccepted = useLibraryStore
+      .getState()
+      .sharedPlaylists.some((s) => String(s.id) === String(payload.shareId))
+    if (!alreadyAccepted) return
+
     dismissNotificationLocal(notificationId)
     void markNotificationRead(notificationId).catch(() => null)
+    navigate('/library', { state: { openSharedPlaylistId: String(payload.shareId) } })
+    setNotifOpen(false)
+  }
 
+  const openDjSoldNotification = (payload: any) => {
+    void useLibraryStore.getState().fetchDjSharedPlaylists().catch(() => null)
+    navigate('/library', {
+      state: {
+        openDjSharedId: payload.djSoldShareId ? String(payload.djSoldShareId) : undefined,
+        openDjPlaylistId: payload.djSoldPlaylistId ? String(payload.djSoldPlaylistId) : undefined,
+      },
+    })
+    setNotifOpen(false)
+  }
+
+  // Solicitud de pago nueva: le llega a admin/root y su razón de ser es ir a validarla,
+  // así que abre la cola de revisión (que arranca en el tab Pendientes). NO se pasa
+  // ?userId=, porque ese parámetro abre el formulario de registro manual — acá el admin
+  // viene a aprobar la solicitud que ya existe, no a crear un pago nuevo.
+  const openPaymentRequestNotification = () => {
+    if (hasPermission('gen_validate_payment_membership')) {
+      navigate('/admin/membership/requests')
+    }
+    setNotifOpen(false)
+  }
+
+  // "Se debe cargar la tasa del día": el tap lleva a Tasas de cambio, donde el banner
+  // muestra qué monedas faltan y permite activar la pendiente de un clic.
+  const openBillingRateMissingNotification = () => {
+    if (hasPermission('gen_billing_rate_list')) {
+      navigate('/admin/billing-rates')
+    }
+    setNotifOpen(false)
+  }
+
+  // Puramente informativo (título/mensaje ya explican el resultado) — solo
+  // refresca el usuario para traer subscriptionActive/vencimiento
+  // actualizados sin esperar al próximo refresh de sesión.
+  const openMembershipStatusNotification = async () => {
+    await useAuthStore.getState().refreshMe?.().catch(() => null)
+    setNotifOpen(false)
+  }
+
+  const handleNotificationOpen = async (notification: any) => {
+    const notificationId = String(notification?.id || '')
     const payload = notification?.payload || {}
+
     if (notification?.type === 'PLAYLIST_SHARED' && payload?.shareId) {
-      void fetchSharedPlaylists().catch(() => null)
-      navigate('/library', { state: { openSharedPlaylistId: String(payload.shareId) } })
-      setNotifOpen(false)
+      openSharedPlaylistNotification(notificationId, payload)
       return
     }
 
+    dismissNotificationLocal(notificationId)
+    void markNotificationRead(notificationId).catch(() => null)
+
     if (payload?.djSoldShareId || payload?.djSoldPlaylistId) {
-      void useLibraryStore.getState().fetchDjSharedPlaylists().catch(() => null)
-      navigate('/library', {
-        state: {
-          openDjSharedId: payload.djSoldShareId ? String(payload.djSoldShareId) : undefined,
-          openDjPlaylistId: payload.djSoldPlaylistId ? String(payload.djSoldPlaylistId) : undefined,
-        },
-      })
-      setNotifOpen(false)
+      openDjSoldNotification(payload)
       return
     }
 
@@ -1468,12 +1541,18 @@ export default function App() {
       return
     }
 
+    if (payload?.action === 'membership:payment-request') {
+      openPaymentRequestNotification()
+      return
+    }
+
+    if (payload?.action === 'billing-rate:missing') {
+      openBillingRateMissingNotification()
+      return
+    }
+
     if (payload?.action === 'membership:approved' || payload?.action === 'membership:rejected') {
-      // Puramente informativo (título/mensaje ya explican el resultado) —
-      // solo refresca el usuario para traer subscriptionActive/vencimiento
-      // actualizados sin esperar al próximo refresh de sesión.
-      await useAuthStore.getState().refreshMe?.().catch(() => null)
-      setNotifOpen(false)
+      await openMembershipStatusNotification()
       return
     }
 
@@ -1494,11 +1573,7 @@ export default function App() {
 
   const NAV = buildNavFromMenus(authMenus)
   const fromSection = (location.state as any)?.fromSection
-  const activeNavPath = fromSection
-    ? `/${fromSection}`
-    : (location.pathname.startsWith('/dj') && !location.pathname.startsWith('/dj/promotions'))
-      ? '/djs'
-      : location.pathname
+  const activeNavPath = resolveActiveNavPath(fromSection, location.pathname)
   const showMfaPrompt = Boolean(
     !isAuthPage &&
     isAuthenticated &&
@@ -1537,13 +1612,39 @@ export default function App() {
     )
   }
 
-  return (
-    <div className="h-[100dvh] theme-app-bg font-sans overflow-hidden flex flex-col">
-      {/* Global Header */}
-      {!isAuthPage && isAuthenticated && (
+  // Envuelve una ruta protegida: si el usuario debe cambiar la contraseña se le
+  // manda a /change-password; si no tiene permiso, a `fallback`; si todo ok,
+  // renderiza `element`. Evita ternarios anidados repetidos en cada <Route>.
+  const guard = (allowed: boolean, element: React.ReactNode, fallback = '/') => {
+    if (mustChangePassword) return <Navigate to="/change-password" replace />
+    if (!allowed) return <Navigate to={fallback} replace />
+    return element
+  }
+
+  // Mismo motivo que guard: evita repetir el ternario isAuthenticated ? ... en
+  // cada ruta pública (login/terms/forgot-password).
+  const publicOnly = (redirectTo: string, element: React.ReactNode) =>
+    isAuthenticated ? <Navigate to={redirectTo} replace /> : element
+
+  // Destino cuando un usuario sin acceso a Home entra a "/": la primera vista
+  // que sí tenga permitida.
+  const homeFallbackPath = resolveHomeFallbackPath(canViewSearch, canViewLibrary)
+
+  // Adónde mandar a un usuario ya autenticado que abre /login o /forgot-password.
+  const authedHomePath = mustChangePassword ? '/change-password' : '/'
+
+  // Cada bloque grande del JSX de retorno vive en su propio const con nombre.
+  // Mismos closures del componente (estado, handlers) — Sonar puntúa la
+  // complejidad cognitiva de cada función por separado, así que sacar el JSX
+  // de acá reduce la del componente sin cambiar nada en runtime (mismo
+  // criterio aplicado en el resto de la limpieza de Sonar).
+  const renderHeader = () => (
         <header className="fixed top-0 left-0 right-0 z-40 px-4 py-3 flex items-center justify-between liquid-glass border-b border-white/5">
           <div className="flex items-center space-x-2">
-            <img src="/logo-transparent.png" alt="XTM" className="w-9 h-9 object-contain" />
+            {/* El logo es blanco: sobre los temas claros (light / pink-soft, ambos
+                con fondo casi blanco) se perdía. En esos se usa la variante
+                pintada con el gradiente azul marino → verde de la marca. */}
+            <img src={isLightTheme ? '/logo-gradient.png' : '/logo-transparent.png'} alt="XTM" className="w-9 h-9 object-contain" />
           </div>
           {isOffline && (
             <div className="absolute left-1/2 -translate-x-1/2 text-[12px] font-semibold text-orange-400 pointer-events-none">
@@ -1578,368 +1679,9 @@ export default function App() {
             </button>
           </div>
         </header>
-      )}
-      <TopPromptStack prompts={topPrompts} />
-      {/* Routes */}
-      <main
-        className={`flex-1 overflow-y-auto overflow-x-hidden no-scrollbar overscroll-contain ${!isAuthPage && isAuthenticated ? topPromptStackOffsetClass(topPrompts.length) : ''
-          }`}
-      >
-        <div key={location.pathname} className="fade-in-up">
-          <Routes>
-            <Route
-              path="/login"
-              element={
-                isAuthenticated
-                  ? <Navigate to={mustChangePassword ? '/change-password' : '/'} replace />
-                  : <Login />
-              }
-            />
-            <Route
-              path="/terms"
-              element={isAuthenticated ? <Navigate to="/" replace /> : <Terms />}
-            />
-            <Route path="/register" element={<Navigate to="/login" replace />} />
-            <Route
-              path="/forgot-password"
-              element={
-                isAuthenticated
-                  ? <Navigate to={mustChangePassword ? '/change-password' : '/'} replace />
-                  : <ForgotPassword />
-              }
-            />
-            <Route path="/reset-password" element={<ResetPassword />} />
-            <Route
-              path="/change-password"
-              element={
-                <RequireAuth>
-                  {mustChangePassword ? <ChangePassword /> : <Navigate to="/" replace />}
-                </RequireAuth>
-              }
-            />
-            <Route
-              path="/"
-              element={
-                <RequireAuth>
-                  {mustChangePassword
-                    ? <Navigate to="/change-password" replace />
-                    : (canViewHome ? <Home /> : <Navigate to={canViewSearch ? '/search' : canViewLibrary ? '/library' : '/profile'} replace />)}
-                </RequireAuth>
-              }
-            />
-            <Route
-              path="/search"
-              element={
-                <RequireAuth>
-                  {mustChangePassword
-                    ? <Navigate to="/change-password" replace />
-                    : (canViewSearch ? <Search /> : <Navigate to="/" replace />)}
-                </RequireAuth>
-              }
-            />
-            <Route
-              path="/mixer"
-              element={
-                <RequireAuth>
-                  {mustChangePassword
-                    ? <Navigate to="/change-password" replace />
-                    : (canUseDjMix ? <Mixer /> : <Navigate to="/" replace />)}
-                </RequireAuth>
-              }
-            />
-            <Route
-              path="/library"
-              element={
-                <RequireAuth>
-                  {mustChangePassword
-                    ? <Navigate to="/change-password" replace />
-                    : (canViewLibrary ? <Library /> : <Navigate to="/" replace />)}
-                </RequireAuth>
-              }
-            />
-            <Route
-              path="/djs"
-              element={
-                <RequireAuth>
-                  {mustChangePassword
-                    ? <Navigate to="/change-password" replace />
-                    : (canViewDjsDirectory ? <DjsList /> : <Navigate to="/" replace />)}
-                </RequireAuth>
-              }
-            />
-            <Route
-              path="/dj/:userId/folder/:visibility/:folderId"
-              element={
-                <RequireAuth>
-                  {mustChangePassword
-                    ? <Navigate to="/change-password" replace />
-                    : (canViewDjsDirectory ? <Library /> : <Navigate to="/" replace />)}
-                </RequireAuth>
-              }
-            />
-            <Route
-              path="/dj/:id"
-              element={
-                <RequireAuth>
-                  {mustChangePassword
-                    ? <Navigate to="/change-password" replace />
-                    : (canViewDjsDirectory ? <DjProfile /> : <Navigate to="/" replace />)}
-                </RequireAuth>
-              }
-            />
-            <Route
-              path="/people"
-              element={
-                <RequireAuth>
-                  {mustChangePassword
-                    ? <Navigate to="/change-password" replace />
-                    : (canViewPeople ? <FollowUsers /> : <Navigate to="/" replace />)}
-                </RequireAuth>
-              }
-            />
-            <Route
-              path="/people/:id"
-              element={
-                <RequireAuth>
-                  {mustChangePassword
-                    ? <Navigate to="/change-password" replace />
-                    : (canViewPeople ? <UserSocialProfile /> : <Navigate to="/" replace />)}
-                </RequireAuth>
-              }
-            />
-            <Route
-              path="/admin/users"
-              element={
-                <RequireAuth>
-                  {mustChangePassword
-                    ? <Navigate to="/change-password" replace />
-                    : (hasPermission('gen_users_list') ? <AdminUsers /> : <Navigate to="/" replace />)}
-                </RequireAuth>
-              }
-            />
-            <Route
-              path="/admin/users/create"
-              element={
-                <RequireAuth>
-                  {mustChangePassword
-                    ? <Navigate to="/change-password" replace />
-                    : (hasPermission('gen_users_create') ? <CreateUserAdmin /> : <Navigate to="/" replace />)}
-                </RequireAuth>
-              }
-            />
-            <Route
-              path="/admin/app-versions"
-              element={
-                <RequireAuth>
-                  {mustChangePassword
-                    ? <Navigate to="/change-password" replace />
-                    : (hasPermission('gen_app_versions_view') ? <AppVersions /> : <Navigate to="/" replace />)}
-                </RequireAuth>
-              }
-            />
-            <Route
-              path="/admin/permissions"
-              element={
-                <RequireAuth>
-                  {mustChangePassword
-                    ? <Navigate to="/change-password" replace />
-                    : (hasPermission('gen_permissions_admin') ? <PermissionsAdmin /> : <Navigate to="/" replace />)}
-                </RequireAuth>
-              }
-            />
-            <Route
-              path="/admin/billing-rates"
-              element={
-                <RequireAuth>
-                  {mustChangePassword
-                    ? <Navigate to="/change-password" replace />
-                    : (hasPermission('gen_billing_rate_list') ? <BillingRatesAdmin /> : <Navigate to="/" replace />)}
-                </RequireAuth>
-              }
-            />
-            <Route
-              path="/admin/bank-accounts"
-              element={
-                <RequireAuth>
-                  {mustChangePassword
-                    ? <Navigate to="/change-password" replace />
-                    : (hasPermission('gen_bank_account_list') ? <BankAccountsAdmin /> : <Navigate to="/" replace />)}
-                </RequireAuth>
-              }
-            />
-            <Route
-              path="/admin/currencies"
-              element={
-                <RequireAuth>
-                  {mustChangePassword
-                    ? <Navigate to="/change-password" replace />
-                    : (hasPermission('gen_currency_list') ? <CurrenciesAdmin /> : <Navigate to="/" replace />)}
-                </RequireAuth>
-              }
-            />
-            <Route
-              path="/admin/banks"
-              element={
-                <RequireAuth>
-                  {mustChangePassword
-                    ? <Navigate to="/change-password" replace />
-                    : (hasPermission('gen_bank_list') ? <BanksAdmin /> : <Navigate to="/" replace />)}
-                </RequireAuth>
-              }
-            />
-            <Route
-              path="/admin/promotion-types"
-              element={
-                <RequireAuth>
-                  {mustChangePassword
-                    ? <Navigate to="/change-password" replace />
-                    : (hasPermission('gen_promotion_type_list') ? <PromotionTypesAdmin /> : <Navigate to="/" replace />)}
-                </RequireAuth>
-              }
-            />
-            <Route
-              path="/admin/promotion-price-configs"
-              element={
-                <RequireAuth>
-                  {mustChangePassword
-                    ? <Navigate to="/change-password" replace />
-                    : (hasPermission('gen_promotion_type_list') ? <PromotionPriceConfigsAdmin /> : <Navigate to="/" replace />)}
-                </RequireAuth>
-              }
-            />
-            <Route
-              path="/admin/reports"
-              element={
-                <RequireAuth>
-                  {mustChangePassword
-                    ? <Navigate to="/change-password" replace />
-                    : (hasPermission('gen_reports') ? <ReportsAdmin /> : <Navigate to="/" replace />)}
-                </RequireAuth>
-              }
-            />
-            <Route
-              path="/membership"
-              element={
-                <RequireAuth>
-                  {mustChangePassword
-                    ? <Navigate to="/change-password" replace />
-                    : (hasPermission('user_membership') ? <MembershipPayment /> : <Navigate to="/" replace />)}
-                </RequireAuth>
-              }
-            />
-            <Route
-              path="/admin/membership/config"
-              element={
-                <RequireAuth>
-                  {mustChangePassword
-                    ? <Navigate to="/change-password" replace />
-                    : (hasPermission('gen_validate_payment_membership') ? <MembershipConfigAdmin /> : <Navigate to="/" replace />)}
-                </RequireAuth>
-              }
-            />
-            <Route
-              path="/admin/membership/payment-types"
-              element={
-                <RequireAuth>
-                  {mustChangePassword
-                    ? <Navigate to="/change-password" replace />
-                    : (hasPermission('gen_validate_payment_membership') ? <MembershipPaymentTypesAdmin /> : <Navigate to="/" replace />)}
-                </RequireAuth>
-              }
-            />
-            <Route
-              path="/admin/membership/requests"
-              element={
-                <RequireAuth>
-                  {mustChangePassword
-                    ? <Navigate to="/change-password" replace />
-                    : (hasPermission('gen_validate_payment_membership') ? <MembershipReview /> : <Navigate to="/" replace />)}
-                </RequireAuth>
-              }
-            />
-            <Route
-              path="/admin/membership/history"
-              element={
-                <RequireAuth>
-                  {mustChangePassword
-                    ? <Navigate to="/change-password" replace />
-                    : (hasPermission('gen_validate_payment_membership') ? <MembershipHistory /> : <Navigate to="/" replace />)}
-                </RequireAuth>
-              }
-            />
-            {/* Diagnóstico de cortes de audio del player. Sin permiso extra: hay que
-                poder abrirla en el propio teléfono justo después de la corrida. */}
-            <Route
-              path="/debug/player"
-              element={
-                <RequireAuth>
-                  {mustChangePassword ? <Navigate to="/change-password" replace /> : <PlayerDiagnostics />}
-                </RequireAuth>
-              }
-            />
-            <Route
-              path="/dj/promotions"
-              element={
-                <RequireAuth>
-                  {mustChangePassword
-                    ? <Navigate to="/change-password" replace />
-                    // Centro de Promociones (gestión): un INSTRUCTOR nunca gestiona
-                    // promociones, solo las compra desde el perfil del DJ.
-                    : (authUser?.role !== 'INSTRUCTOR' && hasPermission('dj_promotion_view') ? <DjPromotions /> : <Navigate to="/" replace />)}
-                </RequireAuth>
-              }
-            />
-            <Route
-              path="/dj/promotions/:promotionId"
-              element={
-                <RequireAuth>
-                  {mustChangePassword
-                    ? <Navigate to="/change-password" replace />
-                    : (authUser?.role !== 'INSTRUCTOR' && hasPermission('dj_promotion_view') ? <DjPromotions /> : <Navigate to="/" replace />)}
-                </RequireAuth>
-              }
-            />
-            <Route
-              path="/playlist/:id"
-              element={
-                <RequireAuth>
-                  {mustChangePassword
-                    ? <Navigate to="/change-password" replace />
-                    : (canViewPlaylistDetail ? <PlaylistDetail /> : <Navigate to="/library" replace />)}
-                </RequireAuth>
-              }
-            />
-            <Route
-              path="/profile"
-              element={<RequireAuth>{mustChangePassword ? <Navigate to="/change-password" replace /> : <Profile />}</RequireAuth>}
-            />
-            <Route
-              path="/account/change-password"
-              element={
-                <RequireAuth>
-                  {mustChangePassword
-                    ? <Navigate to="/change-password" replace />
-                    : (hasPermission('user_change_password') ? <ChangePasswordSelf /> : <Navigate to="/" replace />)}
-                </RequireAuth>
-              }
-            />
-            <Route
-              path="/library/categories"
-              element={
-                <RequireAuth>
-                  {mustChangePassword
-                    ? <Navigate to="/change-password" replace />
-                    : (canCustomLibrary ? <CustomLibraryAdmin /> : <Navigate to="/" replace />)}
-                </RequireAuth>
-              }
-            />
-            <Route path="*" element={<Navigate to={isAuthenticated ? '/' : '/login'} replace />} />
-          </Routes>
-        </div>
-      </main>
+  )
 
-      {/* Mini Player */}
-      {!isAuthPage && isAuthenticated && currentTrack && !isExpanded && (
+  const renderMiniPlayer = () => (
         <div
           className="fixed left-0 right-0 z-[50] px-3 fade-in-up"
           style={{ bottom: 'calc(max(env(safe-area-inset-bottom), 8px) + 75px)' }}
@@ -1990,10 +1732,89 @@ export default function App() {
             </div>
           </div>
         </div>
-      )}
+  )
 
-      {/* Full-Screen Player */}
-      {isExpanded && currentTrack && (
+  // Extraído de renderFullScreenPlayer para acotar su complejidad; el JSX es
+  // idéntico al original (mismo criterio del resto de la limpieza de Sonar).
+  const renderCommentsPanel = () => (
+    <div className="mt-4 rounded-2xl player-surface p-3">
+      <p className="text-xs font-bold uppercase tracking-wider text-gray-300 mb-2">Comentarios privados</p>
+      <textarea
+        value={commentDraft}
+        onChange={(e) => setCommentDraft(e.target.value)}
+        maxLength={1000}
+        placeholder="Escribe una nota sobre esta canción..."
+        className="w-full min-h-[74px] max-h-[120px] resize-y rounded-xl bg-black/25 border border-white/10 px-3 py-2 text-sm text-white placeholder:text-gray-400 outline-none focus:border-xtreme-blue"
+      />
+      <div className="mt-2 flex items-center justify-between">
+        <span className="text-[11px] text-gray-400">{commentDraft.length}/1000</span>
+        <button
+          onClick={submitTrackComment}
+          disabled={!commentDraft.trim() || isSavingComment}
+          className="btn-base btn-primary px-3 py-1.5 rounded-lg text-xs font-bold disabled:opacity-50 disabled:cursor-not-allowed"
+        >
+          {isSavingComment ? 'Guardando...' : 'Guardar comentario'}
+        </button>
+      </div>
+      <div className="mt-3 max-h-[150px] overflow-y-auto no-scrollbar space-y-2 pr-1">
+        {isCommentsLoading && <p className="text-xs text-gray-400">Cargando comentarios...</p>}
+        {!isCommentsLoading && trackComments.length === 0 && (
+          <p className="text-xs text-gray-400">No tienes comentarios en esta canción.</p>
+        )}
+        {sortedTrackComments.map((item) => (
+          <div
+            key={item.id}
+            className={`rounded-xl bg-black/20 p-2.5 transition-all duration-1000 ${isCommentTimeActive(item.comment, progress) &&
+              extractTimeRefsFromComment(item.comment).some((sec) => currentTrackDurationSec > 0 && sec <= currentTrackDurationSec)
+              ? 'border border-emerald-400/70 shadow-[0_0_14px_rgba(16,185,129,0.24)]'
+              : 'border border-white/10'
+              }`}
+          >
+            <p className="text-sm text-white whitespace-pre-wrap break-words">{item.comment}</p>
+            <div className="mt-2 flex items-center justify-between">
+              <span className="text-[10px] text-gray-400">
+                {new Date(item.createdAt).toLocaleString()}
+              </span>
+              <button
+                onClick={() => removeTrackComment(item.id)}
+                disabled={deletingCommentId === item.id}
+                className="text-[11px] text-red-300 hover:text-red-200 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {deletingCommentId === item.id ? 'Eliminando...' : 'Eliminar'}
+              </button>
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+
+  // Extraídos de renderFullScreenPlayer para acotar su complejidad; el JSX es
+  // idéntico al original (mismo criterio del resto de la limpieza de Sonar).
+  const renderPlayerArtworkBackground = () => (
+    playerArtwork ? (
+      <>
+        <img src={playerArtwork} alt="" className="w-full h-full object-cover blur-3xl scale-110 opacity-35" />
+        <div className="absolute inset-0 player-overlay" />
+      </>
+    ) : (
+      <div className="absolute inset-0 player-overlay" />
+    )
+  )
+
+  const renderPlayerArtwork = () => (
+    isRenderedClipTrack ? (
+      <div className="w-full h-full flex items-center justify-center theme-soft">
+        <Icon name="content_cut" className="text-xtreme-green opacity-90" style={{ fontSize: 120 }} />
+      </div>
+    ) : playerArtwork ? (
+      <img src={playerArtwork} alt={currentTrack.title} className="w-full h-full object-cover" />
+    ) : (
+      <Icon name="library_music" className="text-xtreme-green opacity-80" style={{ fontSize: 120 }} />
+    )
+  )
+
+  const renderFullScreenPlayer = () => (
         <div
           className="fixed inset-0 z-[56] flex flex-col text-white overflow-hidden"
           onTouchStart={handlePlayerTouchStart}
@@ -2010,14 +1831,7 @@ export default function App() {
             willChange: 'transform',
           }}>
           <div className="absolute inset-0">
-            {playerArtwork ? (
-              <>
-                <img src={playerArtwork} className="w-full h-full object-cover blur-3xl scale-110 opacity-35" />
-                <div className="absolute inset-0 player-overlay" />
-              </>
-            ) : (
-              <div className="absolute inset-0 player-overlay" />
-            )}
+            {renderPlayerArtworkBackground()}
           </div>
           {/* Bigger tap target to close player (top-left, above thumbnail area) */}
           <button
@@ -2055,15 +1869,7 @@ export default function App() {
                 willChange: 'transform',
               }}
             >
-              {isRenderedClipTrack ? (
-                <div className="w-full h-full flex items-center justify-center theme-soft">
-                  <Icon name="content_cut" className="text-xtreme-green opacity-90" style={{ fontSize: 120 }} />
-                </div>
-              ) : playerArtwork ? (
-                <img src={playerArtwork} alt={currentTrack.title} className="w-full h-full object-cover" />
-              ) : (
-                <Icon name="library_music" className="text-xtreme-green opacity-80" style={{ fontSize: 120 }} />
-              )}
+              {renderPlayerArtwork()}
             </div>
           </div>
 
@@ -2132,66 +1938,14 @@ export default function App() {
               <p className="mt-0 mb-2 text-center text-xs text-gray-300">Cargando audio...</p>
             )}
 
-            {!isRenderedClipTrack && playerCommentsOpen && (
-              <div className="mt-4 rounded-2xl player-surface p-3">
-                <p className="text-xs font-bold uppercase tracking-wider text-gray-300 mb-2">Comentarios privados</p>
-                <textarea
-                  value={commentDraft}
-                  onChange={(e) => setCommentDraft(e.target.value)}
-                  maxLength={1000}
-                  placeholder="Escribe una nota sobre esta canción..."
-                  className="w-full min-h-[74px] max-h-[120px] resize-y rounded-xl bg-black/25 border border-white/10 px-3 py-2 text-sm text-white placeholder:text-gray-400 outline-none focus:border-xtreme-blue"
-                />
-                <div className="mt-2 flex items-center justify-between">
-                  <span className="text-[11px] text-gray-400">{commentDraft.length}/1000</span>
-                  <button
-                    onClick={submitTrackComment}
-                    disabled={!commentDraft.trim() || isSavingComment}
-                    className="btn-base btn-primary px-3 py-1.5 rounded-lg text-xs font-bold disabled:opacity-50 disabled:cursor-not-allowed"
-                  >
-                    {isSavingComment ? 'Guardando...' : 'Guardar comentario'}
-                  </button>
-                </div>
-                <div className="mt-3 max-h-[150px] overflow-y-auto no-scrollbar space-y-2 pr-1">
-                  {isCommentsLoading && <p className="text-xs text-gray-400">Cargando comentarios...</p>}
-                  {!isCommentsLoading && trackComments.length === 0 && (
-                    <p className="text-xs text-gray-400">No tienes comentarios en esta canción.</p>
-                  )}
-                  {sortedTrackComments.map((item) => (
-                    <div
-                      key={item.id}
-                      className={`rounded-xl bg-black/20 p-2.5 transition-all duration-1000 ${isCommentTimeActive(item.comment, progress) &&
-                        extractTimeRefsFromComment(item.comment).some((sec) => currentTrackDurationSec > 0 && sec <= currentTrackDurationSec)
-                        ? 'border border-emerald-400/70 shadow-[0_0_14px_rgba(16,185,129,0.24)]'
-                        : 'border border-white/10'
-                        }`}
-                    >
-                      <p className="text-sm text-white whitespace-pre-wrap break-words">{item.comment}</p>
-                      <div className="mt-2 flex items-center justify-between">
-                        <span className="text-[10px] text-gray-400">
-                          {new Date(item.createdAt).toLocaleString()}
-                        </span>
-                        <button
-                          onClick={() => removeTrackComment(item.id)}
-                          disabled={deletingCommentId === item.id}
-                          className="text-[11px] text-red-300 hover:text-red-200 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-                        >
-                          {deletingCommentId === item.id ? 'Eliminando...' : 'Eliminar'}
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
+            {!isRenderedClipTrack && playerCommentsOpen && renderCommentsPanel()}
           </div>
         </div>
-      )}
+  )
 
-      {/* Player action menu (more_vert) */}
-      {playerMenuOpen && currentTrack && (
+  const renderPlayerMenu = () => (
         <div className="fixed inset-0 z-[95] flex flex-col justify-end">
-          <div className="absolute inset-0 bg-black/60" onClick={() => setPlayerMenuOpen(false)} />
+          <Backdrop className="absolute inset-0 bg-black/60" onClose={() => setPlayerMenuOpen(false)} />
           <div className="relative liquid-glass-strong rounded-t-2xl text-white py-3 pb-[calc(max(env(safe-area-inset-bottom),12px)+76px)]">
             {([
               ...(canEditPlaylist ? [{ icon: 'playlist_add', label: 'Agregar a Playlist', action: () => { setPlayerMenuOpen(false); setTimeout(() => setPlayerPlaylistOpen(true), 50) } }] : []),
@@ -2206,12 +1960,11 @@ export default function App() {
             ))}
           </div>
         </div>
-      )}
+  )
 
-      {/* Player playlist dialog */}
-      {playerPlaylistOpen && currentTrack && (
+  const renderPlayerPlaylistDialog = () => (
         <div className="fixed inset-0 z-[95] flex flex-col justify-end">
-          <div className="absolute inset-0 bg-black/60" onClick={() => setPlayerPlaylistOpen(false)} />
+          <Backdrop className="absolute inset-0 bg-black/60" onClose={() => setPlayerPlaylistOpen(false)} />
           <div className="relative liquid-glass-strong rounded-t-2xl text-white p-5 pb-[calc(max(env(safe-area-inset-bottom),12px)+76px)] max-h-[70vh] overflow-y-auto no-scrollbar">
             <h3 className="font-bold text-lg mb-4">Agregar a Playlist</h3>
             <div className="flex items-center space-x-2 mb-4">
@@ -2238,15 +1991,9 @@ export default function App() {
             </div>
           </div>
         </div>
-      )}
+  )
 
-      {playerToast && (
-        <div className="fixed bottom-36 left-1/2 -translate-x-1/2 bg-[#282828] text-white text-sm font-semibold px-5 py-2.5 rounded-full shadow-xl z-[70] fade-in-up">
-          {playerToast}
-        </div>
-      )}
-
-      {notifOpen && (
+  const renderNotifPanel = () => (
         <div ref={notifPanelRef} className="fixed top-[56px] right-2 left-2 sm:left-auto sm:w-[390px] theme-dropdown-layer liquid-glass-strong rounded-2xl shadow-2xl overflow-hidden">
           <div className="px-4 py-3 border-b border-gray-800 flex items-center justify-between">
             <p className="font-bold">Notificaciones</p>
@@ -2277,7 +2024,11 @@ export default function App() {
                 >
                   <p className="text-sm font-bold text-white">{n.title}</p>
                   <p className="text-xs text-gray-400 mt-1">{n.message}</p>
-                  {canShare && n.type === 'PLAYLIST_SHARED' && n.payload?.shareId && (
+                  {/* Responder una invitacion que YA recibiste no depende de
+                      gen_playlist_share (ese permiso es para compartir): sin esto, un
+                      rol sin ese permiso veia la notificacion pero no podia aceptarla
+                      nunca, y la playlist jamas llegaba a Compartidas. */}
+                  {n.type === 'PLAYLIST_SHARED' && n.payload?.shareId && (
                     <div className="flex items-center gap-2 mt-3">
                       <button
                         onClick={(e) => {
@@ -2328,13 +2079,12 @@ export default function App() {
             )}
           </div>
         </div>
-      )}
+  )
 
-      <div
-        className={`fixed top-[56px] left-0 right-0 bottom-0 z-[45] theme-app-bg transition-transform duration-300 ease-out ${settingsOpen ? 'translate-x-0' : 'translate-x-full pointer-events-none'}`}
-      >
-        <aside className="h-full overflow-y-auto no-scrollbar">
-          {settingsView === 'main' ? (
+  // El panel de Ajustes tenía 4 vistas mutuamente excluyentes metidas en un
+  // solo ternario anidado — cada una en su propio const para que Sonar la
+  // puntúe aparte (mismo criterio del resto de la limpieza de Sonar).
+  const renderSettingsMain = () => (
             <div className="space-y-5 pb-28">
               <div className="sticky top-0 liquid-glass z-10 px-4 pt-3 pb-3 flex items-center gap-2">
                 <button
@@ -2424,7 +2174,13 @@ export default function App() {
                     // tiene que ser alcanzable desde el menú.
                     title: 'Diagnóstico',
                     items: [
-                      { key: 'player-diagnostics', visible: authUser?.role === 'ROOT' || authUser?.role === 'ADMINISTRADOR', icon: 'monitor_heart', label: 'Diagnóstico del player', onClick: () => navigate('/debug/player') },
+                      // Visible para admins, y para CUALQUIER rol en el dispositivo donde
+                      // el diagnóstico esté activado. El corte de audio se reproduce con
+                      // el perfil instructor y con el teléfono bloqueado: sin esto, quien
+                      // hace la prueba no tiene forma de abrir el log (en la PWA no hay
+                      // barra de direcciones). Apagado por defecto, así que un instructor
+                      // normal nunca lo ve.
+                      { key: 'player-diagnostics', visible: authUser?.role === 'ROOT' || authUser?.role === 'ADMINISTRADOR' || isPlayerDiagEnabled(), icon: 'monitor_heart', label: 'Diagnóstico del player', onClick: () => navigate('/debug/player') },
                     ],
                   },
                   {
@@ -2436,6 +2192,7 @@ export default function App() {
                       { key: 'membership-config', visible: hasPermission('gen_validate_payment_membership'), icon: 'workspace_premium', label: 'Configuración de membresía', onClick: () => navigate('/admin/membership/config') },
                       { key: 'membership-payment-types', visible: hasPermission('gen_validate_payment_membership'), icon: 'payment', label: 'Tipos de pago (membresía)', onClick: () => navigate('/admin/membership/payment-types') },
                       { key: 'billing-rates', visible: hasPermission('gen_billing_rate_list'), icon: 'currency_exchange', label: 'Tasas de cambio', onClick: () => navigate('/admin/billing-rates') },
+                      { key: 'billing-rate-sync', visible: hasPermission('gen_billing_rate_automatic'), icon: 'update', label: 'Configuración Tasa Automática', onClick: () => navigate('/admin/billing-rate-sync') },
                       { key: 'bank-accounts', visible: hasPermission('gen_bank_account_list'), icon: 'account_balance', label: 'Cuentas bancarias', onClick: () => navigate('/admin/bank-accounts') },
                       { key: 'currencies', visible: hasPermission('gen_currency_list'), icon: 'payments', label: 'Monedas', onClick: () => navigate('/admin/currencies') },
                       { key: 'banks', visible: hasPermission('gen_bank_list'), icon: 'account_balance_wallet', label: 'Bancos', onClick: () => navigate('/admin/banks') },
@@ -2480,7 +2237,9 @@ export default function App() {
                 </button>
               </div>
             </div>
-          ) : settingsView === 'themes' ? (
+  )
+
+  const renderSettingsThemes = () => (
             <div className="space-y-2 p-3 pb-28">
               <button
                 onClick={() => navigate(-1)}
@@ -2529,7 +2288,9 @@ export default function App() {
                 )
               })}
             </div>
-          ) : settingsView === 'mfa' ? (
+  )
+
+  const renderSettingsMfa = () => (
             <div className="w-full min-w-0 space-y-3 overflow-x-hidden p-3 pb-28">
               <button
                 onClick={() => {
@@ -2639,7 +2400,9 @@ export default function App() {
                 </div>
               )}
             </div>
-          ) : (
+  )
+
+  const renderSettingsSessions = () => (
             <div className="space-y-3 p-3 pb-28">
               <button
                 onClick={() => {
@@ -2724,11 +2487,25 @@ export default function App() {
                 </>
               )}
             </div>
-          )}
+  )
+
+  const renderSettingsPanel = () => (
+      <div
+        className={`fixed top-[56px] left-0 right-0 bottom-0 z-[45] theme-app-bg transition-transform duration-300 ease-out ${settingsOpen ? 'translate-x-0' : 'translate-x-full pointer-events-none'}`}
+      >
+        <aside className="h-full overflow-y-auto no-scrollbar">
+          {settingsView === 'main'
+            ? renderSettingsMain()
+            : settingsView === 'themes'
+              ? renderSettingsThemes()
+              : settingsView === 'mfa'
+                ? renderSettingsMfa()
+                : renderSettingsSessions()}
         </aside>
       </div>
+  )
 
-      {sessionExpiredOpen && (
+  const renderSessionExpiredDialog = () => (
         <div
           className="fixed inset-0 z-[2000] flex items-center justify-center bg-black/78 px-5 backdrop-blur-md"
           role="dialog"
@@ -2758,13 +2535,35 @@ export default function App() {
             </button>
           </div>
         </div>
-      )}
+  )
 
-      {/* Bottom Navigation */}
-      {!isAuthPage && isAuthenticated && (
+  // Extraídos del .map de renderBottomNav: envolver esa sección en su propio
+  // const sumó un nivel de anidamiento y estos 3 handlers, que ya venían justo
+  // en el límite, pasaron a 5 niveles (S2004 marca >4). Sacarlos del .map como
+  // funciones nombradas les resta ese nivel sin cambiar el comportamiento.
+  const handleSettingsTabClick = () => {
+    setNotifOpen(false)
+    openSettingsPanel()
+    setNavBounceKey(k => k + 1)
+  }
+
+  const handleNavLinkTouchEnd = (e: React.TouchEvent) => {
+    const target = e.currentTarget as HTMLAnchorElement
+    window.setTimeout(() => target.blur(), 0)
+  }
+
+  const handleNavLinkClick = () => {
+    // Igual que al abrir "Perfil": si hay un sheet/capa local abierta
+    // (ej. detalle de promoción en DjProfile), cerrarla primero — si no,
+    // ese overlay (portal en document.body) queda visible tapando la
+    // nueva sección tras cambiar de ruta.
+    window.dispatchEvent(new CustomEvent('xtm:close-local-layers'))
+    setNavBounceKey(k => k + 1)
+  }
+
+  const renderBottomNav = () => (
         <nav
           className={`fixed left-0 right-0 z-[60] px-6 pb-0 liquid-nav bottom-[max(calc(env(safe-area-inset-bottom)+14px),18px)] transition-opacity ${downloadBusy ? 'opacity-50 pointer-events-none' : ''}`}
-          aria-disabled={downloadBusy}
           onContextMenu={(e) => e.preventDefault()}
         >
           <div key={navBounceKey} className="mx-auto max-w-[460px] h-[60px] rounded-full theme-nav-panel theme-nav-floating nav-bounce-anim flex items-center">
@@ -2783,11 +2582,7 @@ export default function App() {
                   <button
                     key={item.to}
                     type="button"
-                    onClick={() => {
-                      setNotifOpen(false)
-                      openSettingsPanel()
-                      setNavBounceKey(k => k + 1)
-                    }}
+                    onClick={handleSettingsTabClick}
                     className={sharedClassName}
                   >
                     <Icon name={item.icon} className={iconClassName} />
@@ -2800,18 +2595,8 @@ export default function App() {
                   draggable={false}
                   onContextMenu={(e) => e.preventDefault()}
                   onMouseUp={(e) => (e.currentTarget as HTMLAnchorElement).blur()}
-                  onTouchEnd={(e) => {
-                    const target = e.currentTarget as HTMLAnchorElement
-                    window.setTimeout(() => target.blur(), 0)
-                  }}
-                  onClick={() => {
-                    // Igual que al abrir "Perfil": si hay un sheet/capa local abierta
-                    // (ej. detalle de promoción en DjProfile), cerrarla primero — si no,
-                    // ese overlay (portal en document.body) queda visible tapando la
-                    // nueva sección tras cambiar de ruta.
-                    window.dispatchEvent(new CustomEvent('xtm:close-local-layers'))
-                    setNavBounceKey(k => k + 1)
-                  }}
+                  onTouchEnd={handleNavLinkTouchEnd}
+                  onClick={handleNavLinkClick}
                   className={sharedClassName}>
                   <Icon name={item.icon} className={iconClassName} />
                   <span className="text-[10px] font-semibold">{item.label}</span>
@@ -2820,7 +2605,320 @@ export default function App() {
             })}
           </div>
         </nav>
+  )
+
+  return (
+    <div className="h-[100dvh] theme-app-bg font-sans overflow-hidden flex flex-col">
+      {/* Global Header */}
+      {!isAuthPage && isAuthenticated && renderHeader()}
+      <TopPromptStack prompts={topPrompts} />
+      {/* Routes */}
+      <main
+        className={`flex-1 overflow-y-auto overflow-x-hidden no-scrollbar overscroll-contain ${!isAuthPage && isAuthenticated ? topPromptStackOffsetClass(topPrompts.length) : ''
+          }`}
+      >
+        <div key={location.pathname} className="fade-in-up">
+          <Routes>
+            <Route path="/login" element={publicOnly(authedHomePath, <Login />)} />
+            <Route path="/terms" element={publicOnly('/', <Terms />)} />
+            <Route path="/register" element={<Navigate to="/login" replace />} />
+            <Route path="/forgot-password" element={publicOnly(authedHomePath, <ForgotPassword />)} />
+            <Route path="/reset-password" element={<ResetPassword />} />
+            <Route
+              path="/change-password"
+              element={
+                <RequireAuth>
+                  {mustChangePassword ? <ChangePassword /> : <Navigate to="/" replace />}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/"
+              element={
+                <RequireAuth>
+                  {guard(canViewHome, <Home />, homeFallbackPath)}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/search"
+              element={
+                <RequireAuth>
+                  {guard(canViewSearch, <Search />, '/')}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/library"
+              element={
+                <RequireAuth>
+                  {guard(canViewLibrary, <Library />, '/')}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/djs"
+              element={
+                <RequireAuth>
+                  {guard(canViewDjsDirectory, <DjsList />, '/')}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/dj/:userId/folder/:visibility/:folderId"
+              element={
+                <RequireAuth>
+                  {guard(canViewDjsDirectory, <Library />, '/')}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/dj/:id"
+              element={
+                <RequireAuth>
+                  {guard(canViewDjsDirectory, <DjProfile />, '/')}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/people"
+              element={
+                <RequireAuth>
+                  {guard(canViewPeople, <FollowUsers />, '/')}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/people/:id"
+              element={
+                <RequireAuth>
+                  {guard(canViewPeople, <UserSocialProfile />, '/')}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/admin/users"
+              element={
+                <RequireAuth>
+                  {guard(hasPermission('gen_users_list'), <AdminUsers />, '/')}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/admin/users/create"
+              element={
+                <RequireAuth>
+                  {guard(hasPermission('gen_users_create'), <CreateUserAdmin />, '/')}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/admin/app-versions"
+              element={
+                <RequireAuth>
+                  {guard(hasPermission('gen_app_versions_view'), <AppVersions />, '/')}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/admin/permissions"
+              element={
+                <RequireAuth>
+                  {guard(hasPermission('gen_permissions_admin'), <PermissionsAdmin />, '/')}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/admin/billing-rates"
+              element={
+                <RequireAuth>
+                  {guard(hasPermission('gen_billing_rate_list'), <BillingRatesAdmin />, '/')}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/admin/billing-rate-sync"
+              element={
+                <RequireAuth>
+                  {guard(hasPermission('gen_billing_rate_automatic'), <BillingRateSyncAdmin />, '/')}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/admin/bank-accounts"
+              element={
+                <RequireAuth>
+                  {guard(hasPermission('gen_bank_account_list'), <BankAccountsAdmin />, '/')}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/admin/currencies"
+              element={
+                <RequireAuth>
+                  {guard(hasPermission('gen_currency_list'), <CurrenciesAdmin />, '/')}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/admin/banks"
+              element={
+                <RequireAuth>
+                  {guard(hasPermission('gen_bank_list'), <BanksAdmin />, '/')}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/admin/promotion-types"
+              element={
+                <RequireAuth>
+                  {guard(hasPermission('gen_promotion_type_list'), <PromotionTypesAdmin />, '/')}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/admin/promotion-price-configs"
+              element={
+                <RequireAuth>
+                  {guard(hasPermission('gen_promotion_type_list'), <PromotionPriceConfigsAdmin />, '/')}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/admin/reports"
+              element={
+                <RequireAuth>
+                  {guard(hasPermission('gen_reports'), <ReportsAdmin />, '/')}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/membership"
+              element={
+                <RequireAuth>
+                  {guard(hasPermission('user_membership'), <MembershipPayment />, '/')}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/admin/membership/config"
+              element={
+                <RequireAuth>
+                  {guard(hasPermission('gen_validate_payment_membership'), <MembershipConfigAdmin />, '/')}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/admin/membership/payment-types"
+              element={
+                <RequireAuth>
+                  {guard(hasPermission('gen_validate_payment_membership'), <MembershipPaymentTypesAdmin />, '/')}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/admin/membership/requests"
+              element={
+                <RequireAuth>
+                  {guard(hasPermission('gen_validate_payment_membership'), <MembershipReview />, '/')}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/admin/membership/history"
+              element={
+                <RequireAuth>
+                  {guard(hasPermission('gen_validate_payment_membership'), <MembershipHistory />, '/')}
+                </RequireAuth>
+              }
+            />
+            {/* Diagnóstico de cortes de audio del player. Sin permiso extra: hay que
+                poder abrirla en el propio teléfono justo después de la corrida. */}
+            <Route
+              path="/debug/player"
+              element={
+                <RequireAuth>
+                  {guard(true, <PlayerDiagnostics />)}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/dj/promotions"
+              element={
+                <RequireAuth>
+                  {/* Centro de Promociones (gestión): un INSTRUCTOR nunca gestiona
+                      promociones, solo las compra desde el perfil del DJ. */}
+                  {guard(authUser?.role !== 'INSTRUCTOR' && hasPermission('dj_promotion_view'), <DjPromotions />)}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/dj/promotions/:promotionId"
+              element={
+                <RequireAuth>
+                  {guard(authUser?.role !== 'INSTRUCTOR' && hasPermission('dj_promotion_view'), <DjPromotions />)}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/playlist/:id"
+              element={
+                <RequireAuth>
+                  {guard(canViewPlaylistDetail, <PlaylistDetail />, '/library')}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/profile"
+              element={<RequireAuth>{guard(true, <Profile />)}</RequireAuth>}
+            />
+            <Route
+              path="/account/change-password"
+              element={
+                <RequireAuth>
+                  {guard(hasPermission('user_change_password'), <ChangePasswordSelf />, '/')}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/library/categories"
+              element={
+                <RequireAuth>
+                  {guard(canCustomLibrary, <CustomLibraryAdmin />, '/')}
+                </RequireAuth>
+              }
+            />
+            <Route path="*" element={<Navigate to={isAuthenticated ? '/' : '/login'} replace />} />
+          </Routes>
+        </div>
+      </main>
+
+      {/* Mini Player */}
+      {!isAuthPage && isAuthenticated && currentTrack && !isExpanded && renderMiniPlayer()}
+
+      {/* Full-Screen Player */}
+      {isExpanded && currentTrack && renderFullScreenPlayer()}
+
+      {/* Player action menu (more_vert) */}
+      {playerMenuOpen && currentTrack && renderPlayerMenu()}
+
+      {/* Player playlist dialog */}
+      {playerPlaylistOpen && currentTrack && renderPlayerPlaylistDialog()}
+
+      {playerToast && (
+        <div className="fixed bottom-36 left-1/2 -translate-x-1/2 bg-[#282828] text-white text-sm font-semibold px-5 py-2.5 rounded-full shadow-xl z-[70] fade-in-up">
+          {playerToast}
+        </div>
       )}
+
+      {notifOpen && renderNotifPanel()}
+
+      {renderSettingsPanel()}
+
+      {sessionExpiredOpen && renderSessionExpiredDialog()}
+
+      {/* Bottom Navigation */}
+      {!isAuthPage && isAuthenticated && renderBottomNav()}
     </div>
   )
 }

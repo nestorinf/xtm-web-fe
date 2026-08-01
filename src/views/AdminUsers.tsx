@@ -39,8 +39,49 @@ type AdminUser = {
   mustChangePassword?: boolean
   subscriptionActive: boolean
   subscriptionStartedAt?: string | null
+  // Ya venían en /auth/admin/users (listUsers los calcula), solo no se estaban
+  // declarando ni usando aquí. 'none' sin fecha = activada pero esperando el
+  // primer pago manual, que es cuando nace el vencimiento.
+  membershipStatus?: 'none' | 'solvent' | 'grace' | 'expired'
+  membershipCurrentDueDate?: string | null
+  hasMembershipSubscription?: boolean
   paymentHistory?: PaymentHistoryItem[]
   paymentRequests?: MembershipPaymentRequest[]
+}
+
+// La suscripción está activa solo si se cumple TODO: el flag, subscriptionStartedAt y
+// que exista la fila en user_membership_subscriptions. Las tres las produce de una vez
+// el registro del pago manual, así que cualquier combinación parcial es un usuario a
+// medio dar de alta, que además no puede iniciar sesión.
+const isSubscriptionFullyActive = (u: AdminUser) =>
+  u.subscriptionActive && !!u.subscriptionStartedAt && !!u.hasMembershipSubscription
+
+// Admin y root no tienen ciclo de membresía, así que no cuentan ni como activos ni como
+// inactivos. Compartido entre los totales y los filtros que esos totales disparan, para que
+// el número del indicador y la lista filtrada nunca discrepen.
+const isCountedForSubscription = (u: AdminUser) => u.role !== 'ADMINISTRADOR' && u.role !== 'ROOT'
+
+// El estado real de la membresía NO es el flag subscriptionActive: activar deja al
+// usuario sin fecha a propósito, y sin fecha el gate de login lo rechaza. La fecha
+// nace cuando el administrador registra el primer pago manual. Mostrar solo
+// "Activa" en ese limbo era engañoso: parecía listo y no podía entrar.
+const membershipMeta = (u: AdminUser): { text: string; cls: string } => {
+  if (u.role === 'ROOT') return { text: 'No aplica', cls: 'theme-text-secondary' }
+  if (!u.membershipCurrentDueDate || u.membershipStatus === 'none') {
+    return { text: 'Sin fecha · pendiente del primer pago', cls: 'text-amber-300' }
+  }
+  const date = formatDateDisplay(u.membershipCurrentDueDate)
+  if (u.membershipStatus === 'expired') return { text: `Vencida el ${date}`, cls: 'text-red-400' }
+  if (u.membershipStatus === 'grace') return { text: `Vence ${date} · en gracia`, cls: 'text-amber-300' }
+  return { text: `Vence el ${date}`, cls: 'text-emerald-400' }
+}
+
+// Badge del estado de suscripción en la fila expandida. Extraído del map de
+// usuarios para acotar su complejidad; el criterio es idéntico al original.
+const subscriptionBadge = (u: AdminUser) => {
+  if (u.role === 'ROOT') return <span className="font-semibold">No aplica</span>
+  if (isSubscriptionFullyActive(u)) return <span className="text-emerald-400 font-semibold">Activa</span>
+  return <span className="text-red-400 font-semibold">Inactiva</span>
 }
 
 export default function AdminUsers() {
@@ -91,15 +132,27 @@ export default function AdminUsers() {
   }, [canViewUsers])
 
   const totals = useMemo(() => {
-    const nonAdminUsers = users.filter((u) => u.role !== 'ADMINISTRADOR' && u.role !== 'ROOT')
+    const nonAdminUsers = users.filter(isCountedForSubscription)
     const total = users.length
     const djs = users.filter((u) => u.role === 'DJ').length
-    const active = nonAdminUsers.filter((u) => u.subscriptionActive).length
-    const inactive = nonAdminUsers.filter((u) => !u.subscriptionActive).length
+    // Mismo criterio completo que la etiqueta de cada fila, para que los totales no
+    // contradigan lo que se ve al desplegar cada usuario.
+    const active = nonAdminUsers.filter(isSubscriptionFullyActive).length
+    const inactive = nonAdminUsers.length - active
     return { total, djs, active, inactive }
   }, [users])
 
-  type RoleFilter = 'all' | 'instructor' | 'dj_active' | 'instructor_subscribed'
+  // Las 4 primeras claves son las que disparan los indicadores de arriba: cada una filtra
+  // EXACTAMENTE el mismo conjunto que cuenta su total, para que el número y la lista no se
+  // contradigan (por eso 'subs_active'/'subs_inactive' repiten el criterio de `totals`).
+  type RoleFilter =
+    | 'all'
+    | 'djs'
+    | 'subs_active'
+    | 'subs_inactive'
+    | 'instructor'
+    | 'dj_active'
+    | 'instructor_subscribed'
   const [roleFilter, setRoleFilter] = useState<RoleFilter>('all')
   const [searchQuery, setSearchQuery] = useState('')
   const [page, setPage] = useState(1)
@@ -107,7 +160,11 @@ export default function AdminUsers() {
 
   const filteredUsers = useMemo(() => {
     let list = users
-    if (roleFilter === 'instructor') list = list.filter((u) => u.role === 'INSTRUCTOR')
+    // Mismo criterio que `totals` (incluido excluir ADMINISTRADOR/ROOT en los de suscripción).
+    if (roleFilter === 'djs') list = list.filter((u) => u.role === 'DJ')
+    else if (roleFilter === 'subs_active') list = list.filter(isCountedForSubscription).filter(isSubscriptionFullyActive)
+    else if (roleFilter === 'subs_inactive') list = list.filter(isCountedForSubscription).filter((u) => !isSubscriptionFullyActive(u))
+    else if (roleFilter === 'instructor') list = list.filter((u) => u.role === 'INSTRUCTOR')
     else if (roleFilter === 'dj_active') list = list.filter((u) => u.role === 'DJ' && u.djApproved)
     else if (roleFilter === 'instructor_subscribed') list = list.filter((u) => u.role === 'INSTRUCTOR' && u.subscriptionStartedAt != null)
 
@@ -199,6 +256,67 @@ export default function AdminUsers() {
     )
   }
 
+  // Botones de acción de un usuario expandido (reenviar contraseña, aprobar DJ,
+  // membresía). Extraído del .map para acotar su complejidad; el criterio de
+  // cada acción es idéntico al original.
+  const renderUserActionButtons = (u: AdminUser) => (
+    <div className="mt-3 flex flex-wrap gap-2">
+      {(u.mustChangePassword || u.subscriptionActive) && (
+        <button
+          onClick={() => resendTempPassword(u)}
+          disabled={resendingId === u.id}
+          className="theme-soft border border-amber-400/40 text-amber-300 rounded-lg px-3 py-2 text-xs font-bold inline-flex items-center gap-1 disabled:opacity-50"
+        >
+          <Icon name="mail" className="text-sm" />
+          {resendingId === u.id ? 'Enviando...' : 'Reenviar contraseña'}
+        </button>
+      )}
+      {u.role === 'DJ' && (
+        <button
+          onClick={() => setConfirmDjAction({ user: u, approved: !u.djApproved })}
+          className={u.djApproved
+            ? 'theme-soft border border-red-400/40 text-red-300 rounded-lg px-3 py-2 text-xs font-bold'
+            : 'btn-base btn-primary rounded-lg px-3 py-2 text-xs font-bold'}
+        >
+          {u.djApproved ? 'Quitar aprobación DJ' : 'Aprobar DJ'}
+        </button>
+      )}
+      {canValidateMembership && (
+        <button
+          onClick={() => navigate(`/admin/membership/history?userId=${u.id}`)}
+          className="btn-base btn-primary rounded-lg px-3 py-2 text-xs font-bold"
+        >
+          Ver membresía
+        </button>
+      )}
+      {/* La suscripción no se activa desde aquí: activarla sin pago dejaba al
+          usuario sin fecha y sin poder iniciar sesión. El alta la produce el
+          registro del pago manual, que fija subscriptionActive,
+          subscriptionStartedAt y crea la fila de suscripción de una sola vez.
+          Así que este botón lleva a esa pantalla con el usuario ya elegido, y
+          solo queda como acción directa el inactivar.
+          "Marcar Inactiva" solo si además YA tiene pago registrado: un usuario
+          marcado activo pero sin primer pago (p.ej. alta manual) igual necesita
+          "Activar con pago" para registrar ese primer pago. */}
+      {isSubscriptionFullyActive(u) && u.paymentHistory?.length ? (
+        <button
+          onClick={() => setConfirmSubscriptionAction({ user: u, active: false })}
+          className="theme-soft border border-red-400/40 text-red-300 rounded-lg px-3 py-2 text-xs font-bold"
+        >
+          Marcar Inactiva
+        </button>
+      ) : canValidateMembership ? (
+        <button
+          onClick={() => navigate(`/admin/membership/requests?userId=${u.id}`)}
+          className="theme-soft border border-emerald-400/40 text-emerald-300 rounded-lg px-3 py-2 text-xs font-bold inline-flex items-center gap-1"
+        >
+          <Icon name="payments" className="text-sm" />
+          Activar con pago
+        </button>
+      ) : null}
+    </div>
+  )
+
   return (
     <div className="px-4 py-4 pb-28 space-y-4">
       <div className="flex items-center gap-3">
@@ -222,11 +340,25 @@ export default function AdminUsers() {
             </button>
           )}
         </div>
-        <div className="flex gap-2 mt-3 text-xs">
-          <span className="px-2 py-1 rounded-lg theme-soft">Total de usuarios: {totals.total}</span>
-          <span className="px-2 py-1 rounded-lg theme-soft">DJ: {totals.djs}</span>
-          <span className="px-2 py-1 rounded-lg theme-soft">Suscripción activa: {totals.active}</span>
-          <span className="px-2 py-1 rounded-lg theme-soft">Suscripción inactiva: {totals.inactive}</span>
+        {/* Indicadores clicables: cada uno aplica el filtro que corresponde a su propio conteo.
+            Volver a tocar el activo regresa a "Todos". */}
+        <div className="flex gap-2 mt-3 text-xs overflow-x-auto no-scrollbar">
+          {([
+            { key: 'all', label: 'Total de usuarios', value: totals.total },
+            { key: 'djs', label: 'DJ', value: totals.djs },
+            { key: 'subs_active', label: 'Suscripción activa', value: totals.active },
+            { key: 'subs_inactive', label: 'Suscripción inactiva', value: totals.inactive },
+          ] as { key: RoleFilter; label: string; value: number }[]).map((card) => (
+            <button
+              key={card.key}
+              onClick={() => setRoleFilter((prev) => (prev === card.key ? 'all' : card.key))}
+              className={`shrink-0 px-2 py-1 rounded-lg font-semibold transition-colors ${
+                roleFilter === card.key ? 'btn-primary' : 'theme-soft'
+              }`}
+            >
+              {card.label}: {card.value}
+            </button>
+          ))}
         </div>
       </div>
 
@@ -267,6 +399,12 @@ export default function AdminUsers() {
         {pagedUsers.map((u) => {
           const isExpanded = expandedIds.has(u.id)
           const hasPendingRequests = !!u.paymentRequests?.length
+          // A medio dar de alta: tiene el flag en true pero le falta alguna de las otras
+          // condiciones, así que no puede iniciar sesión y le falta que el administrador
+          // le registre el primer pago. Se marca en la fila colapsada para detectarlo sin
+          // abrir cada usuario.
+          const awaitingFirstPayment =
+            u.role !== 'ROOT' && u.subscriptionActive && !isSubscriptionFullyActive(u)
           return (
           <div key={u.id} className="theme-surface rounded-2xl p-3 border border-white/10">
             <button
@@ -275,10 +413,18 @@ export default function AdminUsers() {
               className="w-full flex items-start justify-between gap-3 text-left"
             >
               <div className="min-w-0">
-                <p className="font-bold flex items-center gap-2">
+                <p className="font-bold flex items-center gap-2 flex-wrap">
                   {u.name} {u.lastName}
                   {hasPendingRequests && (
                     <span className="w-2 h-2 rounded-full bg-amber-400 shrink-0" title="Pagos pendientes por validar" />
+                  )}
+                  {awaitingFirstPayment && (
+                    <span
+                      className="shrink-0 text-[10px] font-bold px-2 py-0.5 rounded-full border border-amber-400/40 bg-amber-500/15 text-amber-300"
+                      title="Membresía activada sin fecha: no puede iniciar sesión hasta que se le registre el primer pago manual"
+                    >
+                      Pendiente 1er pago
+                    </span>
                   )}
                 </p>
                 {isExpanded && (
@@ -287,11 +433,11 @@ export default function AdminUsers() {
                     <p className="text-xs theme-text-secondary">Rol: {u.role || 'SIN ROL'} · Cédula: {u.cedula}</p>
                     <p className="text-xs theme-text-secondary">
                       DJ aprobado: {u.djApproved ? 'Sí' : 'No'} · Suscripción:{' '}
-                      {u.role === 'ROOT'
-                        ? <span className="font-semibold">No aplica</span>
-                        : u.subscriptionActive
-                          ? <span className="text-emerald-400 font-semibold">Activa</span>
-                          : <span className="text-red-400 font-semibold">Inactiva</span>}
+                      {subscriptionBadge(u)}
+                    </p>
+                    <p className="text-xs theme-text-secondary">
+                      Membresía:{' '}
+                      <span className={`font-semibold ${membershipMeta(u).cls}`}>{membershipMeta(u).text}</span>
                     </p>
                   </>
                 )}
@@ -301,48 +447,7 @@ export default function AdminUsers() {
 
             {isExpanded && (u.role !== 'ROOT' ? (
               <>
-                {canEditUsers && (
-                <div className="mt-3 flex flex-wrap gap-2">
-                  {(u.mustChangePassword || u.subscriptionActive) && (
-                    <button
-                      onClick={() => resendTempPassword(u)}
-                      disabled={resendingId === u.id}
-                      className="theme-soft border border-amber-400/40 text-amber-300 rounded-lg px-3 py-2 text-xs font-bold inline-flex items-center gap-1 disabled:opacity-50"
-                    >
-                      <Icon name="mail" className="text-sm" />
-                      {resendingId === u.id ? 'Enviando...' : 'Reenviar contraseña'}
-                    </button>
-                  )}
-                  {u.role === 'DJ' && (
-                    <button
-                      onClick={() => setConfirmDjAction({ user: u, approved: !u.djApproved })}
-                      className={u.djApproved
-                        ? 'theme-soft border border-red-400/40 text-red-300 rounded-lg px-3 py-2 text-xs font-bold'
-                        : 'btn-base btn-primary rounded-lg px-3 py-2 text-xs font-bold'}
-                    >
-                      {u.djApproved ? 'Quitar aprobación DJ' : 'Aprobar DJ'}
-                    </button>
-                  )}
-                  {canValidateMembership && (
-                    <button
-                      onClick={() => navigate(`/admin/membership/history?userId=${u.id}`)}
-                      className="btn-base btn-primary rounded-lg px-3 py-2 text-xs font-bold"
-                    >
-                      Ver membresía
-                    </button>
-                  )}
-                  <button
-                    onClick={() => {
-                      setConfirmSubscriptionAction({ user: u, active: !u.subscriptionActive })
-                    }}
-                    className={u.subscriptionActive
-                      ? 'theme-soft border border-red-400/40 text-red-300 rounded-lg px-3 py-2 text-xs font-bold'
-                      : 'theme-soft border border-emerald-400/40 text-emerald-300 rounded-lg px-3 py-2 text-xs font-bold'}
-                  >
-                    {u.subscriptionActive ? 'Marcar Inactiva' : 'Activar suscripción'}
-                  </button>
-                </div>
-                )}
+                {canEditUsers && renderUserActionButtons(u)}
                 {!!u.paymentHistory?.length && (
                   <div className="mt-3 pt-2 border-t border-white/10">
                     <p className="text-xs font-bold uppercase tracking-wide theme-text-secondary mb-1">Histórico de pagos</p>
@@ -404,8 +509,9 @@ export default function AdminUsers() {
         <div className="fixed inset-0 z-[1200] bg-black/60 backdrop-blur-[2px] px-4 py-6 flex items-center justify-center">
           <div className="w-full max-w-md theme-surface border border-white/15 rounded-2xl p-4">
             <h3 className="text-lg font-extrabold">Confirmar acción</h3>
+            {/* Solo inactivar: el alta ocurre al registrar el pago manual. */}
             <p className="mt-2 text-sm theme-text-secondary">
-              {confirmSubscriptionAction.active ? '¿Deseas activar' : '¿Deseas marcar como inactiva'} la suscripción de{' '}
+              ¿Deseas marcar como inactiva la suscripción de{' '}
               <span className="font-semibold">
                 {confirmSubscriptionAction.user.name} {confirmSubscriptionAction.user.lastName}
               </span>
@@ -424,11 +530,7 @@ export default function AdminUsers() {
                   setConfirmSubscriptionAction(null)
                   if (action) void updateSubscription(action.user, action.active)
                 }}
-                className={`flex-1 rounded-lg px-3 py-2 text-sm font-bold theme-soft ${
-                  confirmSubscriptionAction.active
-                    ? 'border border-emerald-400/40 text-emerald-300'
-                    : 'border border-red-400/40 text-red-300'
-                }`}
+                className="flex-1 rounded-lg px-3 py-2 text-sm font-bold theme-soft border border-red-400/40 text-red-300"
               >
                 Aceptar
               </button>

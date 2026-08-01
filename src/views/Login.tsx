@@ -42,6 +42,26 @@ export default function Login() {
   const successNotice = typeof state.resetPasswordSuccess === 'string' ? state.resetPasswordSuccess : ''
   const sessionNotice = typeof state.sessionExpiredMessage === 'string' ? state.sessionExpiredMessage : ''
 
+  // Paso final común de todo login exitoso: cargar biblioteca y navegar según
+  // si el usuario debe cambiar la contraseña. Compartido por login normal,
+  // login forzado y verificación MFA.
+  const finishLogin = async (mustChangePassword?: boolean) => {
+    await fetchLibrary()
+    navigate(mustChangePassword ? '/change-password' : '/')
+  }
+
+  // Aplica el reto MFA devuelto por el backend. Devuelve true si había reto
+  // (el flujo debe detenerse), false si no.
+  const applyMfaChallenge = (
+    result: Awaited<ReturnType<typeof login>>
+  ): result is Extract<Awaited<ReturnType<typeof login>>, { mfaRequired: true }> => {
+    if (!('mfaRequired' in result)) return false
+    if (!result.challengeId) throw new Error('No se pudo iniciar la validación MFA')
+    setMfaChallenge({ id: result.challengeId, expiresAt: result.expiresAt })
+    setMfaCode('')
+    return true
+  }
+
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault()
     const normalizedEmail = email.trim().toLowerCase()
@@ -66,19 +86,12 @@ export default function Login() {
         setSessionConflict(result.deviceInfo)
         return
       }
-      if ('mfaRequired' in result) {
-        if (!result.challengeId) throw new Error('No se pudo iniciar la validación MFA')
-        setMfaChallenge({ id: result.challengeId, expiresAt: result.expiresAt })
-        setMfaCode('')
-        return
-      }
+      if (applyMfaChallenge(result)) return
       if ('termsRequired' in result) {
         navigate('/terms', { state: { email: normalizedEmail, password } })
         return
       }
-      await fetchLibrary()
-      if (result.mustChangePassword) navigate('/change-password')
-      else navigate('/')
+      await finishLogin(result.mustChangePassword)
     } catch (err: any) {
       setError(err.message)
     } finally {
@@ -92,11 +105,8 @@ export default function Login() {
     setError('')
     try {
       const result = await login(normalizedEmail, password, true)
-      if ('mfaRequired' in result) {
-        if (!result.challengeId) throw new Error('No se pudo iniciar la validación MFA')
-        setMfaChallenge({ id: result.challengeId, expiresAt: result.expiresAt })
+      if (applyMfaChallenge(result)) {
         setSessionConflict(null)
-        setMfaCode('')
         return
       }
       if ('termsRequired' in result) {
@@ -105,9 +115,7 @@ export default function Login() {
         return
       }
       if ('mustChangePassword' in result) {
-        await fetchLibrary()
-        if (result.mustChangePassword) navigate('/change-password')
-        else navigate('/')
+        await finishLogin(result.mustChangePassword)
       }
     } catch (err: any) {
       setError(err.message)
@@ -128,15 +136,159 @@ export default function Login() {
     setError('')
     try {
       const result = await verifyLoginMfa(mfaChallenge.id, code)
-      await fetchLibrary()
-      if (result.mustChangePassword) navigate('/change-password')
-      else navigate('/')
+      await finishLogin(result.mustChangePassword)
     } catch (err: any) {
       setError(err.message)
     } finally {
       setLoading(false)
     }
   }
+
+  // Las 3 tarjetas del formulario (conflicto de sesión, MFA, login normal) son
+  // mutuamente excluyentes — cada una en su propio const para que Sonar
+  // puntúe su complejidad aparte de la del componente (mismo criterio que en
+  // DjPromotions/PromotionEditorSheet/MembershipPaymentForm).
+  const renderSessionConflictCard = () => (
+    <div className="space-y-4">
+      <p className="text-sm theme-text-muted">
+        Ya tienes una sesión activa en otro dispositivo. Si continúas, esa sesión se cerrará automáticamente.
+      </p>
+
+      <div className="rounded-xl theme-surface border border-white/10 p-3 space-y-2 text-sm">
+        {sessionConflict?.userAgent && (
+          <div className="flex gap-2">
+            <Icon name="devices" className="text-base theme-text-muted shrink-0 mt-0.5" />
+            <span className="break-all theme-text-muted">{sessionConflict.userAgent.slice(0, 80)}</span>
+          </div>
+        )}
+        {sessionConflict?.ipAddress && (
+          <div className="flex gap-2">
+            <Icon name="location_on" className="text-base theme-text-muted shrink-0 mt-0.5" />
+            <span className="theme-text-muted">{sessionConflict.ipAddress}</span>
+          </div>
+        )}
+        {sessionConflict?.lastSeenAt && (
+          <div className="flex gap-2">
+            <Icon name="schedule" className="text-base theme-text-muted shrink-0 mt-0.5" />
+            <span className="theme-text-muted">
+              {new Date(sessionConflict.lastSeenAt).toLocaleString('es-VE', {
+                day: '2-digit', month: 'short', year: 'numeric',
+                hour: '2-digit', minute: '2-digit',
+              })}
+            </span>
+          </div>
+        )}
+      </div>
+
+      {error && <p className="text-red-400 text-sm">{error}</p>}
+
+      <button
+        type="button"
+        onClick={handleForceLogin}
+        disabled={loading}
+        className="w-full btn-base btn-primary py-3.5 rounded-xl flex items-center justify-center space-x-2 disabled:opacity-50 transition-opacity shadow-[0_10px_20px_rgba(158,254,60,0.28)]"
+      >
+        {loading ? (
+          <div className="flex items-center gap-2">
+            <div className="w-5 h-5 border-2 border-black border-t-transparent rounded-full animate-spin" />
+            <span className="text-sm">Cerrando sesión anterior...</span>
+          </div>
+        ) : (
+          <span>Cerrar sesión anterior y continuar</span>
+        )}
+      </button>
+      <button
+        type="button"
+        onClick={() => { setSessionConflict(null); setError('') }}
+        className="w-full text-xs theme-text-muted hover:text-xtreme-green transition-colors"
+      >
+        Cancelar
+      </button>
+    </div>
+  )
+
+  const renderMfaChallengeForm = () => (
+    <form onSubmit={handleMfaSubmit} className="space-y-4">
+      <p className="text-sm theme-text-muted">
+        Ingresa el código de Google Authenticator para completar el inicio de sesión.
+      </p>
+      <div>
+        <label className="text-xs theme-text-muted font-semibold uppercase tracking-wider">Código MFA</label>
+        <div className="mt-2">
+          <OtpInput value={mfaCode} onChange={setMfaCode} autoFocus />
+        </div>
+      </div>
+      {error && <p className="text-red-400 text-sm">{error}</p>}
+      <button type="submit" disabled={loading}
+        className="w-full btn-base btn-primary py-3.5 rounded-xl flex items-center justify-center space-x-2 disabled:opacity-50 transition-opacity mt-2 shadow-[0_10px_20px_rgba(158,254,60,0.28)]">
+        {loading ? (
+          <div className="flex items-center gap-2">
+            <div className="w-5 h-5 border-2 border-black border-t-transparent rounded-full animate-spin" />
+            <span className="text-sm">Validando...</span>
+          </div>
+        ) : (
+          <span>Validar código</span>
+        )}
+      </button>
+      <button
+        type="button"
+        onClick={() => {
+          setMfaChallenge(null)
+          setMfaCode('')
+          setError('')
+        }}
+        className="w-full text-xs theme-text-muted hover:text-xtreme-green transition-colors"
+      >
+        Volver al login
+      </button>
+    </form>
+  )
+
+  const renderLoginForm = () => (
+    <form onSubmit={handleLogin} className="space-y-4">
+      <div>
+        <label className="text-xs theme-text-muted font-semibold uppercase tracking-wider">Email</label>
+        <input
+          type="email" value={email} onChange={e => setEmail(e.target.value)}
+          placeholder="tu@email.com"
+          className="mt-1 w-full theme-surface border rounded-xl px-4 py-3 text-sm outline-none focus:border-xtreme-green transition-colors"
+        />
+      </div>
+      <div>
+        <label className="text-xs theme-text-muted font-semibold uppercase tracking-wider">Contraseña</label>
+        <div className="relative mt-1">
+          <input
+            type={showPass ? 'text' : 'password'} value={password} onChange={e => setPassword(e.target.value)}
+            placeholder="••••••••"
+            className="w-full theme-surface border rounded-xl px-4 py-3 pr-12 text-sm outline-none focus:border-xtreme-green transition-colors"
+          />
+          <button type="button" className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-500"
+            onClick={() => setShowPass(v => !v)}>
+            <Icon name={showPass ? 'visibility_off' : 'visibility'} className="text-lg" />
+          </button>
+        </div>
+        <div className="mt-2 text-right">
+          <Link to="/forgot-password" className="text-xs text-xtreme-green font-semibold hover:underline">
+            ¿Olvidaste tu contraseña?
+          </Link>
+        </div>
+      </div>
+      {successNotice && <p className="text-xtreme-green text-sm">{successNotice}</p>}
+      {sessionNotice && <p className="text-amber-300 text-sm">{sessionNotice}</p>}
+      {error && <p className="text-red-400 text-sm">{error}</p>}
+      <button type="submit" disabled={loading}
+        className="w-full btn-base btn-primary py-3.5 rounded-xl flex items-center justify-center space-x-2 disabled:opacity-50 transition-opacity mt-2 shadow-[0_10px_20px_rgba(158,254,60,0.28)]">
+        {loading ? (
+          <div className="flex items-center gap-2">
+            <div className="w-5 h-5 border-2 border-black border-t-transparent rounded-full animate-spin" />
+            <span className="text-sm">Entrando...</span>
+          </div>
+        ) : (
+          <span>Entrar</span>
+        )}
+      </button>
+    </form>
+  )
 
   return (
     <div className="min-h-screen theme-app-bg flex flex-col items-center justify-center px-6 relative overflow-hidden">
@@ -156,8 +308,8 @@ export default function Login() {
 
       <div className="relative z-10 mb-6 flex items-center gap-2 text-xs uppercase tracking-widest theme-pill rounded-full px-3 py-1.5">
 
-        <Icon name="directions_bike" className="text-xtreme-blue text-base" />
-        <span>Xtreme Bike Music</span>
+
+        <span>XB Music</span>
       </div>
 
       {/* Card */}
@@ -170,143 +322,7 @@ export default function Login() {
               : 'Iniciar sesión'}
         </h2>
 
-        {sessionConflict ? (
-          <div className="space-y-4">
-            <p className="text-sm theme-text-muted">
-              Ya tienes una sesión activa en otro dispositivo. Si continúas, esa sesión se cerrará automáticamente.
-            </p>
-
-            <div className="rounded-xl theme-surface border border-white/10 p-3 space-y-2 text-sm">
-              {sessionConflict.userAgent && (
-                <div className="flex gap-2">
-                  <Icon name="devices" className="text-base theme-text-muted shrink-0 mt-0.5" />
-                  <span className="break-all theme-text-muted">{sessionConflict.userAgent.slice(0, 80)}</span>
-                </div>
-              )}
-              {sessionConflict.ipAddress && (
-                <div className="flex gap-2">
-                  <Icon name="location_on" className="text-base theme-text-muted shrink-0 mt-0.5" />
-                  <span className="theme-text-muted">{sessionConflict.ipAddress}</span>
-                </div>
-              )}
-              {sessionConflict.lastSeenAt && (
-                <div className="flex gap-2">
-                  <Icon name="schedule" className="text-base theme-text-muted shrink-0 mt-0.5" />
-                  <span className="theme-text-muted">
-                    {new Date(sessionConflict.lastSeenAt).toLocaleString('es-VE', {
-                      day: '2-digit', month: 'short', year: 'numeric',
-                      hour: '2-digit', minute: '2-digit',
-                    })}
-                  </span>
-                </div>
-              )}
-            </div>
-
-            {error && <p className="text-red-400 text-sm">{error}</p>}
-
-            <button
-              type="button"
-              onClick={handleForceLogin}
-              disabled={loading}
-              className="w-full btn-base btn-primary py-3.5 rounded-xl flex items-center justify-center space-x-2 disabled:opacity-50 transition-opacity shadow-[0_10px_20px_rgba(158,254,60,0.28)]"
-            >
-              {loading ? (
-                <div className="flex items-center gap-2">
-                  <div className="w-5 h-5 border-2 border-black border-t-transparent rounded-full animate-spin" />
-                  <span className="text-sm">Cerrando sesión anterior...</span>
-                </div>
-              ) : (
-                <span>Cerrar sesión anterior y continuar</span>
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={() => { setSessionConflict(null); setError('') }}
-              className="w-full text-xs theme-text-muted hover:text-xtreme-green transition-colors"
-            >
-              Cancelar
-            </button>
-          </div>
-        ) : mfaChallenge ? (
-          <form onSubmit={handleMfaSubmit} className="space-y-4">
-            <p className="text-sm theme-text-muted">
-              Ingresa el código de Google Authenticator para completar el inicio de sesión.
-            </p>
-            <div>
-              <label className="text-xs theme-text-muted font-semibold uppercase tracking-wider">Código MFA</label>
-              <div className="mt-2">
-                <OtpInput value={mfaCode} onChange={setMfaCode} autoFocus />
-              </div>
-            </div>
-            {error && <p className="text-red-400 text-sm">{error}</p>}
-            <button type="submit" disabled={loading}
-              className="w-full btn-base btn-primary py-3.5 rounded-xl flex items-center justify-center space-x-2 disabled:opacity-50 transition-opacity mt-2 shadow-[0_10px_20px_rgba(158,254,60,0.28)]">
-              {loading ? (
-                <div className="flex items-center gap-2">
-                  <div className="w-5 h-5 border-2 border-black border-t-transparent rounded-full animate-spin" />
-                  <span className="text-sm">Validando...</span>
-                </div>
-              ) : (
-                <span>Validar código</span>
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setMfaChallenge(null)
-                setMfaCode('')
-                setError('')
-              }}
-              className="w-full text-xs theme-text-muted hover:text-xtreme-green transition-colors"
-            >
-              Volver al login
-            </button>
-          </form>
-        ) : (
-          <form onSubmit={handleLogin} className="space-y-4">
-            <div>
-              <label className="text-xs theme-text-muted font-semibold uppercase tracking-wider">Email</label>
-              <input
-                type="email" value={email} onChange={e => setEmail(e.target.value)}
-                placeholder="tu@email.com"
-                className="mt-1 w-full theme-surface border rounded-xl px-4 py-3 text-sm outline-none focus:border-xtreme-green transition-colors"
-              />
-            </div>
-            <div>
-              <label className="text-xs theme-text-muted font-semibold uppercase tracking-wider">Contraseña</label>
-              <div className="relative mt-1">
-                <input
-                  type={showPass ? 'text' : 'password'} value={password} onChange={e => setPassword(e.target.value)}
-                  placeholder="••••••••"
-                  className="w-full theme-surface border rounded-xl px-4 py-3 pr-12 text-sm outline-none focus:border-xtreme-green transition-colors"
-                />
-                <button type="button" className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-500"
-                  onClick={() => setShowPass(v => !v)}>
-                  <Icon name={showPass ? 'visibility_off' : 'visibility'} className="text-lg" />
-                </button>
-              </div>
-              <div className="mt-2 text-right">
-                <Link to="/forgot-password" className="text-xs text-xtreme-green font-semibold hover:underline">
-                  ¿Olvidaste tu contraseña?
-                </Link>
-              </div>
-            </div>
-            {successNotice && <p className="text-xtreme-green text-sm">{successNotice}</p>}
-            {sessionNotice && <p className="text-amber-300 text-sm">{sessionNotice}</p>}
-            {error && <p className="text-red-400 text-sm">{error}</p>}
-            <button type="submit" disabled={loading}
-              className="w-full btn-base btn-primary py-3.5 rounded-xl flex items-center justify-center space-x-2 disabled:opacity-50 transition-opacity mt-2 shadow-[0_10px_20px_rgba(158,254,60,0.28)]">
-              {loading ? (
-                <div className="flex items-center gap-2">
-                  <div className="w-5 h-5 border-2 border-black border-t-transparent rounded-full animate-spin" />
-                  <span className="text-sm">Entrando...</span>
-                </div>
-              ) : (
-                <span>Entrar</span>
-              )}
-            </button>
-          </form>
-        )}
+        {sessionConflict ? renderSessionConflictCard() : mfaChallenge ? renderMfaChallengeForm() : renderLoginForm()}
 
       </div>
     </div>

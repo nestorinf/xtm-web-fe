@@ -213,7 +213,7 @@ export const useAuthStore = create<AuthState>()(
       canUseDjMix: () => String(get().user?.role || '') === 'ROOT',
 
       refreshSession: async (options = {}) => {
-        if (refreshInFlight) return refreshInFlight
+        if (refreshInFlight != null) return refreshInFlight
         const run = async (): Promise<boolean> => {
           const res = await fetch(getAuthApiUrl('/auth/refresh'), {
             method: 'POST',

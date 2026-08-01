@@ -20,14 +20,28 @@ let buffer: DiagEntry[] = []
 let loaded = false
 let flushTimer: ReturnType<typeof setTimeout> | null = null
 
-const canUseStorage = () => typeof window !== 'undefined' && !!window.localStorage
+// En Safari, ACCEDER a window.localStorage lanza SecurityError si el almacenamiento
+// está bloqueado — no hace falta ni leer una clave. Esto se llama desde el render de
+// App.tsx (para mostrar el botón del diagnóstico), así que una excepción acá sería
+// pantalla blanca, no un fallo silencioso del player.
+const canUseStorage = () => {
+  try {
+    return typeof window !== 'undefined' && !!window.localStorage
+  } catch {
+    return false
+  }
+}
 
+// Opt-in explícito: esto se publica a producción, y encenderlo por defecto haría que
+// la app escribiera en el localStorage de todos los usuarios sin motivo. Se activa
+// desde Perfil → Diagnóstico, o con localStorage.setItem(ENABLED_KEY,'1').
 export const isPlayerDiagEnabled = (): boolean => {
   if (!canUseStorage()) return false
-  // Opt-in explícito: esto se publica a producción, y encenderlo por defecto haría
-  // que la app escribiera en el localStorage de todos los usuarios sin motivo. Se
-  // activa desde Perfil → Diagnóstico antes de la corrida a medir.
-  return window.localStorage.getItem(ENABLED_KEY) === '1'
+  try {
+    return window.localStorage.getItem(ENABLED_KEY) === '1'
+  } catch {
+    return false
+  }
 }
 
 export const setPlayerDiagEnabled = (enabled: boolean) => {
@@ -64,7 +78,21 @@ const flush = () => {
 // Se agrupan varias escrituras seguidas, pero con un plazo corto: si iOS mata la
 // pestaña mientras la pantalla está bloqueada, no queremos perder los eventos que
 // justamente describen el corte.
+//
+// Con la pantalla BLOQUEADA se escribe de inmediato, sin agrupar: iOS congela los
+// timers en background, así que un setTimeout pendiente no corre nunca y el volcado
+// quedaría esperando el próximo visibilitychange — que no llega si el sistema mata la
+// PWA antes. Justamente el escenario que se está midiendo. Son unos pocos eventos por
+// salto de ventana, así que escribir directo no es un costo relevante.
 const scheduleFlush = () => {
+  if (typeof document !== 'undefined' && document.hidden) {
+    if (flushTimer) {
+      clearTimeout(flushTimer)
+      flushTimer = null
+    }
+    flush()
+    return
+  }
   if (flushTimer) return
   flushTimer = setTimeout(flush, 400)
 }

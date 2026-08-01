@@ -33,6 +33,24 @@ const ROLE_LABELS: Record<string, string> = {
 
 type SocialKey = 'instagram' | 'facebook' | 'tiktok'
 
+const isSocialKey = (value: string): value is SocialKey =>
+  value === 'instagram' || value === 'facebook' || value === 'tiktok'
+
+// Combina las filas de redes sociales recibidas del backend sobre el estado
+// previo, respetando el mismo criterio de whitelist de redes soportadas.
+const mergeSocialRows = (
+  prev: Record<SocialKey, string>,
+  rows: { redSocial: string; username: string }[],
+): Record<SocialKey, string> => {
+  const next = { ...prev }
+  rows.forEach((row) => {
+    if (isSocialKey(row.redSocial)) {
+      next[row.redSocial] = row.username
+    }
+  })
+  return next
+}
+
 const SOCIAL_NETWORKS: { key: SocialKey; label: string; icon: string; color: string }[] = [
   { key: 'instagram', label: 'Instagram', icon: 'instagram', color: 'radial-gradient(circle at 30% 110%, #fdf497 0%, #fdf497 5%, #fd5949 45%, #d6249f 60%, #285aeb 90%)' },
   { key: 'facebook', label: 'Facebook', icon: 'f', color: '#1877F2' },
@@ -93,15 +111,7 @@ export default function Profile() {
     fetchSocialNetworks()
       .then((rows) => {
         if (!active) return
-        setSocials((prev) => {
-          const next = { ...prev }
-          rows.forEach((row) => {
-            if (row.redSocial === 'instagram' || row.redSocial === 'facebook' || row.redSocial === 'tiktok') {
-              next[row.redSocial] = row.username
-            }
-          })
-          return next
-        })
+        setSocials((prev) => mergeSocialRows(prev, rows))
       })
       .finally(() => {
         if (active) setSocialsLoading(false)

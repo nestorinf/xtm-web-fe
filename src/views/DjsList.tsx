@@ -36,12 +36,6 @@ function DjListRow({
       <div className="flex-1 min-w-0">
         <p className="font-bold truncate">{djUser.name} {djUser.lastName}</p>
         {djUser.username && <p className="text-xs text-gray-400 truncate">@{djUser.username}</p>}
-        <p className="text-[11px] text-gray-500 mt-0.5">
-          {folders === 0 && promotions === 0 && 'Sin contenido aún'}
-          {folders > 0 && `${folders} carpeta${folders === 1 ? '' : 's'}`}
-          {folders > 0 && promotions > 0 && ' · '}
-          {promotions > 0 && `${promotions} promoción${promotions === 1 ? '' : 'es'}`}
-        </p>
       </div>
       <Icon name="chevron_right" className="text-gray-500" />
     </button>
@@ -57,11 +51,7 @@ export default function DjsList() {
   // dj_master_access, que ya incluye esto) también ve al resto de DJs.
   const canViewDjDirectory = hasPermission('gen_djs_directory_view') || hasPermission('dj_master_access')
 
-  const djSharedPlaylists = useLibraryStore((s) => s.djSharedPlaylists)
-  const activePromotions = useLibraryStore((s) => s.activePromotions)
   const djsDirectory = useLibraryStore((s) => s.djsDirectory)
-  const fetchDjSharedPlaylists = useLibraryStore((s) => s.fetchDjSharedPlaylists)
-  const fetchActivePromotions = useLibraryStore((s) => s.fetchActivePromotions)
   const fetchDjsDirectory = useLibraryStore((s) => s.fetchDjsDirectory)
 
   const djSoldPlaylists = useLibraryStore((s) => s.djSoldPlaylists)
@@ -73,13 +63,15 @@ export default function DjsList() {
 
   useEffect(() => {
     setLoading(true)
+    // Solo el directorio: los contadores ya vienen ahí. Un DJ además necesita su propio
+    // contenido para su fila (ownDjEntry).
     const tasks = isDj
       ? canViewDjDirectory
-        ? [fetchDjSoldPlaylists(), fetchMyPromotions(), fetchDjSharedPlaylists(), fetchActivePromotions(), fetchDjsDirectory()]
+        ? [fetchDjSoldPlaylists(), fetchMyPromotions(), fetchDjsDirectory()]
         : [fetchDjSoldPlaylists(), fetchMyPromotions()]
-      : [fetchDjSharedPlaylists(), fetchActivePromotions(), fetchDjsDirectory()]
+      : [fetchDjsDirectory()]
     void Promise.allSettled(tasks).then(() => setLoading(false))
-  }, [isDj, canViewDjDirectory, fetchDjSharedPlaylists, fetchActivePromotions, fetchDjSoldPlaylists, fetchMyPromotions, fetchDjsDirectory])
+  }, [isDj, canViewDjDirectory, fetchDjSoldPlaylists, fetchMyPromotions, fetchDjsDirectory])
 
   // Para DJ: entrada única con su propio perfil
   const ownDjEntry = useMemo((): { djUser: UserSummary; folders: number; promotions: number } | null => {
@@ -100,35 +92,24 @@ export default function DjsList() {
   // Para instructor/admin, y para DJ con gen_djs_directory_view: lista los
   // demás DJs registrados (con o sin contenido visible aún). Un DJ nunca se
   // ve a sí mismo repetido acá — ya tiene su propia entrada en ownDjEntry.
+  // Los contadores vienen del directorio (agregados en el backend). Antes se derivaban
+  // recorriendo TODO el contenido compartido y todas las promociones activas, lo que
+  // obligaba a cargar /library/dj-sold/shared —carpetas con sus pistas— solo para pintar
+  // dos números: en producción se pasaba del timeout y la lista quedaba sin carpetas.
   const djs = useMemo(() => {
     if (isDj && !canViewDjDirectory) return []
     const ownId = isDj ? String(authUser?.id || '') : ''
-    const map = new Map<string, { djUser: UserSummary; folders: number; promotions: number }>()
-    djsDirectory.forEach((u) => {
-      const id = String(u.id)
-      if (!id || id === ownId) return
-      map.set(id, { djUser: u, folders: 0, promotions: 0 })
-    })
-    djSharedPlaylists
-      .filter((pl) => pl.isPublic)
-      .forEach((pl) => {
-        const id = String(pl.djUser.id)
-        if (id === ownId) return
-        const entry = map.get(id) || { djUser: pl.djUser, folders: 0, promotions: 0 }
-        entry.folders += 1
-        map.set(id, entry)
-      })
-    activePromotions.forEach((promo) => {
-      const id = String(promo.djUser.id)
-      if (id === ownId) return
-      const entry = map.get(id) || { djUser: promo.djUser, folders: 0, promotions: 0 }
-      entry.promotions += 1
-      map.set(id, entry)
-    })
-    return Array.from(map.values()).sort((a, b) =>
-      `${a.djUser.name} ${a.djUser.lastName}`.localeCompare(`${b.djUser.name} ${b.djUser.lastName}`)
-    )
-  }, [isDj, canViewDjDirectory, authUser?.id, djSharedPlaylists, activePromotions, djsDirectory])
+    return djsDirectory
+      .filter((u) => String(u.id) && String(u.id) !== ownId)
+      .map((u) => ({
+        djUser: u,
+        folders: u.folderCount ?? 0,
+        promotions: u.promotionCount ?? 0,
+      }))
+      .sort((a, b) =>
+        `${a.djUser.name} ${a.djUser.lastName}`.localeCompare(`${b.djUser.name} ${b.djUser.lastName}`)
+      )
+  }, [isDj, canViewDjDirectory, authUser?.id, djsDirectory])
 
   // No-DJ: una sola lista plana, como siempre. DJ: su propia fila separada del
   // resto con un encabezado "Otros DJs" (solo si además puede verlos).

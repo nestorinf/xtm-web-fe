@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from 'react'
-import DatePicker from 'react-datepicker'
-import 'react-datepicker/dist/react-datepicker.css'
+import { useRef, useState } from 'react'
+import Backdrop from './Backdrop'
+import WheelDatePicker from './WheelDatePicker'
 import {
   type PromotionEditorState,
   parseDateInputValue,
@@ -103,8 +103,12 @@ export default function PromotionEditorSheet({
   )
 
   const todayDate = toStartOfDay(new Date())
-  const tomorrowDate = new Date(todayDate)
-  tomorrowDate.setDate(tomorrowDate.getDate() + 1)
+  // La fecha de lanzamiento acepta cualquier día del mes en curso (aunque ya haya pasado) y de
+  // los meses siguientes, hasta el 31 de diciembre de este año. El mínimo es el día 1 del mes
+  // actual — no "hoy" — para que la rueda de días muestre el mes completo (1–31), no solo los
+  // días restantes. No se pueden programar promociones para años siguientes.
+  const startOfMonthDate = toStartOfDay(new Date(todayDate.getFullYear(), todayDate.getMonth(), 1))
+  const endOfYearDate = toStartOfDay(new Date(todayDate.getFullYear(), 11, 31))
 
   const onTouchStart = (e: React.TouchEvent) => {
     startYRef.current = e.touches[0]?.clientY ?? null
@@ -164,9 +168,101 @@ export default function PromotionEditorSheet({
     ? 'calc(max(env(safe-area-inset-bottom),12px) + 140px)'
     : 'calc(max(env(safe-area-inset-bottom),12px) + 76px)'
 
+  // Precio: carpeta pública siempre gratis; privada se resuelve por Tipo de promoción.
+  // Aparte para que Sonar puntúe su complejidad separada de la del componente.
+  const renderPriceField = () =>
+    editor.isPublicFolder ? (
+      <>
+        <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Precio</label>
+        <div className="relative mt-1 mb-1">
+          <span className="absolute left-4 top-1/2 -translate-y-1/2 text-gray-400 text-sm font-bold">$</span>
+          <input
+            type="text"
+            value="0,00"
+            disabled
+            className="w-full bg-[#222] rounded-lg pl-8 pr-4 py-3 border border-gray-700 outline-none disabled:opacity-60 disabled:cursor-not-allowed"
+          />
+        </div>
+        <p className="text-[11px] text-gray-500 mb-3">Carpeta pública: se entrega gratis a todos los instructores.</p>
+      </>
+    ) : (
+      <>
+        <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Tipo de promoción *</label>
+        <select
+          value={editor.promotionTypeId}
+          onChange={(e) => onChange({ promotionTypeId: e.target.value })}
+          className={`w-full mt-1 mb-1 bg-[#222] rounded-lg px-4 py-3 border outline-none ${
+            errors?.promotionTypeId ? 'border-red-500' : 'border-gray-700 focus:border-xtreme-green'
+          }`}
+        >
+          <option value="">Selecciona un tipo…</option>
+          {promotionTypes.map((t) => (
+            <option key={t.id} value={t.id}>{t.name}</option>
+          ))}
+        </select>
+        {errors?.promotionTypeId && <p className="text-[11px] text-red-400 mt-1">{errors.promotionTypeId}</p>}
+        {editor.promotionTypeId && selectedTypeConfigs.length > 0 && (
+          <div className="mt-2 mb-3 flex flex-wrap gap-1.5">
+            {selectedTypeConfigs.map((c) => (
+              <span key={c.id} className="px-2 py-0.5 rounded-full text-xs font-bold bg-xtreme-green/15 border border-xtreme-green/30 text-xtreme-green">
+                {c.currency?.iso4217}: ${formatAmount(c.amount)}
+              </span>
+            ))}
+          </div>
+        )}
+        {editor.promotionTypeId && selectedTypeConfigs.length === 0 && (
+          <p className="text-[11px] text-amber-400 mt-1 mb-3">Este tipo no tiene precios configurados todavía.</p>
+        )}
+        {!editor.promotionTypeId && !errors?.promotionTypeId && <div className="mb-3" />}
+      </>
+    )
+
+  // Aparte por el mismo motivo que renderPriceField.
+  const renderVoidModal = () =>
+    voidModalOpen && (
+      <div className="fixed inset-0 z-[300] flex items-center justify-center px-4">
+        <Backdrop className="absolute inset-0 bg-black/60" onClose={() => !voidSubmitting && setVoidModalOpen(false)} />
+        <div className="relative w-full sm:max-w-sm max-h-[85dvh] overflow-y-auto liquid-glass-strong rounded-2xl border border-white/10 p-5">
+          <h4 className="font-bold text-lg mb-1">Anular promoción</h4>
+          <p className="text-xs text-gray-400 mb-3">
+            Esta acción no se puede deshacer. La carpeta quedará libre para crear una nueva promoción sobre ella.
+            Quienes ya hayan comprado y recibido la pista conservan su acceso — no se les quita nada.
+          </p>
+          <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Motivo *</label>
+          <textarea
+            autoFocus
+            value={voidReason}
+            onChange={(e) => { setVoidReason(e.target.value); setVoidError('') }}
+            placeholder="¿Por qué se anula esta promoción?"
+            rows={3}
+            className={`w-full mt-1 mb-1 bg-[#222] rounded-lg px-4 py-3 border outline-none resize-none ${
+              voidError ? 'border-red-500' : 'border-gray-700 focus:border-xtreme-green'
+            }`}
+          />
+          {voidError && <p className="text-[11px] text-red-400 mb-2">{voidError}</p>}
+          <div className="grid grid-cols-2 gap-2 mt-3">
+            <button
+              onClick={() => setVoidModalOpen(false)}
+              disabled={voidSubmitting}
+              className="w-full theme-soft theme-text-primary font-bold py-3 rounded-xl disabled:opacity-60"
+            >
+              Cancelar
+            </button>
+            <button
+              onClick={() => void handleVoidSubmit()}
+              disabled={voidSubmitting}
+              className="w-full bg-red-600 text-white font-bold py-3 rounded-xl disabled:opacity-60 flex items-center justify-center gap-1.5"
+            >
+              {voidSubmitting ? <><Icon name="autorenew" className="text-[16px] animate-spin" />Anulando…</> : 'Anular'}
+            </button>
+          </div>
+        </div>
+      </div>
+    )
+
   return (
     <div className="fixed inset-x-0 bottom-0 top-[56px] z-[270] flex flex-col justify-end">
-      <div className="absolute inset-0 bg-black/50" onClick={onClose} />
+      <Backdrop className="absolute inset-0 bg-black/50" onClose={onClose} />
       <div
         className="relative liquid-glass-strong rounded-t-2xl px-5 pt-2 max-h-[80vh] overflow-y-auto no-scrollbar overscroll-contain"
         style={{
@@ -253,96 +349,22 @@ export default function PromotionEditorSheet({
         )}
 
         {/* Precio: carpeta pública siempre gratis; privada se resuelve por Tipo de promoción */}
-        {editor.isPublicFolder ? (
-          <>
-            <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Precio</label>
-            <div className="relative mt-1 mb-1">
-              <span className="absolute left-4 top-1/2 -translate-y-1/2 text-gray-400 text-sm font-bold">$</span>
-              <input
-                type="text"
-                value="0,00"
-                disabled
-                className="w-full bg-[#222] rounded-lg pl-8 pr-4 py-3 border border-gray-700 outline-none disabled:opacity-60 disabled:cursor-not-allowed"
-              />
-            </div>
-            <p className="text-[11px] text-gray-500 mb-3">Carpeta pública: se entrega gratis a todos los instructores.</p>
-          </>
-        ) : (
-          <>
-            <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Tipo de promoción *</label>
-            <select
-              value={editor.promotionTypeId}
-              onChange={(e) => onChange({ promotionTypeId: e.target.value })}
-              className={`w-full mt-1 mb-1 bg-[#222] rounded-lg px-4 py-3 border outline-none ${
-                errors?.promotionTypeId ? 'border-red-500' : 'border-gray-700 focus:border-xtreme-green'
-              }`}
-            >
-              <option value="">Selecciona un tipo…</option>
-              {promotionTypes.map((t) => (
-                <option key={t.id} value={t.id}>{t.name}</option>
-              ))}
-            </select>
-            {errors?.promotionTypeId && <p className="text-[11px] text-red-400 mt-1">{errors.promotionTypeId}</p>}
-            {editor.promotionTypeId && selectedTypeConfigs.length > 0 && (
-              <div className="mt-2 mb-3 flex flex-wrap gap-1.5">
-                {selectedTypeConfigs.map((c) => (
-                  <span key={c.id} className="px-2 py-0.5 rounded-full text-xs font-bold bg-xtreme-green/15 border border-xtreme-green/30 text-xtreme-green">
-                    {c.currency?.iso4217}: ${formatAmount(c.amount)}
-                  </span>
-                ))}
-              </div>
-            )}
-            {editor.promotionTypeId && selectedTypeConfigs.length === 0 && (
-              <p className="text-[11px] text-amber-400 mt-1 mb-3">Este tipo no tiene precios configurados todavía.</p>
-            )}
-            {!editor.promotionTypeId && !errors?.promotionTypeId && <div className="mb-3" />}
-          </>
-        )}
+        {renderPriceField()}
 
-        {/* Fechas */}
-        <div className={restrictToPricing ? 'mb-4' : 'grid grid-cols-2 gap-3 mb-4'}>
-          <div>
-            <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Lanzamiento *</label>
-            <DatePicker
-              selected={parseDateInputValue(editor.releaseDate)}
-              onChange={(date) => onChange({ releaseDate: formatDateInputValue(date as Date | null) })}
-              dateFormat="yyyy-MM-dd"
-              minDate={todayDate}
-              showMonthDropdown
-              showYearDropdown
-              dropdownMode="select"
-              className="w-full mt-1 theme-surface rounded-lg px-3 py-2.5 border focus:border-xtreme-green outline-none"
-              calendarClassName="xtm-datepicker theme-surface border border-white/10"
-              popperClassName="z-[290]"
-              autoComplete="off"
-            />
-            {errors?.releaseDate && <p className="text-[11px] text-red-400 mt-1">{errors.releaseDate}</p>}
-          </div>
-          {!restrictToPricing && (
-            <div>
-              <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Fin (opcional)</label>
-              <DatePicker
-                selected={parseDateInputValue(editor.endDate)}
-                onChange={(date) => onChange({ endDate: formatDateInputValue(date as Date | null) })}
-                dateFormat="yyyy-MM-dd"
-                minDate={tomorrowDate}
-                showMonthDropdown
-                showYearDropdown
-                dropdownMode="select"
-                isClearable
-                placeholderText="Sin fecha"
-                className="w-full mt-1 theme-surface rounded-lg px-3 py-2.5 border focus:border-xtreme-green outline-none"
-                calendarClassName="xtm-datepicker theme-surface border border-white/10"
-                popperClassName="z-[290]"
-                autoComplete="off"
-              />
-              {!!editor.endDate && (
-                <button type="button" onClick={() => onChange({ endDate: '' })} className="mt-1 inline-flex items-center gap-1 text-[11px] text-gray-500 hover:text-gray-300">
-                  <Icon name="event_busy" className="text-[13px]" /> Limpiar
-                </button>
-              )}
-            </div>
-          )}
+        {/* Fecha de lanzamiento (la fecha de fin quedó oculta: se acepta cualquier día del año
+            en curso, desde hoy hasta el 31 de diciembre). */}
+        <div className="mb-4">
+          <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Lanzamiento *</label>
+          <WheelDatePicker
+            value={parseDateInputValue(editor.releaseDate)}
+            onChange={(date) => onChange({ releaseDate: formatDateInputValue(date) })}
+            minDate={startOfMonthDate}
+            maxDate={endOfYearDate}
+            placeholder="Fecha de lanzamiento"
+            className="mt-1 theme-surface rounded-lg px-3 py-2.5 border"
+            invalid={!!errors?.releaseDate}
+          />
+          {errors?.releaseDate && <p className="text-[11px] text-red-400 mt-1">{errors.releaseDate}</p>}
         </div>
 
         {/* Toggles */}
@@ -401,46 +423,7 @@ export default function PromotionEditorSheet({
         </div>
       </div>
 
-      {voidModalOpen && (
-        <div className="fixed inset-0 z-[300] flex items-center justify-center px-4">
-          <div className="absolute inset-0 bg-black/60" onClick={() => !voidSubmitting && setVoidModalOpen(false)} />
-          <div className="relative w-full sm:max-w-sm max-h-[85dvh] overflow-y-auto liquid-glass-strong rounded-2xl border border-white/10 p-5">
-            <h4 className="font-bold text-lg mb-1">Anular promoción</h4>
-            <p className="text-xs text-gray-400 mb-3">
-              Esta acción no se puede deshacer. La carpeta quedará libre para crear una nueva promoción sobre ella.
-              Quienes ya hayan comprado y recibido la pista conservan su acceso — no se les quita nada.
-            </p>
-            <label className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Motivo *</label>
-            <textarea
-              autoFocus
-              value={voidReason}
-              onChange={(e) => { setVoidReason(e.target.value); setVoidError('') }}
-              placeholder="¿Por qué se anula esta promoción?"
-              rows={3}
-              className={`w-full mt-1 mb-1 bg-[#222] rounded-lg px-4 py-3 border outline-none resize-none ${
-                voidError ? 'border-red-500' : 'border-gray-700 focus:border-xtreme-green'
-              }`}
-            />
-            {voidError && <p className="text-[11px] text-red-400 mb-2">{voidError}</p>}
-            <div className="grid grid-cols-2 gap-2 mt-3">
-              <button
-                onClick={() => setVoidModalOpen(false)}
-                disabled={voidSubmitting}
-                className="w-full theme-soft theme-text-primary font-bold py-3 rounded-xl disabled:opacity-60"
-              >
-                Cancelar
-              </button>
-              <button
-                onClick={() => void handleVoidSubmit()}
-                disabled={voidSubmitting}
-                className="w-full bg-red-600 text-white font-bold py-3 rounded-xl disabled:opacity-60 flex items-center justify-center gap-1.5"
-              >
-                {voidSubmitting ? <><Icon name="autorenew" className="text-[16px] animate-spin" />Anulando…</> : 'Anular'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {renderVoidModal()}
     </div>
   )
 }

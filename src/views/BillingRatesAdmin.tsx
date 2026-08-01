@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import DatePicker from 'react-datepicker'
-import 'react-datepicker/dist/react-datepicker.css'
+import WheelDatePicker from '../components/WheelDatePicker'
 import { useLibraryStore, formatCurrencySelectorLabel, type BillingRateItem } from '../stores/libraryStore'
 import { parseDateInputValue, formatDateInputValue, formatDateDisplay } from '../utils/promotionHelpers'
 import { useAuthStore } from '../stores/authStore'
@@ -46,6 +45,8 @@ export default function BillingRatesAdmin() {
   const previewBillingRate = useLibraryStore((s) => s.previewBillingRate)
   const createBillingRate = useLibraryStore((s) => s.createBillingRate)
   const updateBillingRate = useLibraryStore((s) => s.updateBillingRate)
+  const billingRatesHealth = useLibraryStore((s) => s.billingRatesHealth)
+  const fetchBillingRatesHealth = useLibraryStore((s) => s.fetchBillingRatesHealth)
   const hasPermission = useAuthStore((s) => s.hasPermission)
   const canCreate = hasPermission('gen_billing_rate_create')
   const canEdit = hasPermission('gen_billing_rate_edit')
@@ -66,16 +67,33 @@ export default function BillingRatesAdmin() {
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({})
   const [toast, setToast] = useState('')
 
+  const [activatingId, setActivatingId] = useState('')
+
   const showToast = (msg: string) => {
     setToast(msg)
     setTimeout(() => setToast(''), 2500)
+  }
+
+  // Activar la tasa pendiente del banner. Reusa PATCH /rates/:id, que ya apaga las demás
+  // available de esa moneda en transacción.
+  const handleActivatePending = async (rateId: string) => {
+    setActivatingId(rateId)
+    try {
+      await updateBillingRate(rateId, { available: true })
+      await fetchBillingRatesHealth()
+      showToast('Tasa activada')
+    } catch (e: any) {
+      showToast(e?.message || 'No se pudo activar la tasa')
+    } finally {
+      setActivatingId('')
+    }
   }
 
   useEffect(() => {
     void (async () => {
       setLoading(true)
       try {
-        await Promise.all([fetchCurrencies(), fetchBillingRates()])
+        await Promise.all([fetchCurrencies(), fetchBillingRates(), fetchBillingRatesHealth()])
       } catch (e: any) {
         setError(e?.message || 'No se pudo cargar la información')
       } finally {
@@ -162,10 +180,9 @@ export default function BillingRatesAdmin() {
     }
   }
 
-  const handleSubmit = async () => {
-    setFormError('')
-    const average = Number(form.average)
-    const rateName = form.rateName.trim()
+  // Valida el formulario (y, si aplica, la tasa inversa). Pura respecto al
+  // estado: recibe los valores actuales y devuelve los errores por campo.
+  const buildRateFieldErrors = (rateName: string, average: number): FieldErrors => {
     const errors: FieldErrors = {
       currencyId: !editing && !form.currencyId ? 'Selecciona una moneda' : undefined,
       rateName: !rateName ? 'Ingresa el nombre de la tasa' : (rateName.length > 10 ? 'Máximo 10 caracteres' : undefined),
@@ -177,37 +194,54 @@ export default function BillingRatesAdmin() {
       errors.inverseCurrencyId = !inverse.currencyId ? 'Selecciona la moneda de la tasa inversa' : undefined
       errors.inverseAverage = !inverseAverage || inverseAverage <= 0 ? 'Ingresa un promedio válido' : undefined
     }
+    return errors
+  }
+
+  // Persiste la tasa (edición o creación + tasa inversa opcional) y notifica
+  // el resultado. Mismo comportamiento que tenía inline en handleSubmit.
+  const saveRate = async (rateName: string, average: number) => {
+    if (editing) {
+      await updateBillingRate(editing.id, {
+        rateName,
+        average,
+        dateRate: form.dateRate,
+        available: form.available,
+      })
+      showToast('Tasa actualizada')
+      return
+    }
+    // Este formulario no expone "disponible": el backend decide por la fecha — de hoy nace
+    // disponible y releva a la anterior; de otro día nace pendiente.
+    await createBillingRate({
+      currencyId: form.currencyId,
+      rateName,
+      average,
+      dateRate: form.dateRate,
+    })
+    if (inverse.enabled) {
+      await createBillingRate({
+        currencyId: inverse.currencyId,
+        rateName,
+        average: Number(inverse.average),
+        dateRate: inverse.dateRate || undefined,
+      })
+    }
+    showToast(inverse.enabled ? 'Tasa y tasa inversa creadas' : 'Tasa creada')
+  }
+
+  const handleSubmit = async () => {
+    setFormError('')
+    const average = Number(form.average)
+    const rateName = form.rateName.trim()
+    const errors = buildRateFieldErrors(rateName, average)
     setFieldErrors(errors)
     if (Object.values(errors).some(Boolean)) return
     setSubmitting(true)
     try {
-      if (editing) {
-        await updateBillingRate(editing.id, {
-          rateName,
-          average,
-          dateRate: form.dateRate,
-          available: form.available,
-        })
-        showToast('Tasa actualizada')
-      } else {
-        // Las tasas siempre nacen "disponibles" — ese campo ya no se expone
-        // en este formulario, el backend lo fuerza igual como respaldo.
-        await createBillingRate({
-          currencyId: form.currencyId,
-          rateName,
-          average,
-          dateRate: form.dateRate,
-        })
-        if (inverse.enabled) {
-          await createBillingRate({
-            currencyId: inverse.currencyId,
-            rateName,
-            average: Number(inverse.average),
-            dateRate: inverse.dateRate || undefined,
-          })
-        }
-        showToast(inverse.enabled ? 'Tasa y tasa inversa creadas' : 'Tasa creada')
-      }
+      await saveRate(rateName, average)
+      // El banner de cobro detenido se deriva del backend, así que hay que refrescarlo para
+      // que desaparezca (o siga) según lo que acabó de pasar.
+      await fetchBillingRatesHealth()
       resetForm()
     } catch (e: any) {
       setFormError(e?.message || 'No se pudo guardar la tasa de cambio')
@@ -231,6 +265,47 @@ export default function BillingRatesAdmin() {
       </div>
 
       <div className="px-4 mt-4 space-y-4">
+        {/* Banner de cobro detenido. Se deriva en vivo del backend, así que desaparece solo en
+            cuanto se carga o activa la tasa — no hay estado que sincronizar. */}
+        {(billingRatesHealth?.stale.length || 0) > 0 && (
+          <div className="rounded-2xl border border-amber-400/40 bg-amber-400/10 p-4 space-y-2">
+            <div className="flex items-start gap-2">
+              <Icon name="warning" className="text-amber-300 text-[20px]" />
+              <div className="flex-1">
+                <p className="text-sm font-bold text-amber-200">Se debe cargar la tasa del día</p>
+                <p className="text-xs text-amber-200/80 mt-0.5">
+                  El cobro de membresías y promociones está detenido en estas monedas.
+                </p>
+              </div>
+            </div>
+            {billingRatesHealth!.stale.map((item) => (
+              <div key={item.currencyId} className="flex items-center justify-between gap-2 pt-1">
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold truncate">
+                    {item.currency} <span className="theme-text-secondary">({item.iso4217})</span>
+                  </p>
+                  <p className="text-[11px] theme-text-secondary">
+                    {item.availableRate
+                      ? `Vigente: ${item.availableRate.average} · ${item.availableRate.dateRate ? formatDateDisplay(item.availableRate.dateRate.slice(0, 10)) : 'sin fecha'}`
+                      : 'Sin tasa disponible'}
+                  </p>
+                </div>
+                {/* El worker pudo haber creado ya la tasa de hoy sin activarla: activarla de un
+                    clic evita que el admin tenga que buscar y teclear el valor otra vez. */}
+                {item.pendingRate && canEdit && (
+                  <button
+                    onClick={() => void handleActivatePending(item.pendingRate!.id)}
+                    disabled={activatingId === item.pendingRate.id}
+                    className="shrink-0 px-3 py-1.5 rounded-lg bg-xtreme-green text-black text-xs font-bold transition-opacity disabled:opacity-50"
+                  >
+                    {activatingId === item.pendingRate.id ? 'Activando…' : `Activar ${item.pendingRate.average}`}
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+
         {(editing ? canEdit : canCreate) && (
           <div className="theme-surface border border-white/10 rounded-2xl p-4 space-y-2">
             <p className="text-sm font-bold">{editing ? 'Editar tasa' : 'Nueva tasa'}</p>
@@ -290,24 +365,17 @@ export default function BillingRatesAdmin() {
               {fieldErrors.average && <p className="text-xs text-red-400 mt-1">{fieldErrors.average}</p>}
             </div>
             <div>
-              <DatePicker
-                selected={parseDateInputValue(form.dateRate)}
+              <WheelDatePicker
+                value={parseDateInputValue(form.dateRate)}
                 onChange={(date) => {
-                  const nextDateRate = formatDateInputValue(date as Date | null)
+                  const nextDateRate = formatDateInputValue(date)
                   setForm((prev) => ({ ...prev, dateRate: nextDateRate }))
                   setFieldErrors((prev) => ({ ...prev, dateRate: undefined }))
                   setInverse((prev) => (inverseDateTouched ? prev : { ...prev, dateRate: nextDateRate }))
                 }}
-                dateFormat="yyyy-MM-dd"
-                placeholderText="Fecha de la tasa"
-                showMonthDropdown
-                showYearDropdown
-                dropdownMode="select"
-                className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
-                calendarClassName="xtm-datepicker theme-surface border border-white/10"
-                popperClassName="z-[290]"
-                autoComplete="off"
-                wrapperClassName="w-full"
+                placeholder="Fecha de la tasa"
+                className="theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
+                invalid={!!fieldErrors.dateRate}
               />
               {fieldErrors.dateRate && <p className="text-xs text-red-400 mt-1">{fieldErrors.dateRate}</p>}
             </div>
@@ -330,7 +398,8 @@ export default function BillingRatesAdmin() {
               </>
             ) : (
               <p className="text-xs theme-text-secondary">
-                Las tasas se crean siempre como disponibles.
+                Si la fecha es de hoy, la tasa queda disponible y reemplaza a la anterior. Si es
+                de otro día, queda pendiente hasta que la actives.
               </p>
             )}
 
@@ -387,23 +456,15 @@ export default function BillingRatesAdmin() {
                       {fieldErrors.inverseAverage && <p className="text-xs text-red-400 mt-1">{fieldErrors.inverseAverage}</p>}
                     </div>
                     <div>
-                      <DatePicker
-                        selected={parseDateInputValue(inverse.dateRate)}
+                      <WheelDatePicker
+                        value={parseDateInputValue(inverse.dateRate)}
                         onChange={(date) => {
                           setInverseDateTouched(true)
-                          setInverse((prev) => ({ ...prev, dateRate: formatDateInputValue(date as Date | null) }))
+                          setInverse((prev) => ({ ...prev, dateRate: formatDateInputValue(date) }))
                         }}
-                        dateFormat="yyyy-MM-dd"
-                        placeholderText="Fecha (opcional)"
-                        showMonthDropdown
-                        showYearDropdown
-                        dropdownMode="select"
-                        isClearable
-                        className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
-                        calendarClassName="xtm-datepicker theme-surface border border-white/10"
-                        popperClassName="z-[290]"
-                        autoComplete="off"
-                        wrapperClassName="w-full"
+                        placeholder="Fecha (opcional)"
+                        clearable
+                        className="theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
                       />
                     </div>
                   </div>

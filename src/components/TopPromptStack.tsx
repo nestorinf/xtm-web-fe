@@ -22,12 +22,9 @@ const toneClass = (tone: TopPromptItem['tone'] = 'info') => {
   return 'border-xtreme-green/20 bg-xtreme-green/15 text-xtreme-green'
 }
 
-export const topPromptStackOffsetClass = (count: number) => {
-  if (count <= 0) return 'pt-[56px]'
-  if (count === 1) return 'pt-[122px]'
-  if (count === 2) return 'pt-[184px]'
-  return 'pt-[246px]'
-}
+// `topPromptStackOffsetClass` se mudó a `utils/topPromptLayout.ts`: exportar una función
+// no-componente desde acá rompía Fast Refresh y forzaba recarga completa de la app.
+// No volver a agregar exports que no sean componentes en este archivo.
 
 export default function TopPromptStack({ prompts }: { prompts: TopPromptItem[] }) {
   if (!prompts.length) return null

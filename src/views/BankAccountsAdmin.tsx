@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useLibraryStore, type BankAccountItem, type BankAccountClassification, formatCurrencySelectorLabel } from '../stores/libraryStore'
 import { useAuthStore } from '../stores/authStore'
-import { formatDateDisplay } from '../utils/promotionHelpers'
+import { formatTimestampDisplay } from '../utils/promotionHelpers'
 
 const Icon = ({ name, className = '' }: { name: string; className?: string }) => (
   <span className={`material-icons ${className}`}>{name}</span>
@@ -39,6 +39,41 @@ type FieldErrors = {
 const ACCOUNT_TYPES = ['Corriente', 'Ahorro', 'Digital']
 const PHONE_PREFIXES = ['0424', '0412', '0422', '0414', '0416', '0426']
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+
+// Valida los campos exclusivos de cuenta NO extranjera-digital.
+const validateNonForeignDigitalFields = (form: AccountForm, errors: FieldErrors) => {
+  if (!form.accountType.trim()) errors.accountType = 'El tipo de cuenta es requerido'
+  if (!form.accountDocument.trim()) errors.accountDocument = 'El número de documento es requerido'
+}
+
+// Valida los campos exclusivos de cuenta digital (Binance, Zelle, etc.) vs.
+// cuenta bancaria tradicional — son mutuamente excluyentes.
+const validatePaymentMethodFields = (form: AccountForm, errors: FieldErrors) => {
+  if (form.isDigital) {
+    if (!form.providerName.trim()) errors.providerName = 'El nombre de la cuenta (ej. Binance, Zelle) es requerido'
+    if (!form.email.trim()) errors.email = 'El email es requerido para una cuenta digital'
+    else if (!EMAIL_REGEX.test(form.email.trim())) errors.email = 'El email no tiene un formato válido'
+  } else {
+    if (!form.bankId) errors.bankId = 'Selecciona un banco'
+    if (!form.accountNumber.trim()) errors.accountNumber = 'El número de cuenta es requerido'
+  }
+}
+
+// Validación pura del formulario de cuenta bancaria. Devuelve el mapa de errores
+// (vacío si es válido). Extraída de handleSubmit y dividida por grupo de campos
+// para acotar su complejidad; las reglas son idénticas a las originales.
+const validateBankAccountForm = (form: AccountForm, phoneNumber: string): FieldErrors => {
+  const errors: FieldErrors = {}
+  const isForeignDigital = form.isDigital && form.isForeign
+  if (!form.companyName.trim()) errors.companyName = 'La razón social es requerida'
+  if (phoneNumber.length !== 7) errors.phone = 'El número de teléfono debe tener 7 dígitos'
+  if (!isForeignDigital) validateNonForeignDigitalFields(form, errors)
+  validatePaymentMethodFields(form, errors)
+  if (form.classification === 'MEMBERSHIP' && !form.paymentTypeIds.length) {
+    errors.paymentTypeIds = 'Selecciona al menos un tipo de pago'
+  }
+  return errors
+}
 
 const EMPTY_FORM: AccountForm = {
   bankId: '',
@@ -180,24 +215,7 @@ export default function BankAccountsAdmin() {
 
   const handleSubmit = async () => {
     setFormError('')
-    const errors: FieldErrors = {}
-    if (!form.companyName.trim()) errors.companyName = 'La razón social es requerida'
-    if (phoneNumber.length !== 7) errors.phone = 'El número de teléfono debe tener 7 dígitos'
-    if (!isForeignDigital) {
-      if (!form.accountType.trim()) errors.accountType = 'El tipo de cuenta es requerido'
-      if (!form.accountDocument.trim()) errors.accountDocument = 'El número de documento es requerido'
-    }
-    if (form.isDigital) {
-      if (!form.providerName.trim()) errors.providerName = 'El nombre de la cuenta (ej. Binance, Zelle) es requerido'
-      if (!form.email.trim()) errors.email = 'El email es requerido para una cuenta digital'
-      else if (!EMAIL_REGEX.test(form.email.trim())) errors.email = 'El email no tiene un formato válido'
-    } else {
-      if (!form.bankId) errors.bankId = 'Selecciona un banco'
-      if (!form.accountNumber.trim()) errors.accountNumber = 'El número de cuenta es requerido'
-    }
-    if (form.classification === 'MEMBERSHIP' && !form.paymentTypeIds.length) {
-      errors.paymentTypeIds = 'Selecciona al menos un tipo de pago'
-    }
+    const errors = validateBankAccountForm(form, phoneNumber)
     setFieldErrors(errors)
     if (Object.keys(errors).length > 0) return
     setSubmitting(true)
@@ -508,7 +526,7 @@ export default function BankAccountsAdmin() {
             <span className="text-sm">Activa</span>
           </label>
           {editing?.createdAt && (
-            <p className="text-xs theme-text-secondary">Creada: {formatDateDisplay(editing.createdAt)}</p>
+            <p className="text-xs theme-text-secondary">Creada: {formatTimestampDisplay(editing.createdAt)}</p>
           )}
 
           <div className="flex gap-2 pt-1">

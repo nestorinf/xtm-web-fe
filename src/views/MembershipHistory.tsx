@@ -9,12 +9,14 @@ const Icon = ({ name, className = '' }: { name: string; className?: string }) =>
 
 const PAGE_SIZE = 10
 
-const statusMeta = (status: 'PENDING' | 'APPROVED' | 'REJECTED') =>
+const statusMeta = (status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'DUPLICATE') =>
   status === 'APPROVED'
     ? { label: 'Validado', cls: 'text-emerald-300 bg-emerald-500/15 border-emerald-400/25' }
     : status === 'REJECTED'
       ? { label: 'Rechazado', cls: 'text-red-300 bg-red-500/15 border-red-400/25' }
-      : { label: 'Pendiente', cls: 'text-amber-300 bg-amber-500/15 border-amber-400/25' }
+      : status === 'DUPLICATE'
+        ? { label: 'Duplicado', cls: 'text-orange-300 bg-orange-500/15 border-orange-400/25' }
+        : { label: 'Pendiente', cls: 'text-amber-300 bg-amber-500/15 border-amber-400/25' }
 
 // Historial completo de membresía de UN usuario ("Ver membresía" en AdminUsers):
 // todas sus solicitudes de pago sin importar el estado, en una simple lista de

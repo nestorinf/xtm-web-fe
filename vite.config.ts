@@ -15,8 +15,8 @@ export default defineConfig({
       registerType: 'prompt',
       includeAssets: ['favicon.ico', 'pwa-192x192.png', 'pwa-512x512.png'],
       manifest: {
-        name: 'Xtreme Bike Music',
-        short_name: 'Xtreme Bike Music',
+        name: 'XB Music',
+        short_name: 'XB Music',
         description: 'Tu música, en cualquier momento',
         theme_color: '#000000',
         background_color: '#000000',

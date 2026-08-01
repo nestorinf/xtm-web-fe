@@ -3,6 +3,8 @@ import type { Track } from './libraryStore'
 import {
   canUseContinuousStreamTrack,
   cacheTrackInBackground,
+  CONTINUOUS_BYTES_PER_SECOND,
+  estimateContinuousRenderPeakBytes,
   renderContinuousBlob,
   fetchTrackObjectUrlForPlayback,
   getCachedTrackObjectUrl,
@@ -12,7 +14,7 @@ import {
 } from '../audioCache'
 import { getApiUrl } from '../config'
 import { useAuthStore } from './authStore'
-import { detectTrackBpm } from '../utils/bpmAnalyzer'
+import * as Sentry from '@sentry/react'
 import { getEffectiveTrackBpm, setStoredTrackBpm, withStoredTrackBpm } from '../utils/bpmStore'
 import { plog } from '../playerDiagnostics'
 
@@ -218,14 +220,25 @@ let continuousBlob: Blob | null = null
 // boundary crossfade already baked (tail of the last track fading into the next
 // one). tailSec is that overlapped tail length — the swap fires tailSec before the
 // current blob ends, landing exactly on the baked crossfade. Without this overlap,
-// every window boundary (8 tracks or 20 min, whichever first — typically the 4th-5th
-// song) was a hard cut with no crossfade.
+// cada borde de ventana era un corte seco sin crossfade.
 let continuousNextBlob: {
   startIndex: number
   blob: Blob
   durations: number[]
   startOffsetSec: number
   tailSec: number
+  // Las pistas EXACTAS con las que se horneó este blob.
+  //
+  // Antes el borde volvía a llamar a `computeContinuousWindow` para reconstruirlas y
+  // exigía que diera la misma cantidad que `durations`. Eso ataba el swap a que el
+  // cálculo de ventana fuera reproducible bit a bit — y dejó de serlo en cuanto el
+  // presupuesto pasó a depender de cosas que cambian entre el horneado y el borde
+  // (espacio libre, velocidad medida, cuánto falta de la ventana actual). Si el
+  // recálculo daba una pista de diferencia, el handoff se abortaba y caía a `next()`:
+  // un salto de pista audible, peor que el borde.
+  //
+  // Guardar lo que realmente se horneó elimina esa clase entera de desincronización.
+  tracks: Track[]
 } | null = null
 let continuousNextRenderKey: string | null = null
 
@@ -290,21 +303,261 @@ const getTrackDurationForTimeline = (track: Track) => {
   return duration > 0 ? duration : 1
 }
 
-// Single-blob crossfade must cover as much of the queue as memory allows so the
-// background session never needs to reassign src (which silences audio on iOS).
-// Cap by track count and total duration to keep the stereo WAV mix bounded
-// (stereo 16-bit @ 44.1k ≈ 10.6 MB/min, so ~20 min ≈ 210 MB).
-const CONTINUOUS_MAX_WINDOW_TRACKS = 8
-const CONTINUOUS_MAX_WINDOW_SEC = 20 * 60
+// ¿La duración de esta pista es CONFIABLE para dimensionar la ventana?
+//
+// getTrackDurationForTimeline cae a 1 segundo cuando no hay metadato. Eso es aceptable
+// para pintar la barra de progreso, pero es veneno para el presupuesto de la ventana:
+// una pista de 15 min sin durationRaw contaría como 1 s, la ventana metería muchas
+// pistas de más y el blob real pesaría muchísimo más de lo presupuestado. Peor aún,
+// renderContinuousBlob SÍ la mide bien (decodifica cuando falta el metadato), así que
+// ventana y blob quedarían describiendo cosas distintas: el chequeo de longitudes del
+// swap falla y el handoff aborta cayendo a next() — que se oye como un salto de pista.
+//
+// Las duraciones de una playlist son heterogéneas por naturaleza (2:30, 4, 5, 15 min…),
+// así que no se puede asumir un valor típico: si no hay dato, se corta la ventana ahí.
+const hasReliableDurationForWindow = (track: Track) => {
+  const parsed = parseDuration(track.durationRaw)
+  return getTrackPlayableDurationSec(track, parsed) > 0
+}
 
-const computeContinuousWindow = (queue: Track[], startIndex: number): Track[] => {
+// ─── Presupuesto de la ventana continua ──────────────────────────────────────
+//
+// La ventana debe cubrir TODA la cola que se pueda: cada borde de ventana obliga a
+// reasignar `src` al elemento que suena, y eso en iOS bloqueado es un hueco audible
+// (~0.8 s) que no se puede tapar con un segundo elemento. Menos bordes = menos cortes.
+//
+// Acá no hay ningún tope en MB ni en cantidad de pistas escrito a mano. Hay TRES
+// límites, y cada uno se calcula a partir de algo que el dispositivo reporta o que ya
+// medimos en esta sesión:
+//
+//   1. BLOB STORAGE — cuánto puede pesar el WAV horneado. De `storage.estimate()`.
+//   2. RAM          — qué pista se puede decodificar. De `estimateContinuousRenderPeakBytes`.
+//   3. TIEMPO       — que hornear la ventana siguiente termine antes de que la actual
+//                     se acabe. De la velocidad de horneado MEDIDA en este equipo.
+//
+// El punto clave que habilita ventanas grandes: desde que `renderContinuousBlob` suelta
+// cada tramo como Blob, **el pico de RAM del horneado ya no depende del tamaño de la
+// ventana** (lo manda la pista más larga, que se decodifica de a una). Antes el PCM de
+// la ventana entera vivía en el heap y por eso el presupuesto tenía que ser un techo de
+// RAM. Ahora el tamaño lo manda el blob storage, que es mucho más holgado y además
+// medible.
+
+// Única cifra de POLÍTICA del módulo (no es una capacidad inventada: es qué fracción de
+// lo que el dispositivo dice tener libre nos permitimos tomar). El resto del origen
+// —pistas cacheadas, imágenes, IndexedDB— comparte esa cuota, y quedarse sin espacio a
+// mitad de clase es peor que un borde de más.
+const LIVE_BLOB_SAFETY_FRACTION = 0.5
+
+// Margen sobre el tiempo de horneado medido. Cubre que el horneado compite por CPU con
+// la reproducción y que la medición varía entre ventanas.
+const BAKE_TIME_SAFETY = 0.5
+
+// Espacio libre reportado por el navegador. Se refresca de forma asíncrona y se lee
+// sincrónicamente desde el armado de la ventana; `null` = todavía sin dato (o el
+// navegador no lo expone), y en ese caso el límite de storage no se aplica.
+let liveBlobBudgetBytes: number | null = null
+let storageProbeInFlight = false
+
+const refreshLiveBlobBudget = () => {
+  if (storageProbeInFlight) return
+  if (typeof navigator === 'undefined') return
+  const estimate = navigator.storage?.estimate
+  if (typeof estimate !== 'function') return
+  storageProbeInFlight = true
+  void navigator.storage
+    .estimate()
+    .then((result) => {
+      const quota = Number(result.quota) || 0
+      const usage = Number(result.usage) || 0
+      const free = Math.max(0, quota - usage)
+      if (free <= 0) return
+      liveBlobBudgetBytes = Math.floor(free * LIVE_BLOB_SAFETY_FRACTION)
+      plog('budget:storage', {
+        quotaMb: Math.round(quota / 1048576),
+        usageMb: Math.round(usage / 1048576),
+        liveBudgetMb: Math.round(liveBlobBudgetBytes / 1048576),
+      })
+    })
+    .catch(() => {})
+    .then(() => {
+      storageProbeInFlight = false
+    })
+}
+
+// Autocorrección: si un horneado falla por falta de memoria, el presupuesto que veníamos
+// usando era demasiado optimista para este equipo — se recorta a la mitad de lo que
+// realmente se intentó y de ahí en más las ventanas salen más chicas. Es la única forma
+// honesta de acotar sin inventar un número: que lo diga el dispositivo fallando una vez.
+const shrinkLiveBlobBudgetAfterFailure = (attemptedBytes: number) => {
+  const shrunk = Math.max(1, Math.floor(attemptedBytes / 2))
+  if (liveBlobBudgetBytes === null || shrunk < liveBlobBudgetBytes) {
+    liveBlobBudgetBytes = shrunk
+    plog('budget:shrink', { toMb: Math.round(shrunk / 1048576) })
+  }
+}
+
+// Techo ABSOLUTO por ventana, independiente del disco.
+//
+// El presupuesto de storage (`liveBlobBudgetBytes`) sale de `storage.estimate()`, que
+// mide DISCO. En un iPhone con 39 GB libres autoriza ~19 GB por ventana: nunca frena
+// nada. Pero el límite que mata la app no es el disco, es la memoria que iOS le concede
+// al proceso — y esa no se puede consultar desde el navegador.
+//
+// 240 MB ≈ 23 min de audio por ventana. Se subió desde 80 MB tras medirlo en el
+// dispositivo: con 80 MB las ventanas quedaban tan cortas que el motor se pasaba la
+// clase horneando (11 horneados en 31 s en el log real), el `bakerate` se desplomaba
+// de 860 a 254 y la app moría igual — pero por CPU y por churn de blobs, no por
+// acumulación. Ventana más grande = menos horneados = menos presión, aunque cada blob
+// pese más. El pico en régimen (dos ventanas conviviendo) queda en ~480 MB, que es
+// mucho, pero el horneado sostenido demostró ser peor.
+const MAX_WINDOW_BYTES = 240 * 1024 * 1024
+
+// Presupuesto para UNA ventana. En régimen conviven dos blobs (el que suena y el que se
+// está horneando), así que cada uno puede tomar la mitad de lo que se considera vivo.
+// Se toma SIEMPRE el menor entre lo que permite el storage y el techo de RAM: sin dato
+// de storage, el techo igual aplica (antes devolvía null = ventana sin acotar por bytes).
+const getWindowBudgetBytes = (): number =>
+  liveBlobBudgetBytes === null
+    ? MAX_WINDOW_BYTES
+    : Math.min(MAX_WINDOW_BYTES, Math.floor(liveBlobBudgetBytes / 2))
+
+// Velocidad de horneado MEDIDA: segundos de audio producidos por segundo de reloj.
+// Se actualiza con cada `bake:done`. Media móvil para que una ventana lenta puntual
+// (competencia de CPU, arranque en frío) no encoja las ventanas de golpe.
+let measuredBakeRate: number | null = null
+
+// Piso de tiempo entre horneados. Ver el comentario del freno en
+// `prerenderNextContinuousWindow`. 20 s es holgado para el uso legítimo (una ventana
+// dura minutos) y corta en seco el bucle de ~2,8 s medido en el dispositivo.
+const MIN_MS_BETWEEN_BAKES = 20000
+let lastBakeStartedAtMs = 0
+let lastBakeThrottleLogMs = 0
+
+// Detector de churn de horneado. Si aun con el freno se siguen encadenando horneados,
+// algo estructural falla (el motor no consigue asentar una ventana) y la app va camino
+// al crash. Se reporta UNA vez por sesión: sirve para enterarse de los equipos donde
+// esto pasa sin depender de que el usuario mande el log a mano.
+const BAKE_CHURN_WINDOW_MS = 60000
+const BAKE_CHURN_THRESHOLD = 8
+let recentBakeTimestamps: number[] = []
+let bakeChurnReported = false
+let bakeFailReported = false
+
+const recordBakeForChurnDetection = () => {
+  const now = Date.now()
+  recentBakeTimestamps.push(now)
+  recentBakeTimestamps = recentBakeTimestamps.filter((t) => now - t <= BAKE_CHURN_WINDOW_MS)
+  if (bakeChurnReported || recentBakeTimestamps.length < BAKE_CHURN_THRESHOLD) return
+  bakeChurnReported = true
+  const detail = {
+    bakesInWindow: recentBakeTimestamps.length,
+    windowMs: BAKE_CHURN_WINDOW_MS,
+    smoothedBakeRate: measuredBakeRate === null ? null : Number(measuredBakeRate.toFixed(2)),
+    hidden: typeof document !== 'undefined' ? document.hidden : null,
+  }
+  plog('bake:churn', detail)
+  // A Sentry: este es el precursor medible del crash por memoria/CPU. iOS mata el
+  // proceso sin excepción, así que este aviso ANTES del final es lo único que llega.
+  Sentry.captureMessage('Player: bake churn detectado (precursor de crash)', {
+    level: 'warning',
+    tags: { source: 'playerStore', kind: 'bake-churn' },
+    extra: detail,
+  })
+}
+
+const recordBakeRate = (audioSeconds: number, wallMs: number) => {
+  if (!(audioSeconds > 0) || !(wallMs > 0)) return
+  const rate = audioSeconds / (wallMs / 1000)
+  if (!Number.isFinite(rate) || rate <= 0) return
+  measuredBakeRate = measuredBakeRate === null ? rate : measuredBakeRate * 0.7 + rate * 0.3
+  plog('budget:bakerate', {
+    rate: Number(rate.toFixed(2)),
+    smoothed: Number(measuredBakeRate.toFixed(2)),
+  })
+}
+
+// Segundos de audio que alcanzan a hornearse mientras suena `availableSec`. Sin medición
+// todavía no se acota por tiempo: la primera ventana se hornea con la app en primer plano
+// y sin nada sonando (`prepareContinuousWindow`), y es justo la que produce la medición.
+const getWindowBudgetSecondsByTime = (availableSec: number): number | null => {
+  if (measuredBakeRate === null || !(availableSec > 0)) return null
+  return measuredBakeRate * availableSec * BAKE_TIME_SAFETY
+}
+
+// Se sondea al cargar el módulo, no al primer play: `playContinuous` corre dentro del
+// gesto del usuario y no puede await-ear nada (iOS pierde el permiso de reproducción si
+// se cede el turno). Cuando el usuario llega a apretar play, esto ya resolvió.
+refreshLiveBlobBudget()
+
+// Segundos REALES que va a durar el blob de una ventana. No es la suma de las pistas:
+// cada transición se solapa por el crossfade, así que el blob dura menos. Debe replicar
+// el cursor de buildContinuousTimeline / renderContinuousBlob — si acá se estimara de
+// más, la ventana se cortaría antes de tiempo y el borde (startOffset / tailSec) queda
+// desalineado con el blob real, que es lo que hace que el swap aterrice en el lugar
+// equivocado (se oye como un salto al final de la pista siguiente).
+const projectWindowSeconds = (durations: number[], crossfadeSec: number): number => {
+  const safeCrossfade = Math.max(0, crossfadeSec)
+  let cursor = 0
+  durations.forEach((duration, index) => {
+    cursor += duration
+    if (index < durations.length - 1) {
+      cursor -= Math.min(safeCrossfade, Math.max(0, duration - 0.25))
+    }
+  })
+  return Math.max(0, cursor)
+}
+
+// Los dos cortes de presupuesto de una ventana, extraídos de
+// computeContinuousWindow para acotar su complejidad (S3776). Mismo orden de
+// evaluación (bytes primero) y mismos criterios que tenía inline; el llamador
+// sigue decidiendo cuándo aplicarlos (nunca a la primera pista de la ventana).
+const exceedsWindowBudget = (
+  projectedSeconds: number,
+  budgetBytes: number | null,
+  budgetSeconds: number | null,
+): boolean => {
+  if (budgetBytes !== null && projectedSeconds * CONTINUOUS_BYTES_PER_SECOND > budgetBytes) return true
+  // Límite de tiempo: si hornear esta ventana no termina antes de que se acabe lo que
+  // está sonando, el borde llega sin blob listo y degrada a `next()` — un corte MAYOR
+  // que el que el motor intenta evitar. Se prefiere una ventana más corta.
+  if (budgetSeconds !== null && projectedSeconds > budgetSeconds) return true
+  return false
+}
+
+// `availableSec` = cuánto va a seguir sonando lo que ya está reproduciéndose mientras
+// esta ventana se hornea. 0 / omitido = no hay nada sonando (pre-horneado de la primera
+// ventana), así que el límite de tiempo no aplica.
+const computeContinuousWindow = (
+  queue: Track[],
+  startIndex: number,
+  crossfadeSec = 0,
+  availableSec = 0,
+): Track[] => {
   const out: Track[] = []
-  let total = 0
+  const outDurations: number[] = []
+  // `budgetBytes` SIEMPRE tiene valor: aunque no haya dato de storage, aplica el techo
+  // absoluto de RAM (MAX_WINDOW_BYTES). `budgetSeconds` sí puede ser null hasta que
+  // exista la primera medición de velocidad de horneado.
+  const budgetBytes = getWindowBudgetBytes()
+  const budgetSeconds = getWindowBudgetSecondsByTime(availableSec)
   for (let i = startIndex; i < queue.length; i += 1) {
+    // Sin duración confiable no se puede dimensionar: contaría 1 s (el fallback de
+    // getTrackDurationForTimeline) mientras el render la mide de verdad decodificando, y
+    // ventana y blob describirían cosas distintas. Se corta la ventana acá; la pista
+    // entra en la siguiente, donde será la primera y pasará por la excepción de abajo.
+    if (out.length > 0 && !hasReliableDurationForWindow(queue[i])) break
+    const duration = getTrackDurationForTimeline(queue[i])
+    const projectedSeconds = projectWindowSeconds([...outDurations, duration], crossfadeSec)
+    // El corte se evalúa ANTES de agregar, así el presupuesto es un techo real. Antes se
+    // empujaba primero y se cortaba después, de modo que la ventana siempre se pasaba por
+    // una pista entera.
+    //
+    // out.length === 0 es la excepción obligatoria: una pista no se puede partir, así que
+    // la primera entra aunque exceda el presupuesto (si no, la ventana quedaría vacía y no
+    // habría reproducción continua).
+    if (out.length > 0 && exceedsWindowBudget(projectedSeconds, budgetBytes, budgetSeconds)) break
     out.push(queue[i])
-    total += getTrackDurationForTimeline(queue[i])
-    if (out.length >= CONTINUOUS_MAX_WINDOW_TRACKS) break
-    if (total >= CONTINUOUS_MAX_WINDOW_SEC && out.length >= 2) break
+    outDurations.push(duration)
   }
   return out
 }
@@ -378,8 +631,46 @@ const prerenderNextContinuousWindow = (fullQueue: Track[]) => {
   // must be at least one genuinely new track after the current window.
   const nextStart = continuousPlayback.startIndex + windowSize - 1
   if (nextStart + 1 >= fullQueue.length) return
-  const nextWindow = computeContinuousWindow(fullQueue, nextStart)
+
+  // Cuánto le queda por sonar a la ventana actual: es el tiempo real que hay para
+  // hornear la siguiente. Se mide sobre el elemento que está sonando, no sobre la
+  // duración nominal, porque este pre-horneado también se reintenta a mitad de ventana
+  // (ver el retry de handleTimeUpdate) y ahí queda mucho menos margen.
+  // Ambas ventanas se miden con la misma proyección que usa el render (los solapes del
+  // crossfade acortan el blob): sumar duraciones crudas sobreestima.
+  const currentWindowSec = projectWindowSeconds(
+    continuousPlayback.durations.map((d) => d || 0),
+    crossfade,
+  )
+  const activeAudio = getActive()
+  const playedSec = Number.isFinite(activeAudio.currentTime) ? activeAudio.currentTime : 0
+  const availableSec = Math.max(0, currentWindowSec - playedSec)
+
+  const nextWindow = computeContinuousWindow(fullQueue, nextStart, crossfade, availableSec)
   if (nextWindow.length < 2 || !nextWindow.every(canUseContinuousStreamTrack)) return
+
+  // Cada vuelta refresca el espacio libre: la app va cacheando pistas mientras suena, así
+  // que la cuota disponible baja durante la clase. Es asíncrono a propósito — lo que se
+  // lee acá es la medición anterior, y la nueva entra en la próxima ventana.
+  refreshLiveBlobBudget()
+
+  // Guarda de pico: el blob actual sigue vivo mientras se hornea este, así que conviven
+  // dos. Si no entran, NO se pre-hornea: el borde cae al swap in-place (una micro pausa)
+  // en vez de arriesgar quedarse sin espacio a mitad de clase, que es un fallo peor.
+  const nextWindowSec = projectWindowSeconds(
+    nextWindow.map((track) => getTrackDurationForTimeline(track)),
+    crossfade,
+  )
+  const projectedLiveBytes = (currentWindowSec + nextWindowSec) * CONTINUOUS_BYTES_PER_SECOND
+  if (liveBlobBudgetBytes !== null && projectedLiveBytes > liveBlobBudgetBytes) {
+    plog('bake:skip', {
+      reason: 'live-budget',
+      nextStart,
+      projectedLiveMb: Math.round(projectedLiveBytes / 1048576),
+      budgetMb: Math.round(liveBlobBudgetBytes / 1048576),
+    })
+    return
+  }
 
   // Real decoded duration of the overlap track (current timeline is rebuilt from
   // render results), so the tail in the next blob lines up sample-close with where
@@ -390,17 +681,58 @@ const prerenderNextContinuousWindow = (fullQueue: Track[]) => {
 
   const key = `${nextStart}:${nextWindow.map(getTrackIdentity).join('|')}:${crossfade}:${startOffset.toFixed(2)}`
   if (continuousNextRenderKey === key) return // already rendering or ready
+
+  // Freno anti-bucle de horneado.
+  //
+  // El guard de arriba solo evita re-hornear la MISMA ventana. Si la ventana cambia en
+  // cada intento (porque `availableSec` se recalcula y da un corte distinto), la clave
+  // cambia también y no frena nada: en el dispositivo se midieron 11 horneados en 31 s,
+  // uno cada 2,8 s, con el audio reiniciándose a `currentTime: 0` sin llegar a sonar y
+  // el `bakerate` cayendo de 860 a 254 por el churn.
+  //
+  // Cada horneado produce un WAV nuevo (decenas de MB) y descarta el anterior. Aunque la
+  // memoria se libere bien, generarla a ese ritmo ahoga el dispositivo igual. Este
+  // cooldown pone un piso de tiempo entre horneados: si el motor pide otro antes, se
+  // ignora y se reintenta en el siguiente `timeupdate` (~4 veces por segundo), sin
+  // perder la oportunidad real de pre-hornear.
+  const sinceLastBake = Date.now() - lastBakeStartedAtMs
+  if (lastBakeStartedAtMs > 0 && sinceLastBake < MIN_MS_BETWEEN_BAKES) {
+    if (Date.now() - lastBakeThrottleLogMs > 5000) {
+      lastBakeThrottleLogMs = Date.now()
+      plog('bake:throttled', { sinceLastBakeMs: sinceLastBake, nextStart })
+    }
+    return
+  }
+  lastBakeStartedAtMs = Date.now()
+  recordBakeForChurnDetection()
+
   continuousNextRenderKey = key
   continuousNextBlob = null
   // Whatever was buffered on the idle element belongs to a window we are replacing.
   clearPrimedPassiveWindow()
 
   const bakeStartedAt = Date.now()
+  // Pico de RAM proyectado del horneado. Va al diagnóstico y NO se usa como corte: no hay
+  // ninguna señal de RAM disponible en Safari/iOS contra la cual compararlo, así que
+  // inventar un techo sería volver al problema anterior. Quien pone el límite real es el
+  // fallo de horneado (`budget:shrink`). El valor sirve para leerlo junto a un corte real
+  // y saber si la RAM tuvo algo que ver.
+  //
+  // Lo importante: depende de la pista MÁS LARGA, no de cuántas pistas entran. Si en el
+  // diagnóstico este número crece con el tamaño de la ventana, algo volvió a acumular el
+  // PCM en el heap (ver el comentario de `parts` en audioCache).
+  const longestTrackSec = nextWindow.reduce(
+    (max, track) => Math.max(max, getTrackDurationForTimeline(track)),
+    0,
+  )
   plog('bake:start', {
     nextStart,
     tracks: nextWindow.length,
     crossfade,
     startOffset: Number(startOffset.toFixed(2)),
+    windowSec: Math.round(nextWindowSec),
+    availableSec: Math.round(availableSec),
+    ramPeakMb: Math.round(estimateContinuousRenderPeakBytes(longestTrackSec, crossfade) / 1048576),
     hidden: typeof document !== 'undefined' ? document.hidden : null,
   })
 
@@ -408,10 +740,16 @@ const prerenderNextContinuousWindow = (fullQueue: Track[]) => {
     .then((res) => {
       // We only keep the blob; a fresh object URL is minted at swap time.
       URL.revokeObjectURL(res.objectUrl)
+      const bakeMs = Date.now() - bakeStartedAt
+      // La medición que alimenta el límite de tiempo de la próxima ventana. Se toma la
+      // duración REAL del render (no la proyectada), que es la que costó ese tiempo.
+      recordBakeRate(res.totalDuration, bakeMs)
       plog('bake:done', {
         nextStart,
-        ms: Date.now() - bakeStartedAt,
+        ms: bakeMs,
         mb: Math.round(res.blob.size / 1048576),
+        audioSec: Math.round(res.totalDuration),
+        availableSec: Math.round(availableSec),
         stale: continuousNextRenderKey !== key,
       })
       if (continuousNextRenderKey !== key) return
@@ -421,12 +759,37 @@ const prerenderNextContinuousWindow = (fullQueue: Track[]) => {
         durations: res.durations,
         startOffsetSec: startOffset,
         tailSec: Math.max(0, (res.durations[0] || overlapDuration) - startOffset),
+        tracks: nextWindow,
       }
       // Get it buffered on the idle element right away, so the boundary is a handoff.
       void primeContinuousWindowOnPassive(key)
     })
     .catch((error) => {
-      plog('bake:fail', { nextStart, ms: Date.now() - bakeStartedAt, error: String(error?.message || error) })
+      const failDetail = {
+        nextStart,
+        ms: Date.now() - bakeStartedAt,
+        error: String(error?.message || error),
+        projectedLiveMb: Math.round(projectedLiveBytes / 1048576),
+        smoothedBakeRate: measuredBakeRate === null ? null : Number(measuredBakeRate.toFixed(2)),
+        hidden: typeof document !== 'undefined' ? document.hidden : null,
+      }
+      plog('bake:fail', failDetail)
+      // A Sentry solo el PRIMERO de la sesión: un horneado que falla es la señal más
+      // directa de que al dispositivo no le entra lo que le pedimos, y suele preceder al
+      // crash por memoria (que iOS no deja capturar). Reportar cada uno inundaría el
+      // panel cuando el fallo se repite en cadena.
+      if (!bakeFailReported) {
+        bakeFailReported = true
+        Sentry.captureMessage('Player: bake:fail (dispositivo sin memoria para la ventana)', {
+          level: 'error',
+          tags: { source: 'playerStore', kind: 'bake-fail' },
+          extra: failDetail,
+        })
+      }
+      // El dispositivo acaba de decir que no le entra lo que le pedimos. En vez de
+      // reintentar contra el mismo techo (y volver a fallar), se recorta el presupuesto
+      // a la mitad de lo que se intentó: las próximas ventanas salen más chicas solas.
+      shrinkLiveBlobBudgetAfterFailure(projectedLiveBytes)
       if (continuousNextRenderKey === key) continuousNextRenderKey = null
     })
 }
@@ -583,6 +946,58 @@ const assignObjectUrlSource = (engine: 'A' | 'B', objectUrl: string) => {
   audio.src = objectUrl
   if (engine === 'A') activeObjectUrlA = objectUrl
   else activeObjectUrlB = objectUrl
+}
+
+// Suelta el recurso que tiene puesto un elemento para que su Blob se pueda liberar.
+// Revocar la object URL sola NO alcanza: mientras el elemento la conserve como `src`,
+// el navegador mantiene vivo el Blob. Con ventanas de cientos de MB eso es la diferencia
+// entre el pico presupuestado y el real.
+// `force`: llama a `load()` aunque la pestaña esté oculta. Solo para el elemento que
+// va a recibir OTRA fuente en el mismo tick (swap in-place): ahí no hay sesión ajena
+// que robar, es el mismo elemento reemplazando su propia fuente. Sin esto, en iOS con
+// pantalla bloqueada el blob no se liberaba nunca y se acumulaban ventanas enteras.
+const releaseEngineSource = (
+  audio: HTMLAudioElement,
+  engine: 'A' | 'B',
+  options?: { force?: boolean },
+) => {
+  const objectUrl = engine === 'A' ? activeObjectUrlA : activeObjectUrlB
+  if (objectUrl) {
+    URL.revokeObjectURL(objectUrl)
+    if (engine === 'A') activeObjectUrlA = null
+    else activeObjectUrlB = null
+  }
+  if (!audio.src) return
+  audio.removeAttribute('src')
+  // `load()` es lo que hace que el elemento suelte de verdad el recurso anterior. En iOS
+  // con la pantalla bloqueada le roba la sesión al que está sonando (ver
+  // clearPassiveIOSAudio), así que ahí se omite: el blob se libera igual en el próximo
+  // priming, solo que más tarde.
+  if (options?.force || typeof document === 'undefined' || !document.hidden) {
+    try {
+      audio.load()
+    } catch {}
+  }
+}
+
+// Barrido al volver a primer plano: suelta el WAV que quedó colgado en el elemento
+// que NO está sonando.
+//
+// Mientras la pantalla está bloqueada, `releaseEngineSource` omite `load()` a
+// propósito (en iOS oculto le roba la sesión al elemento activo), así que el blob del
+// elemento ocioso puede quedar retenido. Al volver a foreground esa restricción ya no
+// aplica y es el momento seguro para liberarlo de verdad.
+//
+// Solo toca el elemento ocioso y solo si está pausado: el que suena no se toca nunca.
+const releaseIdleEngineOnForeground = () => {
+  const idleEngine: 'A' | 'B' = activeEngine === 'A' ? 'B' : 'A'
+  const idleAudio = idleEngine === 'A' ? audioA : audioB
+  const idleObjectUrl = idleEngine === 'A' ? activeObjectUrlA : activeObjectUrlB
+  if (!idleObjectUrl && !idleAudio.src) return
+  // Si el ocioso está sonando, algo está en pleno crossfade: no es momento de soltar nada.
+  if (!idleAudio.paused) return
+  releaseEngineSource(idleAudio, idleEngine)
+  plog('blob:release-idle', { engine: idleEngine })
 }
 
 const applyClipStartReliably = (audio: HTMLAudioElement, track: Track) => {
@@ -1469,6 +1884,15 @@ const primeContinuousWindowOnPassive = async (key: string) => {
   if (!pending || continuousNextRenderKey !== key) return
   // iOS keeps a single media element alive while locked, so priming the idle element
   // there would fight the lockscreen renderer — that surface keeps the in-place swap.
+  //
+  // INTENTO FALLIDO (2026-07-29): se quitó este guard para que los bordes de ventana
+  // usaran el handoff también con la pantalla bloqueada y así evitar la pausa de ~1s.
+  // Resultado en device: la canción **se detiene por completo** en segundo plano, no
+  // se acorta la pausa. El motivo ya estaba escrito en `clearPassiveIOSAudio`: en
+  // background, `load()` sobre el elemento pasivo **le roba la media session** al que
+  // está sonando. Y el priming arranca ~45 s antes del borde, así que el corte llega
+  // en medio de la canción, no en la transición. No volver a quitarlo sin resolver
+  // primero cómo bufferear la ventana siguiente SIN tocar el segundo elemento.
   if (!canUseDualAudioOnCurrentSurface()) {
     plog('prime:skip', {
       reason: 'no-dual-audio',
@@ -1528,7 +1952,7 @@ const triggerPrefetch = (state: PlayerState) => {
 
   const passiveEngine: 'A' | 'B' = activeEngine === 'A' ? 'B' : 'A'
   const prepareKey = `${passiveEngine}:${getTrackKey(nextTrack)}`
-  if (nextPrepareKey === prepareKey && nextPreparePromise) return
+  if (nextPrepareKey === prepareKey && nextPreparePromise != null) return
   nextPrepareKey = prepareKey
   nextPreparePromise = prepareTrackOnPassive(passiveEngine, nextTrack)
     .catch(() => {
@@ -1550,7 +1974,7 @@ const prewarmNextForCrossfade = (state: PlayerState, remainingSec: number) => {
 
   const passiveEngine: 'A' | 'B' = activeEngine === 'A' ? 'B' : 'A'
   const prepareKey = `${passiveEngine}:${getTrackKey(nextTrack)}`
-  if (nextPrepareKey === prepareKey && nextPreparePromise) return
+  if (nextPrepareKey === prepareKey && nextPreparePromise != null) return
 
   nextPrepareKey = prepareKey
   nextPreparePromise = prepareTrackOnPassive(passiveEngine, nextTrack)
@@ -1629,7 +2053,7 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
   const advanceFromTrackEnd = (_source: 'timeupdate' | 'ended') => {
     const state = get()
     if (!state.currentTrack || !state.queue.length) return
-    if (isCrossfadePending || mixStartPromise || isMixing) return
+    if (isCrossfadePending || mixStartPromise != null || isMixing) return
     if (endAdvanceInFlight) return
     if (isIOSDevice() && Date.now() - iosPauseRequestedAtMs < 4000) return
     if (isIOSDevice() && Date.now() < iosResumeGuardUntilMs) return
@@ -1656,9 +2080,23 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
 
     const fullQueue = get().queue
     const startIndex = continuousNextBlob.startIndex
-    const windowTracks = computeContinuousWindow(fullQueue, startIndex)
+    // Las pistas que REALMENTE se hornearon, no un recálculo. Recalcular la ventana acá
+    // exigía que `computeContinuousWindow` diera idéntico resultado en dos momentos
+    // distintos; ahora el presupuesto depende de medidas que cambian entre el horneado y
+    // el borde (espacio libre, velocidad de horneado, cuánto falta de la ventana actual),
+    // así que una diferencia de una sola pista abortaba el handoff y caía a next().
+    const windowTracks = continuousNextBlob.tracks
     if (windowTracks.length < 2) return false
     if (windowTracks.length !== continuousNextBlob.durations.length) return false
+    // Lo único que sí hay que revalidar: que la cola no haya cambiado bajo los pies
+    // (reordenar, quitar una pista) desde que se horneó. Si cambió, el blob describe otra
+    // cosa y hay que dejar que el camino normal rehornee.
+    const queueStillMatches = windowTracks.every(
+      (track, offset) =>
+        fullQueue[startIndex + offset] &&
+        getTrackIdentity(fullQueue[startIndex + offset]) === getTrackIdentity(track),
+    )
+    if (!queueStillMatches) return false
 
     const firstTrack = windowTracks[0]
     const blob = continuousNextBlob.blob
@@ -1668,6 +2106,12 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
     // Captured before the reset below clears it: usable only when this blob is already
     // buffered on the genuinely idle element and both elements are available (iOS keeps
     // just one alive while locked, so that surface stays on the in-place swap).
+    //
+    // Este guard tampoco se puede quitar (mismo intento fallido del 2026-07-29): el
+    // handoff pausa el elemento saliente ANTES de que `play()` del entrante resuelva.
+    // Bloqueado, iOS libera la sesión de audio en cuanto no hay nada sonando, así que
+    // ese hueco basta para que el `play()` salga mudo o ni arranque y la reproducción
+    // muera del todo. Ver [[iOS PWA - Audio en lockscreen]].
     const primedCandidate =
       continuousPassivePrimed &&
       continuousPassivePrimed.startIndex === startIndex &&
@@ -1730,6 +2174,24 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
       try { previousAudio.pause() } catch {}
       activeEngine = nextEngine
     } else {
+      // Soltar el WAV de la ventana anterior ANTES de poner el nuevo.
+      //
+      // `assignObjectUrlSource` revoca la object URL vieja, pero revocar NO libera el
+      // Blob: mientras el elemento la conserve como `src`, el navegador lo mantiene
+      // vivo (ver `releaseEngineSource`). En el camino primed eso se resuelve con
+      // `releaseEngineSource` sobre el elemento saliente; acá, in-place, no había
+      // nada equivalente y el blob quedaba retenido.
+      //
+      // Por qué importa tanto: este camino es JUSTAMENTE el que corre en iOS con la
+      // pantalla bloqueada (`canUseDualAudioOnCurrentSurface()` es false ahí, así que
+      // nunca se toma el primed). Con la pantalla bloqueada un rato largo, cada
+      // ventana horneada se acumulaba sin liberarse nunca —cientos de MB en una
+      // clase— hasta que iOS mataba el proceso: pantalla en blanco y relanzamiento.
+      //
+      // `load()` acá es seguro incluso oculto, y por eso se pasa `force`: no le estamos
+      // robando la sesión a otro elemento (el peligro que evita `releaseEngineSource`),
+      // es el MISMO elemento que en la línea siguiente recibe una fuente nueva.
+      releaseEngineSource(nextAudio, activeEngine, { force: true })
       // Fresh object URL + no load(): mirrors the proven background next/prev path.
       assignObjectUrlSource(activeEngine, URL.createObjectURL(blob))
       try { nextAudio.currentTime = resumeAt } catch {}
@@ -1759,6 +2221,19 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
         set({ isPlaying: true, isBuffering: false })
         setMediaSessionPlaybackState(true)
         ensureEngineAudible(activeEngine)
+        // Soltar el blob de la ventana que acaba de salir, ANTES de hornear la siguiente.
+        //
+        // En el handoff el elemento saliente se queda con su `src` puesto, así que el WAV
+        // viejo seguía vivo hasta que ese mismo elemento recibía otro blob — una ventana
+        // entera después. Con la ventana que suena, la que se hornea y esa que ya no sirve,
+        // el pico real eran TRES ventanas, no dos, y el presupuesto está dimensionado para
+        // dos. Soltarlo acá hace que el gasto medido coincida con el presupuestado.
+        //
+        // Solo en el camino primed: ese camino ya exige `canUseDualAudioOnCurrentSurface()`,
+        // así que nunca corre con iOS en background, que es donde tocar el otro elemento
+        // rompe el renderer. En el in-place no hace falta: `assignObjectUrlSource` ya revocó
+        // la URL anterior del mismo elemento.
+        if (primed) releaseEngineSource(previousAudio, activeEngine === 'A' ? 'B' : 'A')
         // Prepare the window after this one.
         prerenderNextContinuousWindow(get().queue)
       })
@@ -1771,6 +2246,112 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
     return true
   }
 
+  // Rama de timeupdate cuando se reproduce una ventana continua (blob horneado
+  // con varias pistas + crossfades ya mezclados). Extraída de handleTimeUpdate
+  // para acotar su complejidad; toda la lógica (watchdog de stalls, prerender
+  // de la próxima ventana, priming, swap al blob pre-horneado, mapeo de
+  // posición) es idéntica a la original — mismas variables de módulo,
+  // mismo orden de checks.
+  const handleContinuousTimeUpdate = (state: PlayerState, audio: HTMLAudioElement) => {
+    // The continuous WAV blob is large; the element can emit spurious
+    // loadstart/waiting/stalled events while it keeps reading the local data.
+    // Those flip isBuffering on, but no further canplay/playing fires to clear it
+    // (playback never actually stopped). Clear it here whenever audio is truly
+    // advancing, so the "Cargando audio" spinner doesn't stay stuck.
+    if (state.isBuffering && !audio.paused && audio.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+      set({ isBuffering: false })
+    }
+    if (continuousSeekTargetSec !== null) {
+      state.setProgress(continuousSeekTargetSec)
+      return
+    }
+    const totalTime = Number.isFinite(audio.currentTime) ? audio.currentTime : 0
+    // Stall watchdog. timeupdate fires ~4x/s while audio advances. If wall-clock moved
+    // well past what the element played, output genuinely stopped — that is the dropout
+    // being chased, captured with its real length whatever the cause. Robust to iOS
+    // throttling JS while locked: throttling delays the tick but audio still advances,
+    // so only a real stop makes audioMs fall behind wallMs.
+    const nowWall = Date.now()
+    if (lastContinuousTickWallMs > 0 && !audio.paused) {
+      const wallDelta = nowWall - lastContinuousTickWallMs
+      const audioDelta = (totalTime - lastContinuousTickTime) * 1000
+      if (wallDelta > 500 && audioDelta >= 0 && audioDelta < wallDelta * 0.6) {
+        plog('stall', {
+          wallMs: wallDelta,
+          audioMs: Math.round(audioDelta),
+          gapMs: Math.round(wallDelta - audioDelta),
+          at: Number(totalTime.toFixed(2)),
+          readyState: audio.readyState,
+          hidden: typeof document !== 'undefined' ? document.hidden : null,
+        })
+      }
+    }
+    lastContinuousTickWallMs = nowWall
+    lastContinuousTickTime = totalTime
+    const lastIdx = continuousPlayback!.durations.length - 1
+    const blobTotal =
+      Number.isFinite(audio.duration) && audio.duration > 0
+        ? audio.duration
+        : (continuousPlayback!.starts[lastIdx] || 0) + (continuousPlayback!.durations[lastIdx] || 0)
+    const remaining = blobTotal - totalTime
+    // Retry the next-window pre-render if a previous attempt failed (e.g. a
+    // network hiccup mid-bake) — otherwise one failure would silently turn the
+    // upcoming boundary into a hard cut despite plenty of time to bake again.
+    if (!continuousNextBlob && !continuousNextRenderKey && !audio.paused && remaining > 0 && remaining < 45) {
+      prerenderNextContinuousWindow(state.queue)
+    }
+    // Blob is baked but not buffered on the idle element yet — priming was skipped
+    // (app was backgrounded when the bake landed) or it failed. Retry while there is
+    // still room, so the boundary stays a handoff instead of an in-place reload.
+    if (
+      continuousNextBlob &&
+      continuousNextRenderKey &&
+      !continuousPassivePrimed &&
+      !continuousPassivePrimeInFlight &&
+      !audio.paused &&
+      remaining > 0 &&
+      remaining < 45
+    ) {
+      void primeContinuousWindowOnPassive(continuousNextRenderKey)
+    }
+    // Boundary crossfade: the pre-rendered next blob STARTS with this blob's
+    // final track tail fading into the next track, so swap tailSec before this
+    // blob ends — the listener hears that baked crossfade instead of the old
+    // hard cut between windows. resumeAt compensates timeupdate granularity so
+    // the tail picks up exactly where this blob was cut.
+    if (
+      continuousNextBlob &&
+      continuousNextBlob.tailSec > 0 &&
+      !audio.paused &&
+      remaining > 0.05 &&
+      remaining <= continuousNextBlob.tailSec
+    ) {
+      const resumeAt = Math.max(0, continuousNextBlob.tailSec - remaining)
+      if (swapToPrerenderedWindow(resumeAt)) return
+    }
+    const mapped = mapContinuousTime(continuousPlayback!, totalTime)
+    if (mapped.track) {
+      const absoluteIndex = continuousPlayback!.startIndex + mapped.index
+      if (getTrackIdentity(state.currentTrack) !== getTrackIdentity(mapped.track)) {
+        reportCompletedPlay(state.currentTrack)
+        set({
+          currentTrack: mapped.track,
+          queueIndex: absoluteIndex,
+          duration: getTrackDurationForTimeline(mapped.track),
+          progress: Math.min(mapped.progress, getTrackDurationForTimeline(mapped.track)),
+        })
+        setNowPlayingMetadata(mapped.track)
+      } else {
+        state.setProgress(Math.min(mapped.progress, state.duration || getTrackDurationForTimeline(mapped.track)))
+      }
+    }
+    const nowMs = Date.now()
+    if (nowMs - lastPositionStateSyncAt >= 900) {
+      lastPositionStateSyncAt = nowMs
+      setMediaSessionPositionState(get().progress || 0, get().duration || 0, audio.playbackRate || 1)
+    }
+  }
+
   const handleTimeUpdate = (engine: 'A' | 'B') => () => {
     if (activeEngine !== engine) return
     const audio = getActive()
@@ -1778,103 +2359,7 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
     const track = state.currentTrack
 
     if (continuousPlayback) {
-      // The continuous WAV blob is large; the element can emit spurious
-      // loadstart/waiting/stalled events while it keeps reading the local data.
-      // Those flip isBuffering on, but no further canplay/playing fires to clear it
-      // (playback never actually stopped). Clear it here whenever audio is truly
-      // advancing, so the "Cargando audio" spinner doesn't stay stuck.
-      if (state.isBuffering && !audio.paused && audio.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
-        set({ isBuffering: false })
-      }
-      if (continuousSeekTargetSec !== null) {
-        state.setProgress(continuousSeekTargetSec)
-        return
-      }
-      const totalTime = Number.isFinite(audio.currentTime) ? audio.currentTime : 0
-      // Stall watchdog. timeupdate fires ~4x/s while audio advances. If wall-clock moved
-      // well past what the element played, output genuinely stopped — that is the dropout
-      // being chased, captured with its real length whatever the cause. Robust to iOS
-      // throttling JS while locked: throttling delays the tick but audio still advances,
-      // so only a real stop makes audioMs fall behind wallMs.
-      const nowWall = Date.now()
-      if (lastContinuousTickWallMs > 0 && !audio.paused) {
-        const wallDelta = nowWall - lastContinuousTickWallMs
-        const audioDelta = (totalTime - lastContinuousTickTime) * 1000
-        if (wallDelta > 500 && audioDelta >= 0 && audioDelta < wallDelta * 0.6) {
-          plog('stall', {
-            wallMs: wallDelta,
-            audioMs: Math.round(audioDelta),
-            gapMs: Math.round(wallDelta - audioDelta),
-            at: Number(totalTime.toFixed(2)),
-            readyState: audio.readyState,
-            hidden: typeof document !== 'undefined' ? document.hidden : null,
-          })
-        }
-      }
-      lastContinuousTickWallMs = nowWall
-      lastContinuousTickTime = totalTime
-      const lastIdx = continuousPlayback.durations.length - 1
-      const blobTotal =
-        Number.isFinite(audio.duration) && audio.duration > 0
-          ? audio.duration
-          : (continuousPlayback.starts[lastIdx] || 0) + (continuousPlayback.durations[lastIdx] || 0)
-      const remaining = blobTotal - totalTime
-      // Retry the next-window pre-render if a previous attempt failed (e.g. a
-      // network hiccup mid-bake) — otherwise one failure would silently turn the
-      // upcoming boundary into a hard cut despite plenty of time to bake again.
-      if (!continuousNextBlob && !continuousNextRenderKey && !audio.paused && remaining > 0 && remaining < 45) {
-        prerenderNextContinuousWindow(state.queue)
-      }
-      // Blob is baked but not buffered on the idle element yet — priming was skipped
-      // (app was backgrounded when the bake landed) or it failed. Retry while there is
-      // still room, so the boundary stays a handoff instead of an in-place reload.
-      if (
-        continuousNextBlob &&
-        continuousNextRenderKey &&
-        !continuousPassivePrimed &&
-        !continuousPassivePrimeInFlight &&
-        !audio.paused &&
-        remaining > 0 &&
-        remaining < 45
-      ) {
-        void primeContinuousWindowOnPassive(continuousNextRenderKey)
-      }
-      // Boundary crossfade: the pre-rendered next blob STARTS with this blob's
-      // final track tail fading into the next track, so swap tailSec before this
-      // blob ends — the listener hears that baked crossfade instead of the old
-      // hard cut between windows. resumeAt compensates timeupdate granularity so
-      // the tail picks up exactly where this blob was cut.
-      if (
-        continuousNextBlob &&
-        continuousNextBlob.tailSec > 0 &&
-        !audio.paused &&
-        remaining > 0.05 &&
-        remaining <= continuousNextBlob.tailSec
-      ) {
-        const resumeAt = Math.max(0, continuousNextBlob.tailSec - remaining)
-        if (swapToPrerenderedWindow(resumeAt)) return
-      }
-      const mapped = mapContinuousTime(continuousPlayback, totalTime)
-      if (mapped.track) {
-        const absoluteIndex = continuousPlayback.startIndex + mapped.index
-        if (getTrackIdentity(state.currentTrack) !== getTrackIdentity(mapped.track)) {
-          reportCompletedPlay(state.currentTrack)
-          set({
-            currentTrack: mapped.track,
-            queueIndex: absoluteIndex,
-            duration: getTrackDurationForTimeline(mapped.track),
-            progress: Math.min(mapped.progress, getTrackDurationForTimeline(mapped.track)),
-          })
-          setNowPlayingMetadata(mapped.track)
-        } else {
-          state.setProgress(Math.min(mapped.progress, state.duration || getTrackDurationForTimeline(mapped.track)))
-        }
-      }
-      const nowMs = Date.now()
-      if (nowMs - lastPositionStateSyncAt >= 900) {
-        lastPositionStateSyncAt = nowMs
-        setMediaSessionPositionState(get().progress || 0, get().duration || 0, audio.playbackRate || 1)
-      }
+      handleContinuousTimeUpdate(state, audio)
       return
     }
 
@@ -1949,7 +2434,7 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
     if (!canUseDualAudioOnCurrentSurface()) {
       return
     }
-    if (!canRunCrossfade() || mixStartPromise || isMixing) {
+    if (!canRunCrossfade() || mixStartPromise != null || isMixing) {
       return
     }
     if (effectiveCrossfadeSec < MIN_EFFECTIVE_CROSSFADE_SEC) {
@@ -2028,7 +2513,7 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
     }
 
     const preparePromise =
-      nextPrepareKey === prepareKey && nextPreparePromise
+      nextPrepareKey === prepareKey && nextPreparePromise != null
         ? nextPreparePromise
         : prepareTrackOnPassive(passiveEngine, nextTrack)
 
@@ -2194,14 +2679,14 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
     }))
   }
 
-  const hydrateTrackBpm = (track: Track) => {
-    void detectTrackBpm(track)
-      .then((detected) => {
-        if (!detected) return
-        patchTrackBpmInState(track, detected)
-      })
-      .catch(() => {})
-  }
+  // El BPM es SOLO un dato editable a mano (menú de 3 puntitos → Editar BPM).
+  // Antes cada reproducción disparaba un análisis automático que abría un
+  // AudioContext y decodificaba ~1 MB de audio a PCM (~10 MB en RAM), en
+  // paralelo con el horneado del crossfade — que ya decodifica por su cuenta.
+  // En iOS (PWA instalada) esa presión de memoria mataba el proceso: pantalla
+  // en blanco y relanzamiento, sin excepción de JS que quedara registrada.
+  // Ver `setTrackBpm` para la edición manual, que es el único camino que
+  // escribe BPM ahora.
 
   // Wire events
   const allowAggressiveRecovery = !isIOSDevice()
@@ -2327,7 +2812,7 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
     const onVisibilityReturn = () => {
       if (document.hidden) {
         // Only abort if a crossfade is actually running; avoid unnecessary touch on active playback.
-        if (isMixing || isCrossfadePending || mixStartPromise) {
+        if (isMixing || isCrossfadePending || mixStartPromise != null) {
           stopMix()
         }
         return
@@ -2336,6 +2821,11 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
       backgroundFadeInSec = 0
       backgroundFadeOutTrackKey = null
       setEngineVolume(activeEngine, 1)
+      releaseIdleEngineOnForeground()
+      // Sondeo de storage al volver: es la métrica que dice si los blobs se están
+      // liberando de verdad. Si `usageMb` se mantiene estable entre vueltas a
+      // foreground, la fuga está cerrada; si sigue subiendo, queda algo reteniendo.
+      refreshLiveBlobBudget()
       maybeRecoverOnForeground('visibility-return')
     }
     window.addEventListener('focus', () => {
@@ -2420,14 +2910,19 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
       if (crossfade <= 0) return
       const q = (tracks || []).map((item) => withStoredTrackBpm(item))
       if (q.length < 2 || !q.every(canUseContinuousStreamTrack)) return
-      const windowTracks = computeContinuousWindow(q, 0)
+      const windowTracks = computeContinuousWindow(q, 0, crossfade)
       if (windowTracks.length < 2) return
       const key = buildPreparedContinuousKey(windowTracks, crossfade)
       if (preparedContinuous?.key === key || preparedContinuousInFlight === key) return
       preparedContinuousInFlight = key
+      const prepareStartedAt = Date.now()
       preparedContinuousPromise = renderContinuousBlob(windowTracks, crossfade, 0)
         .then((res) => {
           URL.revokeObjectURL(res.objectUrl)
+          // Este es el horneado que ESTRENA la medición de velocidad: corre al abrir la
+          // colección, antes de que suene nada. Sin esto, la primera ventana de la clase
+          // se dimensionaría sin límite de tiempo y recién la segunda tendría el dato.
+          recordBakeRate(res.totalDuration, Date.now() - prepareStartedAt)
           if (preparedContinuousInFlight !== key) return
           preparedContinuous = { key, blob: res.blob, durations: res.durations }
         })
@@ -2466,7 +2961,7 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
       const targetIdentity = getTrackIdentity(resolvedTrack)
       const foundIndex = q.findIndex((item) => getTrackIdentity(item) === targetIdentity)
       const idx = foundIndex < 0 ? 0 : foundIndex
-      const streamQueue = computeContinuousWindow(q, idx)
+      const streamQueue = computeContinuousWindow(q, idx, crossfade)
       if (streamQueue.length < 2) {
         get().play(resolvedTrack, q)
         return
@@ -2490,7 +2985,6 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
       })
       set({ activeEngine })
       setNowPlayingMetadata(resolvedTrack)
-      hydrateTrackBpm(resolvedTrack)
       ensureEngineAudible(activeEngine)
 
       ;(async () => {
@@ -2508,7 +3002,7 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
           // If this exact window is being baked right now (user pressed play before
           // the speculative bake finished), WAIT for it instead of rendering the
           // same thing twice in parallel.
-          if (preparedKey && preparedContinuousInFlight === preparedKey && preparedContinuousPromise) {
+          if (preparedKey && preparedContinuousInFlight === preparedKey && preparedContinuousPromise != null) {
             await preparedContinuousPromise.catch(() => undefined)
             if (requestSeq !== playRequestSeq) return
           }
@@ -2518,7 +3012,11 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
             preparedContinuous = null
             objectUrl = URL.createObjectURL(blob)
           } else {
+            // Camino sin pre-horneado (play directo, o la ventana preparada no sirve).
+            // También mide: es la única muestra disponible cuando el usuario entra por acá.
+            const renderStartedAt = Date.now()
             const rendered = await renderContinuousBlob(streamQueue, crossfade, startOffset)
+            recordBakeRate(rendered.totalDuration, Date.now() - renderStartedAt)
             objectUrl = rendered.objectUrl
             blob = rendered.blob
             durations = rendered.durations
@@ -2721,8 +3219,7 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
       set({ queue: q, queueIndex: idx < 0 ? 0 : idx, currentTrack: resolvedTrack, progress: 0, duration: effectiveDuration, isBuffering: true })
       set({ activeEngine })
       setNowPlayingMetadata(resolvedTrack)
-      hydrateTrackBpm(resolvedTrack)
-      
+
       const active = getActive()
       if (!primeBackgroundFadeInForTrack(resolvedTrack)) ensureEngineAudible(activeEngine)
       // iOS standalone (Add to Home Screen) is stricter: keep play inside user-gesture path.

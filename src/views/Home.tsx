@@ -9,7 +9,7 @@ import type { Track, TrackPromotionItem } from '../stores/libraryStore'
 import { Skeleton } from '../components/Skeleton'
 import PurchasePromotionSheet from '../components/PurchasePromotionSheet'
 import PromotionDetailSheet from '../components/PromotionDetailSheet'
-import { formatAmount, formatDateDisplay } from '../utils/promotionHelpers'
+import { formatDateDisplay, promotionHasPurchasableCurrency } from '../utils/promotionHelpers'
 
 const Icon = ({ name, className = '' }: { name: string; className?: string }) => (
   <span className={`material-icons ${className}`}>{name}</span>
@@ -123,22 +123,28 @@ export default function Home() {
         </span>
       )
     }
+    // Sin tasa vigente para ninguna moneda de pago no hay monto que cobrar: se deshabilita el
+    // botón y se avisa, en vez de dejar comprar y fallar con 409 al enviar.
+    const canPurchase = promotionHasPurchasableCurrency(promotion)
     return (
-      <button
-        onClick={(e) => {
-          e.stopPropagation()
-          if (Number(promotion.priceNow || 0) > 0) {
-            setDetailPromotion(null)
-            setPurchaseSheetPromotion(promotion)
-          } else {
-            void handleBuyPromotion(promotion)
-          }
-        }}
-        disabled={buyingPromotionId === promotion.id}
-        className="btn-base btn-primary px-3 py-1.5 rounded-lg text-xs font-bold disabled:opacity-60"
-      >
-        {buyingPromotionId === promotion.id ? 'Enviando...' : `Comprar`}
-      </button>
+      <div className="flex flex-col items-end gap-0.5">
+        <button
+          onClick={(e) => {
+            e.stopPropagation()
+            if (Number(promotion.priceNow || 0) > 0) {
+              setDetailPromotion(null)
+              setPurchaseSheetPromotion(promotion)
+            } else {
+              void handleBuyPromotion(promotion)
+            }
+          }}
+          disabled={buyingPromotionId === promotion.id || !canPurchase}
+          className="btn-base btn-primary px-3 py-1.5 rounded-lg text-xs font-bold disabled:opacity-60"
+        >
+          {buyingPromotionId === promotion.id ? 'Enviando...' : `Comprar`}
+        </button>
+        {!canPurchase && <span className="text-[10px] text-amber-300">Sin tasa vigente del día</span>}
+      </div>
     )
   }
 
@@ -321,12 +327,23 @@ export default function Home() {
                   onClick={() => openPromotionDetail(promotion)}
                   className="w-[150px] shrink-0 text-left"
                 >
-                  <div className="w-full aspect-square rounded-2xl overflow-hidden bg-[#1f2937] flex items-center justify-center">
+                  <div className="relative w-full aspect-square rounded-2xl overflow-hidden bg-[#1f2937] flex items-center justify-center">
                     {promotion.coverUrl ? (
                       <img src={promotion.coverUrl} alt={promotion.title} className="w-full h-full object-cover" />
                     ) : (
                       <Icon name="album" className="text-3xl text-gray-600" />
                     )}
+                    {/* Badge de origen de la carpeta: pública (verde) o privada (gris). */}
+                    <span
+                      className={`absolute top-1.5 right-1.5 inline-flex items-center gap-0.5 pl-1 pr-1.5 py-0.5 rounded-full text-[9px] font-extrabold uppercase tracking-wide leading-none shadow-md ring-1 backdrop-blur-sm ${
+                        promotion.isPublic
+                          ? 'bg-gradient-to-r from-xtreme-green to-emerald-400 text-black ring-white/40'
+                          : 'bg-gradient-to-r from-slate-700 to-slate-900 text-white ring-white/20'
+                      }`}
+                    >
+                      <span className="material-icons text-[10px] leading-none">{promotion.isPublic ? 'public' : 'lock'}</span>
+                      {promotion.isPublic ? 'Pública' : 'Privada'}
+                    </span>
                   </div>
                   <p className="text-sm font-bold mt-2 truncate">{promotion.title}</p>
                   <p className="text-xs theme-text-secondary truncate">
@@ -485,7 +502,18 @@ export default function Home() {
             ) : (
               <div className="space-y-2 list-end-safe">
                 {promotionsView.map((promotion) => (
-                  <div key={promotion.id} className="rounded-xl theme-surface border border-white/10 p-3">
+                  <div key={promotion.id} className="relative rounded-xl theme-surface border border-white/10 p-3">
+                    {/* Badge de origen de la carpeta: pública (verde) o privada (gris). */}
+                    <span
+                      className={`absolute top-1.5 right-1.5 inline-flex items-center gap-0.5 pl-1 pr-1.5 py-0.5 rounded-full text-[9px] font-extrabold uppercase tracking-wide leading-none shadow-md ring-1 backdrop-blur-sm ${
+                        promotion.isPublic
+                          ? 'bg-gradient-to-r from-xtreme-green to-emerald-400 text-black ring-white/40'
+                          : 'bg-gradient-to-r from-slate-700 to-slate-900 text-white ring-white/20'
+                      }`}
+                    >
+                      <span className="material-icons text-[10px] leading-none">{promotion.isPublic ? 'public' : 'lock'}</span>
+                      {promotion.isPublic ? 'Pública' : 'Privada'}
+                    </span>
                     <div className="flex items-center gap-3">
                       {promotion.coverUrl ? (
                         <img src={promotion.coverUrl} alt={promotion.title} className="w-12 h-12 rounded-lg object-cover shrink-0" />

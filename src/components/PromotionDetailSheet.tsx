@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { useLibraryStore, type Track, type TrackPromotionItem, type TrackPromotionTrackRef, type PromotionCurrencyOption } from '../stores/libraryStore'
+import { useLibraryStore, type Track, type TrackPromotionItem, type TrackPromotionTrackRef } from '../stores/libraryStore'
 import { usePlayerStore } from '../stores/playerStore'
 import { useAuthStore } from '../stores/authStore'
-import { formatAmount, formatDateDisplay } from '../utils/promotionHelpers'
+import { formatAmount, formatDateDisplay, resolveCurrencyAmount } from '../utils/promotionHelpers'
+import { stopKey } from '../utils/a11y'
+import Backdrop from './Backdrop'
 import { downloadTrackOffline } from '../utils/download'
 import { isTrackCached } from '../audioCache'
 
@@ -61,6 +63,7 @@ function ActionsMenu({ open, onToggle, children }: { open: boolean; onToggle: ()
           className="fixed z-[241] min-w-[196px] max-w-[220px] max-h-[44vh] overflow-y-auto no-scrollbar rounded-2xl theme-modal-panel p-1.5"
           style={{ top: menuPos.top, left: menuPos.left, transform: menuPos.openUp ? 'translateY(-100%)' : 'none' }}
           onClick={(e) => e.stopPropagation()}
+          onKeyDown={stopKey}
         >
           <div className="flex flex-col gap-1 [&>button]:min-h-[42px] [&>button]:px-3.5 [&>button]:rounded-xl [&>button]:text-[13px] [&>button]:font-semibold [&>button]:transition-colors">
             {children}
@@ -71,12 +74,6 @@ function ActionsMenu({ open, onToggle, children }: { open: boolean; onToggle: ()
     </div>
   )
 }
-
-// Monto real a pagar en esta moneda: si tiene una tasa activa (ej. VES, que
-// fluctúa), el precio configurado para el tipo de promoción se multiplica por
-// esa tasa; sin tasa (ej. USD, moneda base) se muestra el precio configurado tal cual.
-export const resolveCurrencyAmount = (c: PromotionCurrencyOption) =>
-  c.activeBillingRate ? c.amount * c.activeBillingRate.average : c.amount
 
 type Props = {
   promotion: TrackPromotionItem
@@ -276,7 +273,8 @@ export default function PromotionDetailSheet({
                   <span className="flex flex-wrap justify-end gap-1">
                     {promotion.currencies.map((c) => (
                       <span key={c.currency.id} className="px-1.5 py-0.5 rounded text-[11px] font-bold bg-xtreme-green/15 text-xtreme-green">
-                        {c.currency.iso4217} {formatAmount(resolveCurrencyAmount(c))}
+                        {c.currency.iso4217}{' '}
+                        {resolveCurrencyAmount(c) == null ? 'sin tasa vigente' : formatAmount(resolveCurrencyAmount(c))}
                       </span>
                     ))}
                   </span>
@@ -472,11 +470,12 @@ export default function PromotionDetailSheet({
       </div>
 
       {playlistPickerTrack && createPortal(
-        <div className="fixed inset-0 z-[241] flex flex-col justify-end" onClick={() => setPlaylistPickerTrack(null)}>
-          <div className="absolute inset-0 bg-black/40" />
+        <div className="fixed inset-0 z-[241] flex flex-col justify-end">
+          <Backdrop className="absolute inset-0 bg-black/40" onClose={() => setPlaylistPickerTrack(null)} />
           <div
             className="relative liquid-glass-strong rounded-t-2xl px-5 pt-2 pb-6 max-h-[60dvh] overflow-y-auto no-scrollbar"
             onClick={(e) => e.stopPropagation()}
+            onKeyDown={stopKey}
           >
             <div className="mx-auto mb-2 h-1.5 w-10 rounded-full bg-white/25" />
             <div className="flex items-center justify-between mb-3">

@@ -763,40 +763,6 @@ select:focus {
   color: color-mix(in srgb, var(--text-primary) 84%, var(--text-muted)) !important;
 }
 
-.xtm-datepicker {
-  background: color-mix(in srgb, var(--bg-elevated) 92%, #000 8%) !important;
-  color: var(--text-primary) !important;
-}
-
-.xtm-datepicker .react-datepicker__header {
-  background: color-mix(in srgb, var(--bg-surface) 92%, #000 8%) !important;
-  border-bottom: 1px solid var(--border-subtle) !important;
-}
-
-.xtm-datepicker .react-datepicker__current-month,
-.xtm-datepicker .react-datepicker-time__header,
-.xtm-datepicker .react-datepicker-year-header,
-.xtm-datepicker .react-datepicker__day-name,
-.xtm-datepicker .react-datepicker__day,
-.xtm-datepicker .react-datepicker__month-text,
-.xtm-datepicker .react-datepicker__quarter-text,
-.xtm-datepicker .react-datepicker__year-text {
-  color: var(--text-primary) !important;
-}
-
-.xtm-datepicker .react-datepicker__day:hover,
-.xtm-datepicker .react-datepicker__month-text:hover,
-.xtm-datepicker .react-datepicker__quarter-text:hover,
-.xtm-datepicker .react-datepicker__year-text:hover {
-  background: color-mix(in srgb, var(--accent-primary) 28%, transparent) !important;
-}
-
-.xtm-datepicker .react-datepicker__day--selected,
-.xtm-datepicker .react-datepicker__day--keyboard-selected {
-  background: var(--accent-primary) !important;
-  color: #0b1019 !important;
-}
-
 .theme-floating-back {
   position: fixed;
   left: 12px;

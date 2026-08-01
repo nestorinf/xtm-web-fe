@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
+import * as Sentry from '@sentry/react'
 import {
   clearPlayerDiag,
   isPlayerDiagEnabled,
@@ -38,6 +39,7 @@ export default function PlayerDiagnostics() {
   const [entries, setEntries] = useState<DiagEntry[]>(() => readPlayerDiag())
   const [enabled, setEnabled] = useState(() => isPlayerDiagEnabled())
   const [copied, setCopied] = useState(false)
+  const [sentryTestSent, setSentryTestSent] = useState(false)
 
   const asText = useMemo(
     () =>
@@ -160,6 +162,27 @@ export default function PlayerDiagnostics() {
               Limpiar
             </button>
           </div>
+
+          {/* Prueba de extremo a extremo de Sentry: confirma que el reporte sale del
+              teléfono y llega al panel. Es un error a propósito — no rompe nada, la
+              reproducción sigue. Quitar cuando ya no haga falta verificarlo. */}
+          <button
+            onClick={() => {
+              Sentry.captureException(new Error('Prueba Sentry XTM — disparada a mano desde /debug/player'), {
+                tags: { source: 'debug-button' },
+                extra: {
+                  userAgent: navigator.userAgent,
+                  standalone: (navigator as any).standalone ?? null,
+                },
+              })
+              setSentryTestSent(true)
+              window.setTimeout(() => setSentryTestSent(false), 4000)
+            }}
+            className="w-full mt-2 py-2.5 rounded-xl theme-soft font-bold text-sm text-amber-300 flex items-center justify-center gap-1"
+          >
+            <Icon name="bug_report" className="text-[18px]" />
+            {sentryTestSent ? 'Enviado — revisa el panel de Sentry' : 'Probar Sentry'}
+          </button>
         </div>
 
         {entries.length === 0 && (

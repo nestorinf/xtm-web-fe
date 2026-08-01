@@ -1,4 +1,5 @@
 import { useRef, useState } from 'react'
+import Backdrop from './Backdrop'
 import type { DjSoldPlaylist } from '../stores/libraryStore'
 
 const Icon = ({ name, className = '' }: { name: string; className?: string }) => (
@@ -55,7 +56,7 @@ export default function DjFolderPickerSheet({ folders, isMaster = false, onNext,
 
   return (
     <div className="fixed inset-x-0 bottom-0 top-[56px] z-[260] flex flex-col justify-end">
-      <div className="absolute inset-0 bg-black/60" onClick={onClose} />
+      <Backdrop className="absolute inset-0 bg-black/60" onClose={onClose} />
       <div
         className="relative liquid-glass-strong rounded-t-2xl px-5 pt-2 max-h-[88vh] overflow-y-auto no-scrollbar overscroll-contain"
         style={{
