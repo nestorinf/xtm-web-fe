@@ -2,6 +2,7 @@ import type { Track } from './stores/libraryStore'
 import { getApiUrl } from './config'
 import { useAuthStore } from './stores/authStore'
 import { getOfflineTrackBlob, isOfflineTrackStored, saveOfflineTrackBlob } from './offlineStorage'
+import { beginSentinelDownload, endSentinelDownload } from './crashSentinel'
 
 const isYouTubeUrl = (url: string) => /youtube\.com|youtu\.be/i.test(url)
 const isSoundCloudUrl = (url: string) => /soundcloud\.com|snd\.sc/i.test(url)
@@ -347,10 +348,8 @@ const fetchStreamWithFallback = async (track: Track, primarySrc: string): Promis
   throw lastError || new Error('STREAM_FETCH_FAILED')
 }
 
-// El mismo `source ||  (isYouTube ? ... : isSoundCloud ? ... : null)` estaba
-// repetido en getTrackStreamUrl y canUseContinuousStreamTrack. Extraído sin
-// cambiar el criterio: solo evita duplicar el ternario anidado y baja la
-// complejidad de getTrackStreamUrl (S3776).
+// Extraído para no duplicar el ternario anidado y bajar la complejidad de
+// getTrackStreamUrl (S3776).
 const resolveStreamSource = (track: Track): 'youtube' | 'soundcloud' | null => {
   if (track.source) return track.source
   if (isYouTubeUrl(track.url)) return 'youtube'
@@ -379,20 +378,6 @@ export const getTrackStreamUrl = (track: Track) => {
   }
   if (track.url.startsWith('/')) return getApiUrl(track.url)
   return track.url
-}
-
-export const canUseContinuousStreamTrack = (track?: Track | null) => {
-  if (!track?.url) return false
-  if (track.url.startsWith('blob:') || track.url.startsWith('data:')) return false
-  if (resolveStreamSource(track)) return true
-  // DJ / uploaded / any backend audio track: the continuous blob can be rendered from
-  // its real stream URL (same fetch path offline download uses), so it must NOT be
-  // excluded from crossfade — otherwise one such track disables crossfade for the
-  // whole window (notably in lockscreen/background, where the baked blob is the only
-  // thing that survives). If a specific track can't be rendered, playContinuous
-  // catches and falls back to plain playback, so accepting it here is safe.
-  const resolved = getTrackStreamUrl(track)
-  return !!resolved && !resolved.startsWith('blob:') && !resolved.startsWith('data:')
 }
 
 export const warmServerTrack = async (track: Track) => {
@@ -486,27 +471,36 @@ export const downloadTrackWithProgress = async (
   }
 
   onProgress?.(0)
-  const { response } = await fetchStreamWithFallback(track, src)
-  if (!response.ok) return false
+  // Marca la descarga como en curso para el detector de crashes: bajar y reproducir a la
+  // vez es un pico de memoria concentrado, y el primer reporte de pantalla blanca fue
+  // justo descargando. El `finally` es obligatorio — si el flag quedara pegado en true
+  // por un fallo, todos los reportes posteriores mentirían.
+  beginSentinelDownload()
+  try {
+    const { response } = await fetchStreamWithFallback(track, src)
+    if (!response.ok) return false
 
-  const total = Number(response.headers.get('Content-Length') || 0)
-  const contentType = response.headers.get('Content-Type') || 'audio/mpeg'
-  const blob = await readResponseBodyWithProgress(response, total, contentType, onProgress)
+    const total = Number(response.headers.get('Content-Length') || 0)
+    const contentType = response.headers.get('Content-Type') || 'audio/mpeg'
+    const blob = await readResponseBodyWithProgress(response, total, contentType, onProgress)
 
-  if (!blob.size) return false
-  await saveOfflineTrackBlob(track, src, blob)
-  if (canUseBrowserCache()) {
-    try {
-      const cache = await caches.open(OFFLINE_AUDIO_CACHE)
-      await cache.put(
-        src,
-        new Response(blob, { headers: { 'Content-Type': blob.type, 'Content-Length': String(blob.size) } }),
-      )
-    } catch {}
+    if (!blob.size) return false
+    await saveOfflineTrackBlob(track, src, blob)
+    if (canUseBrowserCache()) {
+      try {
+        const cache = await caches.open(OFFLINE_AUDIO_CACHE)
+        await cache.put(
+          src,
+          new Response(blob, { headers: { 'Content-Type': blob.type, 'Content-Length': String(blob.size) } }),
+        )
+      } catch {}
+    }
+    if (isYouTubeUrl(track.url)) void warmServerTrack(track)
+    onProgress?.(100)
+    return true
+  } finally {
+    endSentinelDownload()
   }
-  if (isYouTubeUrl(track.url)) void warmServerTrack(track)
-  onProgress?.(100)
-  return true
 }
 
 export const cacheTrackInBackground = async (track: Track, options?: { force?: boolean }) => {
@@ -693,436 +687,4 @@ export const fetchTrackObjectUrlForPlayback = async (track: Track): Promise<stri
   }
 
   return URL.createObjectURL(blob)
-}
-
-// ─── Client-side continuous crossfade render ─────────────────────────────────
-// Replaces the backend `/stream/continuous/session` endpoint. Instead of asking
-// the server to render a crossfaded stream (CPU/encode heavy, re-rendered per hop),
-// we decode the already-cached track blobs locally, mix them with equal-power
-// crossfade curves into a single OfflineAudioContext render, and expose the result
-// as ONE WAV object URL. A single <audio> element playing one plain media URL is
-// the only thing iOS keeps alive on the lock screen, so the crossfade survives
-// background/lockscreen — without any backend involvement.
-
-type ContinuousRenderResult = {
-  objectUrl: string
-  // The underlying WAV blob is retained so the player can mint a FRESH object URL
-  // on an iOS lock-screen resume (re-assigning the same URL is a no-op and leaves
-  // the element routed to silence; a new URL forces a real reload).
-  blob: Blob
-  durations: number[]
-  totalDuration: number
-}
-
-const DECODE_SAMPLE_RATE = 44100
-
-// Bytes que ocupa 1 segundo del WAV que produce renderContinuousBlob:
-// sample rate x 2 canales x 2 bytes (16-bit PCM). Se exporta para que quien arma la
-// ventana pueda calcular EXACTAMENTE cuánto va a pesar el blob antes de hornearlo,
-// en vez de estimarlo con un tope de minutos fijo.
-export const CONTINUOUS_BYTES_PER_SECOND = DECODE_SAMPLE_RATE * 2 * 2
-
-// Bytes que ocupa 1 segundo de audio YA DECODIFICADO (`AudioBuffer` = Float32 por
-// canal): sample rate x 2 canales x 4 bytes. Es el DOBLE que el WAV, y es RAM de
-// verdad — no blob storage.
-//
-// Importa porque es el término dominante del pico de memoria del horneado, y depende
-// de la pista MÁS LARGA de la ventana, no de cuántas pistas tenga. Quien dimensiona la
-// ventana necesita las dos cifras por separado: esta acota qué pista se puede decodificar,
-// CONTINUOUS_BYTES_PER_SECOND acota cuánto puede pesar el blob resultante.
-export const CONTINUOUS_DECODE_BYTES_PER_SECOND = DECODE_SAMPLE_RATE * 2 * 4
-
-// Tamaño del trozo con el que se suelta el PCM mezclado hacia el Blob (~2 MiB:
-// frames x 2 canales x 2 bytes). Se reutiliza el mismo Int16Array en cada vuelta.
-const CHUNK_FRAMES = 1 << 19
-
-// Pico de RAM del horneado, calculado — no estimado a ojo. Tres términos:
-//
-//  1. La pista decodificada de turno (Float32). Domina, y depende de la pista más
-//     larga: una de 7 min son ~148 MB.
-//  2. El acumulador deslizante de solapes, que solo cubre la zona de crossfade.
-//  3. El trozo de salida, que es fijo y se reutiliza.
-//
-// NINGUNO depende de cuántas pistas tenga la ventana: desde que las partes se sueltan
-// como Blob (ver PASE 2), el PCM ya mezclado no vive en el heap de JS. Por eso el
-// tamaño de ventana lo acota el blob storage, no la RAM.
-export const estimateContinuousRenderPeakBytes = (
-  longestTrackSec: number,
-  crossfadeSec: number,
-): number =>
-  Math.max(0, longestTrackSec) * CONTINUOUS_DECODE_BYTES_PER_SECOND +
-  Math.max(0, crossfadeSec) * CONTINUOUS_BYTES_PER_SECOND +
-  CHUNK_FRAMES * 2 * 2
-let decodeAudioContext: BaseAudioContext | null = null
-
-const getDecodeContext = (): BaseAudioContext => {
-  if (decodeAudioContext) return decodeAudioContext
-  const OfflineCtor =
-    (typeof window !== 'undefined' &&
-      ((window as any).OfflineAudioContext || (window as any).webkitOfflineAudioContext)) ||
-    null
-  if (!OfflineCtor) throw new Error('CONTINUOUS_RENDER_UNSUPPORTED')
-  // Decoding only needs a context for its sample rate; length is irrelevant.
-  decodeAudioContext = new OfflineCtor(2, 1, DECODE_SAMPLE_RATE) as BaseAudioContext
-  return decodeAudioContext
-}
-
-const decodeArrayBuffer = (ctx: BaseAudioContext, data: ArrayBuffer): Promise<AudioBuffer> =>
-  new Promise<AudioBuffer>((resolve, reject) => {
-    try {
-      // Promise form (modern) with callback fallback (older Safari).
-      const maybePromise = ctx.decodeAudioData(data, resolve, reject)
-      if (maybePromise != null && typeof (maybePromise as Promise<AudioBuffer>).then === 'function') {
-        ;(maybePromise as Promise<AudioBuffer>).then(resolve, reject)
-      }
-    } catch (error) {
-      reject(error)
-    }
-  })
-
-// Get the full compressed audio for a track as a Blob (required for decoding —
-// a partial stream is not decodable). Reuses the cached blob if present;
-// otherwise fetches it once (with provider fallback) and persists it for reuse.
-const getTrackBlobForRender = async (track: Track): Promise<Blob> => {
-  const src = getTrackStreamUrl(track)
-  if (!src) throw new Error('INVALID_STREAM_URL')
-
-  try {
-    const offline = await getOfflineTrackBlob(track, src)
-    if (offline && offline.size) return offline
-  } catch {}
-
-  if (canUseBrowserCache()) {
-    const cached = await getCachedResponse(src)
-    if (cached?.ok) {
-      const blob = await cached.blob()
-      if (blob.size) return blob
-    }
-  }
-
-  const { response } = await fetchStreamWithFallback(track, src)
-  const clone = response.clone()
-  const blob = await response.blob()
-  if (!blob.size) throw new Error('STREAM_BLOB_EMPTY')
-
-  try {
-    await saveOfflineTrackBlob(track, src, blob)
-  } catch {}
-  if (canUseBrowserCache()) {
-    try {
-      const cache = await caches.open(OFFLINE_AUDIO_CACHE)
-      await cache.put(src, clone)
-    } catch {}
-  }
-  return blob
-}
-
-// Cede el hilo principal para que el mezclado no lo bloquee de corrido. Una ventana de
-// 20 min son ~53 millones de iteraciones: hacerlas seguidas congela la UI y le roba el
-// hilo al elemento <audio> (el horneado arranca 45 s antes del borde de ventana).
-//
-// Se cede con MessageChannel, NO con setTimeout. iOS estrangula los timers cuando la app
-// está en segundo plano (pantalla bloqueada durante la clase, que es el caso real): un
-// setTimeout(0) puede tardar más de un segundo. Por eso antes acá NO se cedía en
-// background — justo el escenario donde ocurría la pausa audible. Un puerto de
-// MessageChannel se entrega como tarea normal y no lo alcanza ese estrangulamiento, así
-// que se puede ceder SIEMPRE: el horneado termina a tiempo y sin quitarle el hilo al
-// audio en ningún estado de la app.
-// ~1.5 s de audio por tramo a 44.1 kHz. Antes era 1<<18 (~6 s ≈ 260k iteraciones de
-// golpe): un bloque así ya es perceptible en un móvil. Ceder con MessageChannel es
-// barato, así que conviene el tramo corto.
-const MIX_YIELD_FRAMES = 1 << 16
-const yieldMixLoop = (): Promise<void> => {
-  if (typeof MessageChannel === 'undefined') {
-    return new Promise((resolve) => setTimeout(resolve, 0))
-  }
-  return new Promise((resolve) => {
-    const channel = new MessageChannel()
-    channel.port1.onmessage = () => {
-      channel.port1.close()
-      resolve()
-    }
-    channel.port2.postMessage(null)
-  })
-}
-
-// "mm:ss" / "hh:mm:ss" → segundos. Misma lógica que `parseDuration` en playerStore
-// (privada allí, y playerStore ya importa de este módulo: importarla al revés sería un
-// ciclo). Es la fuente de la duración estimada del pase 1, para no tener que decodificar
-// la pista entera solo para medirla.
-const parseDurationRawSec = (raw?: string): number => {
-  if (!raw) return 0
-  const parts = raw.split(':').map(Number)
-  if (parts.some((part) => !Number.isFinite(part))) return 0
-  if (parts.length === 2) return parts[0] * 60 + parts[1]
-  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2]
-  return 0
-}
-
-const getRenderClipBounds = (track: Track, bufferDuration: number) => {
-  const rawStart = Number.isFinite(track.clipStartSec) ? Math.max(0, Number(track.clipStartSec)) : 0
-  const rawEnd = Number.isFinite(track.clipEndSec) ? Math.max(0, Number(track.clipEndSec)) : null
-  const clipStart = Math.min(rawStart, Math.max(0, bufferDuration - 0.05))
-  const clipEnd = rawEnd !== null ? Math.min(rawEnd, bufferDuration) : bufferDuration
-  return { clipStart, clipEnd: Math.max(clipStart, clipEnd) }
-}
-
-// Escribe la cabecera WAV EN EL MISMO ArrayBuffer que ya contiene el PCM interleaved
-// (little-endian, como exige WAV; todas las plataformas objetivo lo son).
-//
-// Antes esto recibía un Int16Array aparte, asignaba un segundo ArrayBuffer de igual tamaño
-// y copiaba todo con .set(). Para una ventana de 20 min eso era ~211 MB extra más un memcpy
-// completo EN EL HILO PRINCIPAL, mientras suena la música: pico de ~422 MB y un freeze
-// audible. Ahora el mezclado escribe directo en el buffer final y acá solo van 44 bytes.
-const writeWavHeaderFor = (
-  buffer: ArrayBuffer,
-  dataSize: number,
-  sampleRate: number,
-  numChannels: number,
-): void => {
-  const blockAlign = numChannels * 2
-  const view = new DataView(buffer)
-  const writeString = (offset: number, value: string) => {
-    for (let i = 0; i < value.length; i += 1) view.setUint8(offset + i, value.charCodeAt(i))
-  }
-  writeString(0, 'RIFF')
-  view.setUint32(4, 36 + dataSize, true)
-  writeString(8, 'WAVE')
-  writeString(12, 'fmt ')
-  view.setUint32(16, 16, true)
-  view.setUint16(20, 1, true) // PCM
-  view.setUint16(22, numChannels, true)
-  view.setUint32(24, sampleRate, true)
-  view.setUint32(28, sampleRate * blockAlign, true)
-  view.setUint16(32, blockAlign, true)
-  view.setUint16(34, 16, true)
-  writeString(36, 'data')
-  view.setUint32(40, dataSize, true)
-}
-
-export const renderContinuousBlob = async (
-  tracks: Track[],
-  crossfadeSec: number,
-  startOffsetSec = 0,
-): Promise<ContinuousRenderResult> => {
-  if (!Array.isArray(tracks) || tracks.length < 2) {
-    throw new Error('CONTINUOUS_RENDER_NEEDS_TWO_TRACKS')
-  }
-  const SR = DECODE_SAMPLE_RATE
-  const decodeCtx = getDecodeContext()
-  const safeCrossfade = Math.max(0, crossfadeSec)
-
-  // PASE 1 — solo TRAER los blobs comprimidos y medir la duración SIN decodificar.
-  //
-  // Antes acá se decodificaba cada pista entera nada más que para leer
-  // `decoded.duration`, y el pase 2 volvía a decodificarla para mezclar: 2 decodes por
-  // pista, 16 en una ventana de 8. `decodeAudioData` es una tarea nativa que NO se puede
-  // interrumpir ni ceder, y compite con el hilo que alimenta al elemento <audio>. En
-  // offline no hay espera de red que las separe, así que caían todas seguidas y alguna
-  // aterrizaba justo en el crossfade => la pausa de ~1 s. Con la mitad de decodes y el
-  // yield de abajo, el horneado deja de competir con la reproducción.
-  //
-  // La duración sale de `durationRaw`, la MISMA fuente que usa playerStore para su
-  // timeline (`getTrackDurationForTimeline`), así que ambos quedan consistentes por
-  // construcción. Si una pista no trae ese metadato se decodifica SOLO esa para medirla:
-  // preferimos el decode extra puntual antes que desalinear la ventana entera.
-  //
-  // Una sobreestimación del metadato es inocua: el pase 2 acota `playFrames` por el
-  // largo real del buffer. Contra la subestimación (cortaría el final de la pista) se
-  // agrega un margen y se corrige con la duración real al decodificar en el pase 2.
-  const blobs: Blob[] = []
-  const clipStarts: number[] = []
-  const fullDurations: number[] = []
-  for (let i = 0; i < tracks.length; i += 1) {
-    const blob = await getTrackBlobForRender(tracks[i])
-    blobs.push(blob)
-    let sourceDuration = parseDurationRawSec(tracks[i].durationRaw)
-    if (!(sourceDuration > 0)) {
-      const decoded = await decodeArrayBuffer(decodeCtx, await blob.arrayBuffer())
-      sourceDuration = decoded.duration
-    }
-    const { clipStart, clipEnd } = getRenderClipBounds(tracks[i], sourceDuration)
-    clipStarts.push(clipStart)
-    fullDurations.push(Math.max(0, clipEnd - clipStart))
-  }
-
-  const firstDuration = fullDurations[0] || 0
-  const safeStartOffset = Math.max(0, Math.min(startOffsetSec || 0, Math.max(0, firstDuration - 0.05)))
-
-  // Timeline cursor math — identical to playerStore's buildContinuousTimeline.
-  const starts: number[] = []
-  const effectiveDurations: number[] = []
-  let cursor = 0
-  fullDurations.forEach((duration, index) => {
-    starts[index] = Math.max(0, cursor)
-    const eff = index === 0 ? Math.max(0, duration - safeStartOffset) : duration
-    effectiveDurations[index] = eff
-    cursor += eff
-    if (index < fullDurations.length - 1) {
-      cursor -= Math.min(safeCrossfade, Math.max(0, eff - 0.25))
-    }
-  })
-  const totalDuration = Math.max(0, cursor)
-  const totalFrames = Math.max(1, Math.ceil(totalDuration * SR))
-
-  // PASS 2 — mezcla en STREAMING. El buffer monolítico anterior (16-bit estéreo de toda la
-  // ventana: ~202 MB por 20 min, y con la ventana siguiente horneándose el pico eran ~404)
-  // existía solo para poder SUMAR los solapes decodificando una pista a la vez. Pero lo
-  // único que necesita acumularse son las zonas de crossfade: ~3.4 MB con 20 s. El resto
-  // se escribe una sola vez y se suelta como trozo del Blob.
-  //
-  // Memoria nuestra ahora: acumulador de solape + un trozo + la pista decodificada de turno.
-  //
-  // Cada tramo se suelta como **Blob**, no como ArrayBuffer. La diferencia es el pico de
-  // memoria de todo el motor:
-  //
-  //   Un ArrayBuffer vive en el heap de JS. Acumular la ventana entera en `ArrayBuffer[]`
-  //   y recién armar el Blob al final significaba tener TODO el PCM en el heap hasta la
-  //   última línea — cientos de MB para una ventana grande. Que fueran muchas partes
-  //   chicas evitaba pedir un bloque contiguo (menos fragmentación), pero no bajaba el
-  //   total ni un byte.
-  //
-  //   Al construir el Blob en el acto, los bytes pasan al blob storage del navegador
-  //   —que puede respaldarse en disco— y el ArrayBuffer queda para el GC. El heap solo
-  //   guarda los handles.
-  //
-  // Consecuencia de diseño (la que importa): **el pico de RAM del horneado deja de
-  // depender del tamaño de la ventana.** Pasa a mandarlo la pista más larga (lo que se
-  // decodifica de a una). Por eso la ventana puede crecer mucho más sin arriesgar la RAM,
-  // que es lo que reduce la cantidad de bordes. Ver `estimateContinuousRenderPeakBytes`.
-  const parts: Blob[] = []
-  let chunk = new Int16Array(CHUNK_FRAMES * 2)
-  let chunkFill = 0 // frames escritos en el trozo actual
-  let flushedFrames = 0 // frames ya soltados a `parts`
-
-  const flushChunk = () => {
-    if (!chunkFill) return
-    const bytes = chunkFill * 2 * 2
-    // slice() copia solo lo usado; el trozo se reutiliza para el siguiente tramo.
-    parts.push(new Blob([chunk.buffer.slice(0, bytes)]))
-    flushedFrames += chunkFill
-    chunkFill = 0
-  }
-  // Escribe un frame ya FINAL (nadie más va a sumar ahí) en el trozo en curso.
-  const pushFrame = (l: number, r: number) => {
-    const o = chunkFill * 2
-    chunk[o] = l
-    chunk[o + 1] = r
-    chunkFill += 1
-    if (chunkFill >= CHUNK_FRAMES) flushChunk()
-  }
-  // Rellena silencio hasta un frame absoluto (hueco por redondeo entre pistas).
-  const padUntil = (absFrame: number) => {
-    while (flushedFrames + chunkFill < absFrame) pushFrame(0, 0)
-  }
-
-  // Acumulador DESLIZANTE: cubre solo los frames que todavía pueden recibir la suma de una
-  // pista futura. Al terminar la pista i, todo lo anterior a startFrames[i+1] es final y se
-  // suelta como trozo. Tamaño típico = el crossfade (~3.4 MB con 20 s); en el peor caso
-  // (crossfade tan grande que el fade-in y el fade-out de una pista se pisan, y el solape
-  // involucra tres) crece a una pista, nunca a la ventana completa.
-  let acc = new Int16Array(0)
-  let accBase = 0
-  const ensureAcc = (fromAbs: number, toAbs: number) => {
-    if (!acc.length) {
-      accBase = fromAbs
-      acc = new Int16Array(Math.max(0, toAbs - fromAbs) * 2)
-      return
-    }
-    const accEnd = accBase + acc.length / 2
-    if (toAbs > accEnd) {
-      const grown = new Int16Array((toAbs - accBase) * 2)
-      grown.set(acc, 0)
-      acc = grown
-    }
-  }
-  const flushAccUpTo = (absLimit: number) => {
-    if (!acc.length) return
-    const upto = Math.min(absLimit, accBase + acc.length / 2)
-    if (upto <= accBase) return
-    padUntil(accBase)
-    for (let a = accBase; a < upto; a += 1) {
-      const o = (a - accBase) * 2
-      pushFrame(acc[o], acc[o + 1])
-    }
-    const restFrames = accBase + acc.length / 2 - upto
-    acc = restFrames > 0 ? new Int16Array(acc.subarray((upto - accBase) * 2)) : new Int16Array(0)
-    accBase = upto
-  }
-
-  const startFrames = starts.map((value) => Math.round(value * SR))
-
-  for (let i = 0; i < tracks.length; i += 1) {
-    const eff = effectiveDurations[i]
-    if (eff <= 0) continue
-    // Ceder ANTES de decodificar: `decodeAudioData` es una tarea nativa que no se puede
-    // interrumpir, así que hay que llegar a ella con la cola de eventos vacía y no
-    // encadenada al bucle de mezcla de la pista anterior.
-    // eslint-disable-next-line no-await-in-loop
-    await yieldMixLoop()
-    let decoded: AudioBuffer | null = await decodeArrayBuffer(decodeCtx, await blobs[i].arrayBuffer())
-    // eslint-disable-next-line no-await-in-loop
-    await yieldMixLoop()
-    const ch0 = decoded.getChannelData(0)
-    const ch1 = decoded.numberOfChannels > 1 ? decoded.getChannelData(1) : ch0 // mono source → centered
-
-    const offsetFrame = Math.round((clipStarts[i] + (i === 0 ? safeStartOffset : 0)) * SR)
-    const startFrame = startFrames[i]
-    const playFrames = Math.min(Math.round(eff * SR), ch0.length - offsetFrame)
-
-    const overlapInFrames =
-      i > 0 ? Math.round(Math.min(safeCrossfade, Math.max(0, effectiveDurations[i - 1] - 0.25)) * SR) : 0
-    const overlapOutFrames =
-      i < tracks.length - 1 ? Math.round(Math.min(safeCrossfade, Math.max(0, eff - 0.25)) * SR) : 0
-    const fadeOutStartFrame = Math.max(overlapInFrames, playFrames - overlapOutFrames)
-
-    ensureAcc(startFrame, Math.min(totalFrames, startFrame + playFrames))
-
-    for (let chunkStart = 0; chunkStart < playFrames; chunkStart += MIX_YIELD_FRAMES) {
-      const chunkEnd = Math.min(playFrames, chunkStart + MIX_YIELD_FRAMES)
-      for (let k = chunkStart; k < chunkEnd; k += 1) {
-        const abs = startFrame + k
-        if (abs >= totalFrames) break
-        const srcIdx = offsetFrame + k
-        if (srcIdx < 0 || srcIdx >= ch0.length) continue
-        let gain = 1
-        if (overlapInFrames > 0 && k < overlapInFrames) {
-          gain = Math.cos((1 - k / overlapInFrames) * 0.5 * Math.PI) // equal-power fade-in
-        } else if (overlapOutFrames > 0 && k >= fadeOutStartFrame) {
-          const t = Math.min(1, (k - fadeOutStartFrame) / overlapOutFrames)
-          gain = Math.cos(t * 0.5 * Math.PI) // equal-power fade-out
-        }
-        const o = (abs - accBase) * 2
-        let l = acc[o] + ch0[srcIdx] * gain * 32767
-        if (l > 32767) l = 32767
-        else if (l < -32768) l = -32768
-        acc[o] = l
-        let r = acc[o + 1] + ch1[srcIdx] * gain * 32767
-        if (r > 32767) r = 32767
-        else if (r < -32768) r = -32768
-        acc[o + 1] = r
-      }
-      // eslint-disable-next-line no-await-in-loop
-      await yieldMixLoop()
-    }
-
-    // Todo lo anterior al arranque de la próxima pista ya no puede cambiar: se suelta.
-    flushAccUpTo(i < tracks.length - 1 ? startFrames[i + 1] : totalFrames)
-    decoded = null // release before decoding the next track
-  }
-
-  flushAccUpTo(totalFrames)
-  padUntil(totalFrames)
-  flushChunk()
-
-  const header = new ArrayBuffer(44)
-  const dataBytes = parts.reduce((sum, part) => sum + part.size, 0)
-  writeWavHeaderFor(header, dataBytes, SR, 2)
-  const wavBlob = new Blob([header, ...parts], { type: 'audio/wav' })
-  return {
-    objectUrl: URL.createObjectURL(wavBlob),
-    blob: wavBlob,
-    durations: fullDurations,
-    totalDuration,
-  }
 }

@@ -27,11 +27,30 @@ export type PromotionEditorState = {
   originalPriceNow: number
 }
 
+/**
+ * "YYYY-MM-DD" en hora LOCAL, no en UTC.
+ *
+ * `toISOString()` convierte a UTC antes de cortar, así que en Venezuela (UTC-4) entre las
+ * 20:00 y las 23:59 devuelve el día SIGUIENTE. El backend hace lo contrario: interpreta
+ * "2026-08-01" como medianoche local (`new Date(y, m-1, d)` en parseDateOrNull).
+ *
+ * Con las dos cosas juntas, una promoción creada a las 22:30 del 31-jul se guardaba con
+ * releaseDate = 01-ago 00:00 Caracas (04:00 UTC), o sea 1.5 h en el FUTURO. Como
+ * getActivePromotions filtra por `releaseDate <= now`, la promoción existía pero no se veía
+ * en ningún lado hasta el día siguiente.
+ */
+export const toLocalDateInputValue = (date: Date): string => {
+  const y = date.getFullYear()
+  const m = String(date.getMonth() + 1).padStart(2, '0')
+  const d = String(date.getDate()).padStart(2, '0')
+  return `${y}-${m}-${d}`
+}
+
 export const toDateInputValue = (iso?: string | null): string => {
   if (!iso) return ''
   const date = new Date(iso)
   if (Number.isNaN(date.getTime())) return ''
-  return date.toISOString().slice(0, 10)
+  return toLocalDateInputValue(date)
 }
 
 export const toStartOfDay = (date: Date): Date => {

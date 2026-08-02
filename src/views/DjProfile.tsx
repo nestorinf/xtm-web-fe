@@ -10,7 +10,7 @@ import PromotionEditorSheet, { type PromotionEditorErrors } from '../components/
 import PurchasePromotionSheet from '../components/PurchasePromotionSheet'
 import PromotionDetailSheet from '../components/PromotionDetailSheet'
 import type { PromotionEditorState } from '../utils/promotionHelpers'
-import { parsePromotionPrice, formatAmount, formatDateDisplay, promotionHasPurchasableCurrency } from '../utils/promotionHelpers'
+import { parsePromotionPrice, formatAmount, formatDateDisplay, promotionHasPurchasableCurrency, toLocalDateInputValue } from '../utils/promotionHelpers'
 import { SkeletonCardGrid } from '../components/Skeleton'
 import { getApiUrl } from '../config'
 import Avatar from '../components/Avatar'
@@ -514,7 +514,9 @@ export default function DjProfile() {
     // va en `playlistId` — hay que preferir ese campo cuando esté presente.
     const playlistId = String((folder as any).playlistId ?? folder.id).trim()
     const djTrackId = String(folder.tracks[0]?.trackId || '').trim()
-    const today = new Date().toISOString().slice(0, 10)
+    // Día LOCAL: con toISOString() una promoción creada de noche (UTC ya en el día
+    // siguiente) nacía con releaseDate en el futuro y no la veía nadie.
+    const today = toLocalDateInputValue(new Date())
     const isPublicFolder = !!folder.isPublic
     setPromotionEditor({
       mode: 'create',

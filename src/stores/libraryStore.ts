@@ -2600,9 +2600,16 @@ export const useLibraryStore = create<LibraryState>()(
         }
         const data = await res.json().catch(() => ({}))
         if (!res.ok) throw new Error(data?.error || 'No se pudo actualizar nombre de pista')
+        // Tambien en djSharedPlaylists: una carpeta de OTRO DJ (admin/master) vive ahi, y
+        // la fila se identifica por playlistId o por id segun de que query venga.
         set((s) => ({
           djSoldPlaylists: s.djSoldPlaylists.map((playlist) =>
             String(playlist.id) === String(playlistId) ? { ...playlist, name: nextName.slice(0, 120) } : playlist
+          ),
+          djSharedPlaylists: s.djSharedPlaylists.map((playlist) =>
+            String(playlist.playlistId ?? playlist.id) === String(playlistId)
+              ? { ...playlist, name: nextName.slice(0, 120) }
+              : playlist
           ),
         }))
       },
@@ -2723,9 +2730,14 @@ export const useLibraryStore = create<LibraryState>()(
           headers,
         })
         const data = await res.json().catch(() => ({}))
-        if (!res.ok) throw new Error(data.error || 'No se pudo eliminar la pista vendida')
+        if (!res.ok) throw new Error(data.error || 'No se pudo eliminar la carpeta')
+        // Se limpia de las DOS listas: una carpeta de otro DJ (admin/master) vive en
+        // djSharedPlaylists, y ahi la fila puede identificarse por playlistId o por id.
         set((s) => ({
-          djSoldPlaylists: s.djSoldPlaylists.filter((playlist) => playlist.id !== playlistId),
+          djSoldPlaylists: s.djSoldPlaylists.filter((playlist) => String(playlist.id) !== String(playlistId)),
+          djSharedPlaylists: s.djSharedPlaylists.filter(
+            (playlist) => String(playlist.playlistId ?? playlist.id) !== String(playlistId)
+          ),
         }))
       },
 

@@ -7,9 +7,14 @@ import './index.css'
 import { installAuthFetchInterceptor } from './authFetchInterceptor'
 import { setupPwa } from './pwa'
 import { initSentry } from './sentry'
+import { startCrashSentinel } from './crashSentinel'
 
 // Primero de todo: si algo revienta durante el arranque, que quede reportado.
 initSentry()
+// Justo después: lee el latido de la sesión anterior. Si quedó abierto, la app murió de
+// golpe (pantalla blanca) y se reporta ahora — es la única forma de enterarse, porque
+// cuando iOS mata el proceso no queda ningún JS vivo para avisar.
+startCrashSentinel()
 // Antes de montar la app: cualquier llamada a nuestra API que devuelva 401 refresca la
 // sesion y se reintenta sola.
 installAuthFetchInterceptor()

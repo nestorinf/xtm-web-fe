@@ -854,6 +854,7 @@ export default function Library() {
   const reorderUploadedTracks = useLibraryStore((s) => s.reorderUploadedTracks)
   const appendTracksToUploadedPlaylist = useLibraryStore((s) => s.appendTracksToUploadedPlaylist)
   const appendTracksToDjSoldPlaylist = useLibraryStore((s) => s.appendTracksToDjSoldPlaylist)
+  const deleteDjSoldPlaylist = useLibraryStore((s) => s.deleteDjSoldPlaylist)
   const appendFilesToUploadDraft = useLibraryStore((s) => s.appendFilesToUploadDraft)
   const removeFileFromUploadDraft = useLibraryStore((s) => s.removeFileFromUploadDraft)
   const removeFileAtFromUploadDraft = useLibraryStore((s) => s.removeFileAtFromUploadDraft)
@@ -1387,10 +1388,8 @@ export default function Library() {
       ? djSoldPlaylists.find((p) => String(p.id) === String(activeCollection.sourceId))
       : null
 
-  const canEditCollectionTitle = !!activeCollection && (
-    (activeCollection.kind === 'playlist' && canEditPlaylist) ||
-    (activeCollection.kind === 'shared' && activeCollection.id.startsWith('dj_sold_') && !activeCollection.readOnly && canManageFolder(activeDjSoldPlaylist?.isPublic ?? false))
-  )
+  // OJO: se declara despues de activeDjFolder (mas abajo) via función, no constante, porque
+  // canEditCollectionTitle se usa antes en el archivo. Ver canManageActiveDjFolder.
 
   // Carpeta de DJ abierta, resuelta desde CUALQUIERA de las dos formas en que puede
   // llegar: `dj_sold_<id>` (carpeta propia, sale de djSoldPlaylists) o
@@ -1412,7 +1411,12 @@ export default function Library() {
       }
     }
     if (activeCollection.id.startsWith('dj_shared_')) {
-      const shared = djSharedPlaylists.find((p) => String(p.id) === sourceId)
+      // sourceId guarda el id REAL de la carpeta (`playlistId`), pero en filas sintéticas
+      // ("public_73") ese campo NO coincide con `p.id`, que es el de la fila. Se busca por
+      // los dos para no depender de cuál de los dos quedó guardado.
+      const shared = djSharedPlaylists.find(
+        (p) => String(p.playlistId ?? p.id) === sourceId || String(p.id) === sourceId
+      )
       if (!shared) return null
       return {
         // En una DjSharedPlaylist el id de la fila es del SHARE, no de la carpeta.
@@ -1429,6 +1433,50 @@ export default function Library() {
 
   // Compartir con N instructores: solo carpetas PÚBLICAS y solo con dj_master_access.
   const canShareActiveDjFolder = !!activeDjFolder?.isPublic && isMasterDj
+
+  /**
+   * ¿El viewer puede editar/eliminar la carpeta abierta?
+   *
+   * Se apoya en activeDjFolder, que resuelve las DOS formas en que puede llegar una carpeta
+   * (`dj_sold_` propia y `dj_shared_` de otro DJ). Antes esto miraba solo `dj_sold_`, así que
+   * un admin/root/master dentro de la carpeta de otro DJ no veía renombrar ni eliminar,
+   * aunque el backend se lo permitía (hasFolderManagePermission + master bypass).
+   *
+   * El permiso depende de la visibilidad, igual que en el backend:
+   * dj_folder_public_manage / dj_folder_private_manage, con dj_master_access como bypass.
+   */
+  const canManageActiveDjFolder =
+    !!activeDjFolder &&
+    !activeCollection?.readOnly &&
+    (isMasterDj || canManageFolder(activeDjFolder.isPublic))
+
+  const canEditCollectionTitle = !!activeCollection && (
+    (activeCollection.kind === 'playlist' && canEditPlaylist) ||
+    (activeCollection.kind === 'shared' && canManageActiveDjFolder)
+  )
+
+  const [deletingDjFolder, setDeletingDjFolder] = useState(false)
+  const [deleteFolderOpen, setDeleteFolderOpen] = useState(false)
+
+  // Motivo por el que el backend rechazó el borrado (409 PROMOTION_ACTIVE): se muestra
+  // dentro del mismo diálogo en vez de cerrarlo y tirar un toast que se pierde.
+  const [deleteFolderError, setDeleteFolderError] = useState('')
+
+  const confirmDeleteActiveDjFolder = async () => {
+    if (!activeDjFolder || deletingDjFolder) return
+    try {
+      setDeletingDjFolder(true)
+      setDeleteFolderError('')
+      await deleteDjSoldPlaylist(activeDjFolder.playlistId)
+      setDeleteFolderOpen(false)
+      goBackFromCollection()
+      showToast('Carpeta eliminada')
+    } catch (e: any) {
+      setDeleteFolderError(e?.message || 'No se pudo eliminar la carpeta')
+    } finally {
+      setDeletingDjFolder(false)
+    }
+  }
 
   const startCollectionTitleEdit = () => {
     if (!activeCollection || !canEditCollectionTitle) return
@@ -1454,8 +1502,15 @@ export default function Library() {
       setCollectionTitleSaving(true)
       if (activeCollection.kind === 'playlist') {
         await renamePlaylist(activeCollection.sourceId, nextName)
-      } else if (activeCollection.kind === 'shared' && activeCollection.id.startsWith('dj_sold_')) {
-        await renameDjSoldPlaylist(activeCollection.sourceId, nextName)
+      } else if (activeCollection.kind === 'shared' && activeDjFolder) {
+        // activeDjFolder cubre las DOS formas de llegar (`dj_sold_` propia y `dj_shared_`
+        // de otro DJ) y expone el id REAL de la carpeta. Antes esto exigía el prefijo
+        // `dj_sold_`: en una carpeta ajena el botón de editar ya se mostraba, pero el
+        // submit no entraba en ninguna rama — el título se actualizaba en pantalla, salía
+        // "Nombre actualizado" y nunca se llamaba al backend.
+        await renameDjSoldPlaylist(activeDjFolder.playlistId, nextName)
+      } else {
+        throw new Error('No se pudo identificar la carpeta a renombrar')
       }
       setActiveCollection((prev) => {
         if (!prev) return prev
@@ -1943,7 +1998,12 @@ export default function Library() {
         openCollection({
           id: `dj_shared_${djShared.id}`,
           kind: 'shared',
-          sourceId: djShared.id,
+          // El id REAL de la carpeta, no el de la fila. Para una carpeta de otro DJ el
+          // backend manda `id` del share o un sintetico ("public_73",
+          // "promotion_purchase_9") y la carpeta real va en `playlistId`. sourceId es lo
+          // que se manda a /dj-sold/playlists/:id/tracks: sin esto la subida pegaba
+          // contra "public_73" y Prisma fallaba con "Argument `id` is missing".
+          sourceId: (djShared as any).playlistId ?? djShared.id,
           title: djShared.name,
           subtitle: `${djShared.tracks.length} canciones · DJ ${djShared.djUser.username || djShared.djUser.name}`,
           readOnly: !!state.readOnly,
@@ -3121,6 +3181,17 @@ export default function Library() {
               <Icon name="group_add" className="text-[22px]" />
             </button>
           )}
+          {canManageActiveDjFolder && (
+            <button
+              onClick={() => { setDeleteFolderError(''); setDeleteFolderOpen(true) }}
+              disabled={deletingDjFolder}
+              className="w-12 h-12 rounded-full theme-soft theme-pressable flex items-center justify-center text-red-300 disabled:opacity-50"
+              title="Eliminar carpeta"
+              aria-label={`Eliminar ${activeCollection.title}`}
+            >
+              <Icon name={deletingDjFolder ? 'autorenew' : 'delete'} className={`text-[22px] ${deletingDjFolder ? 'animate-spin' : ''}`} />
+            </button>
+          )}
           {activeCollection.kind === 'draft' && (
             <button
               onClick={() => void syncActiveDraft()}
@@ -3921,6 +3992,53 @@ export default function Library() {
           }}
         />
       )}
+
+      {deleteFolderOpen && activeDjFolder && (
+        <div className="fixed inset-0 z-[240] flex items-center justify-center px-4">
+          <button
+            type="button"
+            className="absolute inset-0 bg-black/70"
+            onClick={() => !deletingDjFolder && setDeleteFolderOpen(false)}
+            aria-label="Cerrar"
+          />
+          <div className="relative w-full max-w-sm rounded-2xl theme-modal-panel border border-white/10 p-5 space-y-4">
+            <h4 className="text-base font-bold">
+              Eliminar carpeta {activeDjFolder.isPublic ? 'pública' : 'privada'}
+            </h4>
+            <p className="text-sm theme-text-secondary">
+              Se dará de baja <span className="font-semibold theme-text-primary">"{activeDjFolder.name}"</span> y
+              dejará de estar disponible para los usuarios que la tengan.
+            </p>
+            <p className="text-[11px] theme-text-muted">
+              La carpeta y sus pistas no se borran: quedan registradas para las promociones y
+              compras que la referencian.
+            </p>
+            {deleteFolderError && (
+              <p className="text-xs font-semibold text-red-300 theme-soft rounded-lg px-3 py-2">
+                {deleteFolderError}
+              </p>
+            )}
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setDeleteFolderOpen(false)}
+                disabled={deletingDjFolder}
+                className="flex-1 theme-soft border border-white/10 rounded-xl py-2.5 text-sm font-bold disabled:opacity-60"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={() => void confirmDeleteActiveDjFolder()}
+                disabled={deletingDjFolder}
+                className="flex-1 bg-red-500/90 text-white rounded-xl py-2.5 text-sm font-bold disabled:opacity-60"
+              >
+                {deletingDjFolder ? 'Eliminando...' : 'Eliminar'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       </div>
     )
   }
@@ -3947,7 +4065,9 @@ export default function Library() {
                   openCollection({
                     id: `dj_shared_${pl.id}`,
                     kind: 'shared',
-                    sourceId: pl.id,
+                    // Ver nota en el deep-link de openDjPlaylistId: `id` puede ser
+                    // sintetico ("public_73"); el id real de la carpeta es `playlistId`.
+                    sourceId: (pl as any).playlistId ?? pl.id,
                     title: pl.name,
                     subtitle: `${pl.tracks.length} canciones · DJ ${pl.djUser.username || pl.djUser.name}`,
                     coverUrl: pl.coverUrl,

@@ -1175,7 +1175,10 @@ export default function App() {
       if (playerSwipeOffsetY !== 0) setPlayerSwipeOffsetY(0)
       return
     }
-    event.preventDefault()
+    // Sin preventDefault: React registra `touchmove` como PASSIVE, así que llamarlo
+    // acá no hacía nada salvo ensuciar la consola con "Unable to preventDefault inside
+    // passive event listener". El gesto se acota con `touch-action: none` en el
+    // contenedor, que es la vía que sí funciona (y no bloquea el hilo de scroll).
     const maxTravel = typeof window !== 'undefined'
       ? Math.round(window.innerHeight * 0.92)
       : 760
@@ -1822,6 +1825,10 @@ export default function App() {
           onTouchEnd={handlePlayerTouchEnd}
           style={{
             height: '100dvh',
+            // Reemplaza al preventDefault() que no podía funcionar en un listener
+            // passive: le dice al navegador que acá el gesto lo manejamos nosotros,
+            // así el arrastre no compite con el scroll ni con el pull-to-refresh.
+            touchAction: 'none',
             transform: `translateY(${playerSwipeOffsetY}px)`,
             transition: playerSwipeDragging
               ? 'none'

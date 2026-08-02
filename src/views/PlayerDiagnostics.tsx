@@ -25,9 +25,9 @@ const toneOf = (entry: DiagEntry) => {
   const gapMs = Number(entry.data?.gapMs ?? 0)
   const playMs = Number(entry.data?.playMs ?? 0)
   if (entry.tag === 'stall' || gapMs > 300 || playMs > 300) return 'text-red-300 border-red-400/30 bg-red-500/10'
-  if (entry.tag.startsWith('swap')) return 'text-amber-300 border-amber-400/30 bg-amber-500/10'
-  if (entry.tag.startsWith('bake') || entry.tag.startsWith('prime'))
-    return 'text-sky-300 border-sky-400/30 bg-sky-500/10'
+  if (entry.tag === 'xfade:prepare-fail' || entry.tag === 'xfade:cancel')
+    return 'text-amber-300 border-amber-400/30 bg-amber-500/10'
+  if (entry.tag.startsWith('xfade')) return 'text-sky-300 border-sky-400/30 bg-sky-500/10'
   return 'theme-text-secondary border-white/10'
 }
 
@@ -51,20 +51,25 @@ export default function PlayerDiagnostics() {
 
   const summary = useMemo(() => {
     const stalls = entries.filter((e) => e.tag === 'stall')
-    const swaps = entries.filter((e) => e.tag === 'swap:playing')
-    const bakes = entries.filter((e) => e.tag === 'bake:done')
+    // El motor en vivo ya no hornea ventanas: lo que importa ahora son los cruces
+    // (`xfade:*`) y en qué modo se resolvieron. `sequential` es el de iOS bloqueado.
+    const fades = entries.filter((e) => e.tag === 'xfade:done')
     const worst = (list: DiagEntry[], field: string) =>
       list.reduce((max, e) => Math.max(max, Number(e.data?.[field] ?? 0)), 0)
     return {
       stalls: stalls.length,
       worstGapMs: worst(stalls, 'gapMs'),
-      swaps: swaps.length,
-      worstPlayMs: worst(swaps, 'playMs'),
-      bakes: bakes.length,
-      worstBakeMs: worst(bakes, 'ms'),
-      inPlace: swaps.filter((e) => e.data?.path === 'in-place-reload').length,
+      fades: fades.length,
+      sequential: fades.filter((e) => e.data?.mode === 'sequential').length,
+      overlap: fades.filter((e) => e.data?.mode === 'overlap').length,
+      cancels: entries.filter((e) => e.tag === 'xfade:cancel').length,
+      // Sesiones que murieron de golpe (pantalla blanca). El evento lo escribe el
+      // centinela al arrancar, leyendo el latido que la sesión anterior dejó abierto.
+      crashes: entries.filter((e) => e.tag === 'crash:detected'),
     }
   }, [entries])
+
+  const lastCrash = summary.crashes[summary.crashes.length - 1]
 
   const copy = async () => {
     try {
@@ -91,6 +96,46 @@ export default function PlayerDiagnostics() {
       </div>
 
       <div className="px-4 mt-4 space-y-3">
+        {/* Lo primero que se ve si hubo pantalla blanca: dice qué estaba pasando justo
+            antes de morir. Es el dato que antes no existía — cuando iOS mata la PWA no
+            queda JS vivo para avisar, así que se detecta al arrancar de nuevo. */}
+        {lastCrash && (
+          <div className="rounded-2xl border border-red-400/40 bg-red-500/10 p-4 space-y-2">
+            <div className="flex items-center gap-2">
+              <Icon name="error_outline" className="text-red-300" />
+              <p className="text-sm font-black text-red-200">
+                Pantalla blanca detectada{summary.crashes.length > 1 ? ` (${summary.crashes.length})` : ''}
+              </p>
+            </div>
+            <p className="text-xs theme-text-secondary">
+              La sesión anterior murió de golpe. Esto es lo que estaba pasando:
+            </p>
+            <div className="grid grid-cols-2 gap-2 text-xs">
+              <div className="theme-soft rounded-lg px-2 py-1.5">
+                <p className="theme-text-secondary">Duró</p>
+                <p className="font-black">{String(lastCrash.data?.sessionMin ?? '?')} min</p>
+              </div>
+              <div className="theme-soft rounded-lg px-2 py-1.5">
+                <p className="theme-text-secondary">Canciones</p>
+                <p className="font-black">{String(lastCrash.data?.tracksPlayed ?? '?')}</p>
+              </div>
+              <div className="theme-soft rounded-lg px-2 py-1.5">
+                <p className="theme-text-secondary">Descargando</p>
+                <p className="font-black">{lastCrash.data?.downloading ? 'Sí' : 'No'}</p>
+              </div>
+              <div className="theme-soft rounded-lg px-2 py-1.5">
+                <p className="theme-text-secondary">Pantalla</p>
+                <p className="font-black">{lastCrash.data?.hidden ? 'Bloqueada' : 'Abierta'}</p>
+              </div>
+            </div>
+            {!!lastCrash.data?.trackTitle && (
+              <p className="text-xs theme-text-secondary break-words">
+                Sonaba: <b className="text-red-200">{String(lastCrash.data.trackTitle)}</b>
+              </p>
+            )}
+          </div>
+        )}
+
         <div className="theme-surface border border-white/10 rounded-2xl p-4 space-y-3">
           <div className="flex items-center justify-between gap-3">
             <div>
@@ -120,19 +165,19 @@ export default function PlayerDiagnostics() {
               <p className="theme-text-secondary">peor: {summary.worstGapMs} ms</p>
             </div>
             <div className="theme-soft rounded-lg px-2 py-2">
-              <p className="theme-text-secondary">Saltos de ventana</p>
-              <p className="text-base font-black">{summary.swaps}</p>
-              <p className="theme-text-secondary">peor arranque: {summary.worstPlayMs} ms</p>
+              <p className="theme-text-secondary">Cruces</p>
+              <p className="text-base font-black">{summary.fades}</p>
+              <p className="theme-text-secondary">completados</p>
             </div>
             <div className="theme-soft rounded-lg px-2 py-2">
-              <p className="theme-text-secondary">Horneados</p>
-              <p className="text-base font-black">{summary.bakes}</p>
-              <p className="theme-text-secondary">peor: {summary.worstBakeMs} ms</p>
+              <p className="theme-text-secondary">Modo secuencial</p>
+              <p className="text-base font-black">{summary.sequential}</p>
+              <p className="theme-text-secondary">solape: {summary.overlap}</p>
             </div>
             <div className="theme-soft rounded-lg px-2 py-2">
-              <p className="theme-text-secondary">Saltos con recarga</p>
-              <p className="text-base font-black">{summary.inPlace}</p>
-              <p className="theme-text-secondary">de {summary.swaps}</p>
+              <p className="theme-text-secondary">Cruces cancelados</p>
+              <p className="text-base font-black">{summary.cancels}</p>
+              <p className="theme-text-secondary">salto manual / pausa</p>
             </div>
           </div>
 
