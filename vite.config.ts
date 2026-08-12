@@ -44,10 +44,26 @@ export default defineConfig({
             options: { cacheName: 'search-cache', expiration: { maxEntries: 20, maxAgeSeconds: 3600 } }
           },
           {
+            // EL AUDIO NUNCA PASA POR EL SERVICE WORKER.
+            //
+            // Los patrones anteriores exigían `/api/stream`, pero la API real vive bajo un
+            // GATEWAY CON NAMESPACE (`config.ts`: `API_URL = <base>/bk`), así que la ruta
+            // efectiva es `/api/bk/stream` — y `'/api/bk/stream'.startsWith('/api/stream')`
+            // es FALSO. La regla `NetworkOnly` no se aplicaba nunca y el audio caía en el
+            // manejo por defecto de Workbox.
+            //
+            // Eso importa porque el audio se sirve con peticiones `Range` (206 Partial
+            // Content): si el SW se interpone y no devuelve un 206 válido, el elemento se
+            // queda sin datos. Síntomas reportados en device: la canción entrante corta
+            // justo al terminar el crossfade, y reproducciones que quedan en silencio.
+            //
+            // Ahora se busca el segmento `/stream` en CUALQUIER punto de la ruta, así el
+            // patrón sobrevive a que cambie el namespace del gateway (`bk`, `auth`, …) o a
+            // que se despliegue bajo otro prefijo. `stream.m4a` es la variante de Safari
+            // (ver `audioCache.ts`), y `/stream/…` cubre `dj-sold`, `prepare` y `cache`.
             urlPattern: ({ url }) =>
-              url.pathname.startsWith('/api/stream') ||
-              url.pathname.startsWith('/api/stream.m4a') ||
-              /\/api\/library\/uploaded-tracks\/[^/]+\/stream/.test(url.pathname),
+              /\/stream(\.m4a)?(\/|$|\?)/.test(url.pathname + url.search) ||
+              /\/uploaded-tracks\/[^/]+\/stream/.test(url.pathname),
             handler: 'NetworkOnly',
             options: {
               cacheName: 'audio-stream-network-only',

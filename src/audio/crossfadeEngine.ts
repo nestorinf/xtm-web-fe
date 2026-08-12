@@ -42,17 +42,86 @@
 // que lo hace testeable sin device (ver crossfadeEngine.test.ts) — el fallo original
 // solo se reproducía en un iPhone, y esa es la razón por la que se coló.
 
-/** Curva de igual potencia: mantiene el volumen percibido constante durante el cruce.
- *  Una rampa lineal en ambos lados produce un bache audible en el medio, porque dos
- *  señales no correlacionadas suman en potencia (√), no en amplitud. */
-export const equalPowerFadeIn = (t: number): number => Math.sin(clamp01(t) * Math.PI * 0.5)
-export const equalPowerFadeOut = (t: number): number => Math.cos(clamp01(t) * Math.PI * 0.5)
+/** Curva de igual potencia con ATENUACIÓN TEMPRANA de la saliente.
+ *
+ *  Comportamiento pedido: **en cuanto entra el crossfade, la canción en curso empieza a
+ *  bajar** y la siguiente va subiendo. No "las dos a tope y ya se resolverá".
+ *
+ *  ── Qué estaba mal ──
+ *  La versión anterior usaba exponentes 0.42 (entrante) / 1.6 (saliente) NORMALIZADOS. Un
+ *  exponente < 1 tiene pendiente casi vertical en el origen, así que la entrante irrumpía;
+ *  y uno > 1 arranca plano, así que la saliente no cedía. Medido:
+ *
+ *      % del cruce   saliente   entrante
+ *           2%        0.981      0.196   ← la nueva ya suena y la vieja no ha bajado
+ *           5%        0.956      0.295
+ *          10%        0.912      0.410
+ *
+ *  Con 20 s de cruce, a los 0.4 s la entrante estaba al 20% con la saliente al 98%.
+ *
+ *  ── Por qué no basta con invertir los exponentes ──
+ *  Se probó, y la normalización lo impide: mientras la entrante vale ~0, la potencia total
+ *  la domina la saliente, así que dividir por ella la devuelve a 1.000. Con exponentes
+ *  invertidos la saliente se quedaba clavada en 1.000 **hasta el 25%** del cruce — el
+ *  problema opuesto. Es matemático, no de calibración: exigir `in² + out² = 1` **obliga** a
+ *  que la saliente esté al máximo mientras la entrante no suene.
+ *
+ *  ── La solución ──
+ *  Igual potencia clásica (`cos`/`sin`, simétrica y sin baches) MÁS una atenuación extra de
+ *  la saliente, con forma de campana (`sin(πt)`): máxima en el centro del cruce y nula en
+ *  los extremos, para no tocar los puntos de anclaje (0→1 y 1→0).
+ *
+ *      % del cruce   saliente   entrante   potencia
+ *           5%        0.966      0.078      -0.3 dB
+ *          10%        0.927      0.156      -0.5 dB
+ *          25%        0.793      0.383      -1.1 dB
+ *          50%        0.566      0.707      -0.9 dB
+ *          75%        0.329      0.924      -0.2 dB
+ *
+ *  La saliente cede desde el primer instante y la entrante sube sin irrumpir.
+ *
+ *  ── El coste, explícito ──
+ *  Se pierde la suma de potencias constante: hay una caída máxima de **-1.1 dB** a un cuarto
+ *  del cruce. Es deliberado y está acotado — por debajo del umbral de percepción (~3 dB) y
+ *  el precio de que la saliente baje de verdad al principio. `DUCK_DEPTH` gobierna ese
+ *  compromiso: 0 devuelve la igual potencia pura; subirlo baja más la saliente y ahonda el
+ *  bache.
+ *
+ *  Escala con la duración por construcción: la curva se recorre en `t` normalizado, así que
+ *  el cruce es proporcionalmente igual con 10 s que con 30 s. */
+const DUCK_DEPTH = 0.2
 
-/** En 'sequential' no hay solape, así que la suma de potencias no aplica: la curva de
- *  igual potencia dejaría el volumen alto casi hasta el final y el corte se notaría.
- *  Estas son ligeramente cóncavas, que es lo que suena natural sin solape. */
-export const sequentialFadeOut = (t: number): number => Math.pow(1 - clamp01(t), 1.35)
-export const sequentialFadeIn = (t: number): number => 1 - Math.pow(1 - clamp01(t), 1.25)
+export const equalPowerFadeIn = (t: number): number =>
+  Math.sin(clamp01(t) * Math.PI / 2)
+
+export const equalPowerFadeOut = (t: number): number => {
+  const clamped = clamp01(t)
+  // Campana `sin(πt)`: vale 0 en t=0 y t=1, máximo en el centro. Así la atenuación extra no
+  // altera los extremos —la saliente sigue arrancando en 1.000 y terminando en 0.000— y solo
+  // adelanta su caída en el tramo intermedio.
+  const duck = 1 - DUCK_DEPTH * Math.sin(clamped * Math.PI)
+  return Math.cos(clamped * Math.PI / 2) * duck
+}
+
+/** En 'sequential' no hay solape (los tramos son consecutivos, nunca simultáneos), así que
+ *  la suma de potencias no aplica y no hay riesgo de bache.
+ *
+ *  Aquí la entrada SÍ debe ser pronta —exponente 0.42, con pendiente alta en el origen—
+ *  porque el tramo de fade-in empieza cuando la saliente YA se cortó: cada milisegundo con
+ *  la ganancia baja es silencio audible, no solape. Es justo lo contrario del modo `overlap`,
+ *  donde esa misma pendiente hacía que la entrante irrumpiera sobre una saliente aún a tope.
+ *
+ *  El fade-out es cóncavo (2.6) para que la saliente despeje rápido antes del corte.
+ *
+ *    t     fadeOut   fadeIn
+ *    0.05    0.88      0.28
+ *    0.25    0.47      0.56
+ *    0.50    0.16      0.75
+ *    0.75    0.03      0.89 */
+const SEQUENTIAL_FADE_IN_EXPONENT = 0.42
+export const sequentialFadeOut = (t: number): number => Math.pow(1 - clamp01(t), 2.6)
+export const sequentialFadeIn = (t: number): number =>
+  Math.pow(clamp01(t), SEQUENTIAL_FADE_IN_EXPONENT)
 
 export const clamp01 = (v: number): number => (v < 0 ? 0 : v > 1 ? 1 : v)
 
@@ -82,8 +151,13 @@ export type EngineDeps = {
    * no tiene por qué saber: que puede haber un grafo de WebAudio por medio, y que en
    * iOS oculto NO se debe bajar a 0 exacto (silenciar del todo tumba el pipeline de
    * audio; se deja un piso de 0.0001).
+   *
+   * `rampMs` llega solo en los pasos de una rampa viva, y pide interpolar hasta ese valor
+   * en vez de saltar a él. El store lo traduce a `linearRampToValueAtTime`, que interpola
+   * dentro del motor de audio (muestra a muestra) y elimina los escalones audibles entre
+   * tick y tick. Los ajustes secos —fijar 1 o 0 al terminar— lo omiten a propósito.
    */
-  applyGain?: (engine: EngineId, gain: number) => void
+  applyGain?: (engine: EngineId, gain: number, rampMs?: number) => void
 }
 
 export type TransitionRequest = {
@@ -124,10 +198,16 @@ export type TransitionResult = {
   completed: boolean
 }
 
-/** Cada cuánto se actualizan las rampas. 50 ms (20 Hz) es imperceptible para un fade y
- *  es un orden de magnitud más barato que hacerlo por frame. Importa: esto corre en
- *  teléfonos que además están decodificando audio. */
-const RAMP_TICK_MS = 50
+/** Cada cuánto se actualizan las rampas. 25 ms (40 Hz) da el doble de resolución que los
+ *  50 ms iniciales: en un fundido largo y lento, 20 pasos por segundo se empiezan a notar
+ *  como escalones en la caída del volumen, sobre todo en el tramo final de la curva donde
+ *  el oído es más sensible. A 40 Hz cada salto de ganancia queda por debajo del umbral
+ *  audible y la bajada se percibe continua.
+ *
+ *  Sigue siendo un orden de magnitud más barato que hacerlo por frame, y el trabajo por
+ *  tick son dos escrituras a un GainNode: nada frente a la decodificación de audio que ya
+ *  está ocurriendo. */
+const RAMP_TICK_MS = 25
 
 /** Por debajo de esto un crossfade no se percibe como tal y solo agrega riesgo de
  *  empalme. Coincide con MIN_EFFECTIVE_CROSSFADE_SEC del store. */
@@ -241,7 +321,7 @@ export class CrossfadeEngine {
     return clamp01(this.deps.masterVolume?.() ?? 1)
   }
 
-  private applyGain(engine: EngineId, gain: number): void {
+  private applyGain(engine: EngineId, gain: number, rampMs?: number): void {
     const element = this.deps.elements[engine]
     const value = clamp01(gain) * this.master()
     try {
@@ -249,7 +329,7 @@ export class CrossfadeEngine {
       // transiciones aunque el volumen sea correcto.
       element.muted = false
       if (this.deps.applyGain) {
-        this.deps.applyGain(engine, value)
+        this.deps.applyGain(engine, value, rampMs)
         return
       }
       element.volume = value
@@ -348,8 +428,11 @@ export class CrossfadeEngine {
     this.log('xfade:start', { mode: 'overlap', from: outgoing, to: incoming, durationSec })
 
     await this.runRamp(session, durationSec, (t) => {
-      this.applyGain(incoming, equalPowerFadeIn(t))
-      this.applyGain(outgoing, equalPowerFadeOut(t))
+      // `RAMP_TICK_MS` como destino de la interpolación: cada paso se estira justo hasta
+      // el tick siguiente, así la ganancia nunca queda quieta entre actualizaciones y la
+      // curva se recorre de forma continua en vez de a escalones.
+      this.applyGain(incoming, equalPowerFadeIn(t), RAMP_TICK_MS)
+      this.applyGain(outgoing, equalPowerFadeOut(t), RAMP_TICK_MS)
     })
     if (session !== this.nonce) return { active: this.activeEngine, mode: 'overlap', completed: false }
 
@@ -386,7 +469,7 @@ export class CrossfadeEngine {
     this.log('xfade:start', { mode: 'sequential', engine, durationSec, fadeOutSec })
 
     await this.runRamp(session, fadeOutSec, (t) => {
-      this.applyGain(engine, sequentialFadeOut(t))
+      this.applyGain(engine, sequentialFadeOut(t), RAMP_TICK_MS)
     })
     if (session !== this.nonce) return { active: this.activeEngine, mode: 'sequential', completed: false }
 
@@ -403,7 +486,7 @@ export class CrossfadeEngine {
     if (session !== this.nonce) return { active: this.activeEngine, mode: 'sequential', completed: false }
 
     await this.runRamp(session, fadeInSec, (t) => {
-      this.applyGain(engine, sequentialFadeIn(t))
+      this.applyGain(engine, sequentialFadeIn(t), RAMP_TICK_MS)
     })
     if (session !== this.nonce) return { active: this.activeEngine, mode: 'sequential', completed: false }
 

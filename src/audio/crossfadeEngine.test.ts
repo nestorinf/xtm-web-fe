@@ -105,12 +105,59 @@ afterEach(() => {
 })
 
 describe('curvas de fade', () => {
-  it('la curva de igual potencia mantiene la potencia constante durante el cruce', () => {
-    // Esta es la razón de ser de la curva: sin ella hay un bache audible en el medio.
-    for (const t of [0, 0.25, 0.5, 0.75, 1]) {
-      const power = equalPowerFadeIn(t) ** 2 + equalPowerFadeOut(t) ** 2
-      expect(power).toBeCloseTo(1, 5)
+  it('la SALIENTE empieza a bajar en cuanto entra el crossfade', () => {
+    // REQUISITO VIGENTE (reportado en device): "no estás respetando el bajar el volumen a la
+    // canción en curso apenas entra el crossfade e ir aumentando la siguiente".
+    //
+    // La curva anterior (exponentes 0.42/1.6 normalizados) hacía lo contrario: al 2% del
+    // cruce la entrante ya estaba en 0.196 y la saliente seguía en 0.981. Con 20 s de cruce,
+    // a los 0.4 s la nueva canción irrumpía sobre una saliente intacta.
+    //
+    // Estos umbrales fijan la caída TEMPRANA de la saliente, que es el punto del arreglo.
+    expect(equalPowerFadeOut(0.05)).toBeLessThan(0.97)
+    expect(equalPowerFadeOut(0.1)).toBeLessThan(0.94)
+    // A un cuarto del cruce ya ha cedido claramente.
+    expect(equalPowerFadeOut(0.25)).toBeLessThan(0.82)
+    // Y a mitad está por debajo de la entrante: el relevo ya ocurrió.
+    expect(equalPowerFadeOut(0.5)).toBeLessThan(equalPowerFadeIn(0.5))
+  })
+
+  it('la ENTRANTE sube gradual, sin irrumpir al principio', () => {
+    // La otra mitad del requisito. Con la curva anterior la entrante saltaba a 0.30 en el
+    // primer 5% —se oía de golpe—; ahora entra por debajo y va creciendo.
+    //
+    // Verificación por mutación: usar un exponente < 1 (pendiente vertical en el origen,
+    // como el 0.42 anterior) rompe estos dos umbrales.
+    expect(equalPowerFadeIn(0.05)).toBeLessThan(0.15)
+    expect(equalPowerFadeIn(0.1)).toBeLessThan(0.25)
+    // Pero no se queda muda: a mitad del cruce ya domina.
+    expect(equalPowerFadeIn(0.5)).toBeGreaterThan(0.65)
+    // Y es MONÓTONA creciente: nunca retrocede.
+    for (let t = 0; t < 1; t += 0.05) {
+      expect(equalPowerFadeIn(t + 0.05)).toBeGreaterThanOrEqual(equalPowerFadeIn(t))
     }
+  })
+
+  it('la caída de potencia está ACOTADA por debajo de lo audible', () => {
+    // El coste explícito del arreglo. Bajar la saliente antes de que suba la entrante rompe
+    // `in² + out² = 1` por necesidad matemática: si una vale ~0 y la suma debe ser 1, la
+    // otra tiene que valer 1 — que es justo lo que impedía la caída temprana.
+    //
+    // El bache se acepta, pero acotado: -3 dB es el umbral de percepción, y aquí el máximo
+    // es ~-1.1 dB (a un cuarto del cruce). Si alguien sube `DUCK_DEPTH`, este test avisa
+    // antes de que el hueco se oiga.
+    let worstDb = 0
+    for (let t = 0; t <= 1; t += 0.01) {
+      const power = equalPowerFadeIn(t) ** 2 + equalPowerFadeOut(t) ** 2
+      worstDb = Math.min(worstDb, 10 * Math.log10(power))
+    }
+    expect(worstDb).toBeGreaterThan(-2)
+  })
+
+  it('sequential también entra desde el primer instante', () => {
+    // Mismo requisito con la pantalla bloqueada, donde no hay solape posible.
+    expect(sequentialFadeIn(0.05)).toBeGreaterThan(0.2)
+    expect(sequentialFadeOut(0.25)).toBeLessThan(0.6)
   })
 
   it('las curvas empiezan y terminan en los extremos exactos', () => {
@@ -611,6 +658,45 @@ describe('estado del motor', () => {
     expect(rampWrites).toEqual([])
     // Y el cruce llegó a los extremos a través del hook.
     expect(applied.some(([eng, g]) => eng === 'B' && g === 1)).toBe(true)
+  })
+
+  it('los pasos de la rampa piden interpolación (rampMs); los ajustes secos NO', async () => {
+    // El store traduce `rampMs` a `linearRampToValueAtTime`, que interpola dentro del
+    // motor de audio (muestra a muestra) en vez de saltar de golpe en cada tick. Sin esto
+    // el fundido se oye a escalones, sobre todo en la parte baja de la curva.
+    //
+    // El cierre del cruce (fijar 1 al entrante, 0 al saliente) debe seguir siendo SECO:
+    // interpolar ahí añadiría un fundido que nadie pidió y dejaría la ganancia viajando
+    // hacia un destino viejo si el cruce se cancela.
+    const a = new FakeAudio()
+    const b = new FakeAudio()
+    const applied: Array<[EngineId, number, number | undefined]> = []
+    let clock = 0
+
+    const engine = new CrossfadeEngine({
+      elements: { A: a as unknown as HTMLAudioElement, B: b as unknown as HTMLAudioElement },
+      isHidden: () => false,
+      isIOS: () => false,
+      now: () => clock,
+      applyGain: (eng, gain, rampMs) => { applied.push([eng, gain, rampMs]) },
+    })
+
+    const done = engine.transitionTo({ from: 'A', durationSec: 1, prepareIncoming: noopPrepare })
+    for (let i = 0; i < 60; i++) {
+      clock += 25
+      await vi.advanceTimersByTimeAsync(25)
+    }
+    await done
+
+    // Hubo pasos interpolados, y todos piden un ramp positivo.
+    const ramped = applied.filter(([, , rampMs]) => rampMs != null)
+    expect(ramped.length).toBeGreaterThan(5)
+    expect(ramped.every(([, , rampMs]) => (rampMs as number) > 0)).toBe(true)
+
+    // El valor final del entrante se fijó SIN rampa (corte seco de cierre).
+    const lastIncoming = [...applied].reverse().find(([eng]) => eng === 'B')
+    expect(lastIncoming?.[1]).toBe(1)
+    expect(lastIncoming?.[2]).toBeUndefined()
   })
 
   it('con applyGain inyectado NO sondea element.volume — iOS lo ignora', async () => {

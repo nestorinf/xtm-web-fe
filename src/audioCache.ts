@@ -56,6 +56,90 @@ const getTokenHeader = () => {
   return token ? { Authorization: `Bearer ${token}` } : {}
 }
 
+// Las pistas subidas por un DJ se sirven desde `/stream/dj-sold?key=…`, un endpoint que
+// exige sesión: sin identidad no hay forma de comprobar que quien pide la pista tiene
+// acceso a ella. Pero un `<audio>` NO puede mandar cabeceras, así que la credencial acaba
+// en la query del `src` — visible en el DOM y copiable.
+//
+// Por eso NO se pone ahí el JWT de sesión: si esa URL se filtra, el receptor obtiene la
+// cuenta entera. Se pide a xtm-backend un token acotado a ESA pista, que caduca en
+// minutos y no lleva permisos.
+//
+// Solo aplica a dj-sold: el stream de YouTube es contenido público.
+const isDjSoldStreamUrl = (url: string) => url.includes('/stream/dj-sold')
+
+const extractDjSoldKey = (url: string): string | null => {
+  const match = /[?&]key=([^&]+)/.exec(url)
+  if (!match) return null
+  try {
+    return decodeURIComponent(match[1])
+  } catch {
+    return match[1]
+  }
+}
+
+// Los tokens se reutilizan mientras sigan vigentes: una sola pista genera muchas
+// peticiones (metadata, rangos, seeks, reconexiones de iOS) y el `src` se reasigna en
+// cada una. Pedir un token por asignación sería una llamada de red antes de cada byte.
+//
+// El margen de 60s evita entregar un token que caduque mientras el elemento pasivo del
+// crossfade lo tiene asignado a la espera de sonar.
+const djStreamTokenCache = new Map<string, { url: string; expiresAt: number }>()
+const inFlightTokenRequest = new Map<string, Promise<string | null>>()
+const TOKEN_EXPIRY_MARGIN_MS = 60 * 1000
+
+const requestDjStreamUrl = async (key: string): Promise<string | null> => {
+  const cached = djStreamTokenCache.get(key)
+  if (cached && cached.expiresAt > now() + TOKEN_EXPIRY_MARGIN_MS) return cached.url
+
+  const pending = inFlightTokenRequest.get(key)
+  if (pending) return pending
+
+  const task = (async () => {
+    try {
+      const response = await fetch(
+        getApiUrl(`/library/dj-sold/stream-token?key=${encodeURIComponent(key)}`),
+        { headers: getTokenHeader(), signal: AbortSignal.timeout(10000) }
+      )
+      if (!response.ok) return null
+      const data = (await response.json()) as { url?: string; expiresIn?: number }
+      if (!data.url) return null
+      const url = getApiUrl(data.url)
+      djStreamTokenCache.set(key, {
+        url,
+        expiresAt: now() + Math.max(0, Number(data.expiresIn) || 0) * 1000,
+      })
+      return url
+    } catch {
+      return null
+    } finally {
+      inFlightTokenRequest.delete(key)
+    }
+  })()
+
+  inFlightTokenRequest.set(key, task)
+  return task
+}
+
+/** Invalida el token de una pista para forzar uno nuevo (p. ej. tras un 403 por caducidad). */
+export const invalidateDjStreamToken = (url: string) => {
+  const key = extractDjSoldKey(url)
+  if (key) djStreamTokenCache.delete(key)
+}
+
+// OJO: esto NO va dentro de getTrackStreamUrl. Esa URL se usa como CLAVE de caché
+// (getTrackStreamKey → bloqueos temporales, mapa inFlight) y el token cambia entre
+// sesiones: si formara parte de la clave, la misma pista generaría claves distintas y se
+// perdería la deduplicación. El token se añade solo al asignar el `src` real.
+export const withStreamAuth = async (url: string): Promise<string> => {
+  if (!url || !isDjSoldStreamUrl(url)) return url
+  const key = extractDjSoldKey(url)
+  if (!key) return url
+  // Si el token no llega, se devuelve la URL sin credencial: el backend responderá 401 y
+  // el reproductor lo tratará como cualquier otro fallo de pista, en vez de romperse aquí.
+  return (await requestDjStreamUrl(key)) || url
+}
+
 const buildAlternateStreamSrc = (src: string): string | null => {
   try {
     const parsed = new URL(src, typeof window !== 'undefined' ? window.location.origin : 'http://localhost')

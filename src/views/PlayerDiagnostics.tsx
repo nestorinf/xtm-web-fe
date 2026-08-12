@@ -40,6 +40,14 @@ export default function PlayerDiagnostics() {
   const [enabled, setEnabled] = useState(() => isPlayerDiagEnabled())
   const [copied, setCopied] = useState(false)
   const [sentryTestSent, setSentryTestSent] = useState(false)
+  const [webAudioDisabled, setWebAudioDisabled] = useState(() => {
+    try {
+      return window.localStorage?.getItem('xtm_disable_webaudio') === '1'
+    } catch {
+      // Safari con almacenamiento bloqueado lanza al acceder a localStorage.
+      return false
+    }
+  })
 
   const asText = useMemo(
     () =>
@@ -227,6 +235,32 @@ export default function PlayerDiagnostics() {
           >
             <Icon name="bug_report" className="text-[18px]" />
             {sentryTestSent ? 'Enviado — revisa el panel de Sentry' : 'Probar Sentry'}
+          </button>
+
+          {/* Interruptor del grafo de WebAudio. El grafo es lo que permite el fundido en
+              iOS (element.volume no responde ahí), pero introdujo un fallo real: tras una
+              llamada entrante el audio podía quedar mudo. Esto permite apagarlo desde el
+              propio teléfono, sin esperar un despliegue: se pierde el crossfade, pero la
+              música suena. Requiere reabrir la app para tomar efecto. */}
+          <button
+            onClick={() => {
+              const next = !webAudioDisabled
+              try {
+                if (next) window.localStorage.setItem('xtm_disable_webaudio', '1')
+                else window.localStorage.removeItem('xtm_disable_webaudio')
+              } catch {
+                // Almacenamiento bloqueado: no se puede persistir la preferencia.
+              }
+              setWebAudioDisabled(next)
+            }}
+            className={`w-full mt-2 py-2.5 rounded-xl font-bold text-sm flex items-center justify-center gap-1 ${
+              webAudioDisabled ? 'bg-red-500/20 text-red-200' : 'theme-soft theme-text-secondary'
+            }`}
+          >
+            <Icon name={webAudioDisabled ? 'volume_off' : 'graphic_eq'} className="text-[18px]" />
+            {webAudioDisabled
+              ? 'Crossfade DESACTIVADO — reabre la app'
+              : 'Desactivar crossfade (si no se oye el audio)'}
           </button>
         </div>
 
