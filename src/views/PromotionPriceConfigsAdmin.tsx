@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { confirmDialog } from '../components/ConfirmModal'
 import { useNavigate } from 'react-router-dom'
 import {
   useLibraryStore,
@@ -115,7 +116,7 @@ export default function PromotionPriceConfigsAdmin() {
   }
 
   const handleDeletePrice = async (config: PromotionPriceConfigItem) => {
-    if (!window.confirm(`¿Eliminar el precio en ${config.currency?.iso4217 || 'esta moneda'}?`)) return
+    if (!(await confirmDialog({ message: `¿Eliminar el precio en ${config.currency?.iso4217 || 'esta moneda'}?`, danger: true }))) return
     try {
       await updatePromotionPriceConfig(config.id, { active: false })
       showToast('Precio eliminado')

@@ -47,6 +47,21 @@ type AdminUser = {
   hasMembershipSubscription?: boolean
   paymentHistory?: PaymentHistoryItem[]
   paymentRequests?: MembershipPaymentRequest[]
+  // Bloqueo por intentos fallidos de login. Lo escribe xtm-auth-backend y el
+  // backend ya deriva `isLocked`, así que el frontend no depende de cómo se
+  // represente. El bloqueo es indefinido: sólo lo abre un administrador.
+  isLocked?: boolean
+  failedLoginAttempts?: number
+  lockedAt?: string | null
+}
+
+// El bloqueo NO se levanta solo: sólo lo abre un administrador. Esto es informativo
+// para que se vea desde cuándo está cerrada la cuenta.
+const lockedSinceText = (value?: string | null) => {
+  if (!value) return ''
+  const since = new Date(value)
+  if (Number.isNaN(since.getTime())) return ''
+  return since.toLocaleString('es-VE', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
 }
 
 // La suscripción está activa solo si se cumple TODO: el flag, subscriptionStartedAt y
@@ -94,11 +109,24 @@ export default function AdminUsers() {
   const getHeaders = useAuthStore((s) => s.getHeaders)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
-  const [notice, setNotice] = useState('')
+  const [toast, setToast] = useState('')
+  const showToast = (message: string) => {
+    setToast(message)
+    window.setTimeout(() => setToast(''), 2200)
+  }
   const [resendingId, setResendingId] = useState<string | null>(null)
+  // Separado de `loading`: al refrescar por el filtro NO se vacía la lista ni se
+  // sustituye por "Cargando usuarios...", que haría saltar la vista. Sólo se marca
+  // que hay una actualización en curso.
+  const [refreshing, setRefreshing] = useState(false)
+  const [unlockingId, setUnlockingId] = useState<string | null>(null)
   const [users, setUsers] = useState<AdminUser[]>([])
   const [confirmSubscriptionAction, setConfirmSubscriptionAction] = useState<{ user: AdminUser; active: boolean } | null>(null)
   const [confirmDjAction, setConfirmDjAction] = useState<{ user: AdminUser; approved: boolean } | null>(null)
+  // Edición de email (solo admin/root, permiso gen_users_create).
+  const [editEmailUser, setEditEmailUser] = useState<AdminUser | null>(null)
+  const [editEmailValue, setEditEmailValue] = useState('')
+  const [savingEmail, setSavingEmail] = useState(false)
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set())
 
   const toggleExpanded = (id: string) => {
@@ -110,9 +138,10 @@ export default function AdminUsers() {
     })
   }
 
-  const fetchUsers = async () => {
+  const fetchUsers = async (options: { silent?: boolean } = {}) => {
     if (!canViewUsers) return
-    setLoading(true)
+    if (options.silent) setRefreshing(true)
+    else setLoading(true)
     setError('')
     try {
       const res = await fetch(getApiUrl('/auth/admin/users'), { headers: getHeaders() })
@@ -124,12 +153,14 @@ export default function AdminUsers() {
       setError(e.message || 'Error cargando usuarios')
     } finally {
       setLoading(false)
+      setRefreshing(false)
     }
   }
 
   useEffect(() => {
     void fetchUsers()
   }, [canViewUsers])
+
 
   const totals = useMemo(() => {
     const nonAdminUsers = users.filter(isCountedForSubscription)
@@ -153,6 +184,7 @@ export default function AdminUsers() {
     | 'instructor'
     | 'dj_active'
     | 'instructor_subscribed'
+    | 'locked'
   const [roleFilter, setRoleFilter] = useState<RoleFilter>('all')
   const [searchQuery, setSearchQuery] = useState('')
   const [page, setPage] = useState(1)
@@ -167,13 +199,21 @@ export default function AdminUsers() {
     else if (roleFilter === 'instructor') list = list.filter((u) => u.role === 'INSTRUCTOR')
     else if (roleFilter === 'dj_active') list = list.filter((u) => u.role === 'DJ' && u.djApproved)
     else if (roleFilter === 'instructor_subscribed') list = list.filter((u) => u.role === 'INSTRUCTOR' && u.subscriptionStartedAt != null)
+    // Cuentas bloqueadas por intentos fallidos: es el filtro que usa un admin
+    // cuando alguien llama diciendo que no puede entrar.
+    else if (roleFilter === 'locked') list = list.filter((u) => u.isLocked)
 
     const q = searchQuery.trim().toLowerCase()
     if (q) {
+      // Un solo input contra todos los campos por los que se busca a una persona.
+      // Antes sólo miraba correo, cédula y usuario: escribir el nombre de alguien
+      // no devolvía nada, que es lo primero que se intenta cuando llaman por
+      // teléfono. Se incluye `name lastName` concatenado para que "nestor infante"
+      // acierte — por separado ninguno de los dos campos contiene esa cadena.
       list = list.filter((u) =>
-        u.email.toLowerCase().includes(q) ||
-        u.cedula.toLowerCase().includes(q) ||
-        (u.username || '').toLowerCase().includes(q)
+        [u.name, u.lastName, `${u.name} ${u.lastName}`, u.email, u.username, u.cedula]
+          .filter(Boolean)
+          .some((field) => String(field).toLowerCase().includes(q))
       )
     }
     return list
@@ -182,17 +222,71 @@ export default function AdminUsers() {
   useEffect(() => {
     setPage(1)
   }, [roleFilter, searchQuery])
+  // El estado de bloqueo cambia por su cuenta —un usuario se bloquea solo al
+  // equivocarse, sin que el panel intervenga—, así que la lista en memoria queda
+  // desfasada. Al entrar al filtro "Bloqueados" se recarga: antes había que
+  // refrescar la página entera para ver a alguien que acababa de bloquearse.
+  //
+  // Sólo en ese filtro, y no en cada cambio de chip, porque /auth/admin/users
+  // devuelve todos los usuarios con su historial de pagos y solicitudes: es una
+  // respuesta pesada y no tiene sentido repetirla al alternar entre filtros que se
+  // resuelven en memoria.
+  useEffect(() => {
+    if (roleFilter !== 'locked') return
+    void fetchUsers({ silent: true })
+  }, [roleFilter])
 
   const totalPages = Math.max(1, Math.ceil(filteredUsers.length / PAGE_SIZE))
   const safePage = Math.min(page, totalPages)
   const pagedUsers = filteredUsers.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE)
+
+  const lockedCount = useMemo(() => users.filter((u) => u.isLocked).length, [users])
 
   const roleFilterOptions: { key: RoleFilter; label: string }[] = [
     { key: 'all', label: 'Todos' },
     { key: 'instructor', label: 'Instructores' },
     { key: 'dj_active', label: 'DJ activos' },
     { key: 'instructor_subscribed', label: 'Instructores con suscripción' },
+    // El contador va en la etiqueta para que un administrador vea de un vistazo si
+    // hay alguien bloqueado sin tener que entrar al filtro.
+    { key: 'locked', label: lockedCount > 0 ? `Bloqueados (${lockedCount})` : 'Bloqueados' },
   ]
+
+  const openEditEmail = (user: AdminUser) => {
+    setEditEmailUser(user)
+    setEditEmailValue(user.email)
+    setError('')
+  }
+
+  const submitEditEmail = async () => {
+    if (!editEmailUser) return
+    const email = editEmailValue.trim().toLowerCase()
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      setError('Correo inválido')
+      return
+    }
+    if (email === editEmailUser.email.toLowerCase()) {
+      setEditEmailUser(null)
+      return
+    }
+    setSavingEmail(true)
+    try {
+      const res = await fetch(getApiUrl(`/auth/admin/users/${editEmailUser.id}/email`), {
+        method: 'PATCH',
+        headers: getHeaders(),
+        body: JSON.stringify({ email }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(data.error || 'No se pudo actualizar el correo')
+      showToast(`Correo actualizado a ${email}`)
+      setEditEmailUser(null)
+      await fetchUsers()
+    } catch (e: any) {
+      setError(e.message || 'No se pudo actualizar el correo')
+    } finally {
+      setSavingEmail(false)
+    }
+  }
 
   const updateDjApproval = async (userId: string, approved: boolean) => {
     try {
@@ -226,12 +320,34 @@ export default function AdminUsers() {
     }
   }
 
+  // Desbloquea una cuenta bloqueada por intentos fallidos de login. El bloqueo es
+  // temporal y exponencial (se levanta solo), pero un usuario que agotó varios
+  // ciclos puede quedarse esperando hasta una hora: esto le devuelve el acceso al
+  // instante. Sólo limpia el bloqueo, no toca la contraseña.
+  const unlockUser = async (user: AdminUser) => {
+    setError('')
+    setUnlockingId(user.id)
+    try {
+      const res = await fetch(getApiUrl(`/auth/admin/users/${user.id}/unlock`), {
+        method: 'POST',
+        headers: getHeaders(),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(data.error || 'No se pudo desbloquear la cuenta')
+      showToast(data.message || `Cuenta de ${user.email} desbloqueada`)
+      await fetchUsers()
+    } catch (e: any) {
+      setError(e.message || 'No se pudo desbloquear la cuenta')
+    } finally {
+      setUnlockingId(null)
+    }
+  }
+
   // Reenvía la clave temporal a un usuario que aún no ingresó por primera vez.
   // El backend valida (mustChangePassword) y regenera la clave; reusa el mismo
   // correo de creación.
   const resendTempPassword = async (user: AdminUser) => {
     setError('')
-    setNotice('')
     setResendingId(user.id)
     try {
       const res = await fetch(getApiUrl(`/auth/admin/users/${user.id}/resend-temp-password`), {
@@ -240,7 +356,7 @@ export default function AdminUsers() {
       })
       const data = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(data.error || 'No se pudo reenviar la contraseña')
-      setNotice(`Se reenvió la clave temporal a ${user.email}`)
+      showToast(`Se reenvió la clave temporal a ${user.email}`)
     } catch (e: any) {
       setError(e.message || 'No se pudo reenviar la contraseña')
     } finally {
@@ -261,6 +377,15 @@ export default function AdminUsers() {
   // cada acción es idéntico al original.
   const renderUserActionButtons = (u: AdminUser) => (
     <div className="mt-3 flex flex-wrap gap-2">
+      {canCreateUsers && (
+        <button
+          onClick={() => openEditEmail(u)}
+          className="theme-soft border border-sky-400/40 text-sky-300 rounded-lg px-3 py-2 text-xs font-bold inline-flex items-center gap-1"
+        >
+          <Icon name="edit" className="text-sm" />
+          Editar correo
+        </button>
+      )}
       {(u.mustChangePassword || u.subscriptionActive) && (
         <button
           onClick={() => resendTempPassword(u)}
@@ -269,6 +394,16 @@ export default function AdminUsers() {
         >
           <Icon name="mail" className="text-sm" />
           {resendingId === u.id ? 'Enviando...' : 'Reenviar contraseña'}
+        </button>
+      )}
+      {u.isLocked && canEditUsers && (
+        <button
+          onClick={() => unlockUser(u)}
+          disabled={unlockingId === u.id}
+          className="theme-soft border border-orange-400/60 text-orange-300 rounded-lg px-3 py-2 text-xs font-bold inline-flex items-center gap-1 disabled:opacity-50"
+        >
+          <Icon name="lock_open" className="text-sm" />
+          {unlockingId === u.id ? 'Desbloqueando...' : 'Desbloquear cuenta'}
         </button>
       )}
       {u.role === 'DJ' && (
@@ -369,7 +504,7 @@ export default function AdminUsers() {
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Buscar por correo, cédula o usuario..."
+            placeholder="Buscar por nombre, correo, usuario o cédula..."
             className="w-full theme-soft border border-white/10 rounded-lg pl-9 pr-3 py-2 text-sm"
           />
         </div>
@@ -389,7 +524,6 @@ export default function AdminUsers() {
       </div>
 
       {error && <p className="text-sm text-red-300">{error}</p>}
-      {notice && <p className="text-sm text-green-300">{notice}</p>}
       {loading && <p className="text-sm theme-text-secondary">Cargando usuarios...</p>}
       {!loading && filteredUsers.length === 0 && (
         <p className="text-sm theme-text-secondary text-center py-6">No se encontraron usuarios con ese filtro.</p>
@@ -439,6 +573,13 @@ export default function AdminUsers() {
                       Membresía:{' '}
                       <span className={`font-semibold ${membershipMeta(u).cls}`}>{membershipMeta(u).text}</span>
                     </p>
+                    {u.isLocked && (
+                      <p className="text-xs text-orange-300 font-semibold">
+                        Cuenta bloqueada por {u.failedLoginAttempts ?? 0} intentos fallidos
+                        {lockedSinceText(u.lockedAt) ? ` · desde ${lockedSinceText(u.lockedAt)}` : ''}
+                        {' · requiere desbloqueo manual'}
+                      </p>
+                    )}
                   </>
                 )}
               </div>
@@ -447,7 +588,7 @@ export default function AdminUsers() {
 
             {isExpanded && (u.role !== 'ROOT' ? (
               <>
-                {canEditUsers && renderUserActionButtons(u)}
+                {(canEditUsers || canCreateUsers) && renderUserActionButtons(u)}
                 {!!u.paymentHistory?.length && (
                   <div className="mt-3 pt-2 border-t border-white/10">
                     <p className="text-xs font-bold uppercase tracking-wide theme-text-secondary mb-1">Histórico de pagos</p>
@@ -573,6 +714,52 @@ export default function AdminUsers() {
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {editEmailUser && (
+        <div className="fixed inset-0 z-[1200] bg-black/60 backdrop-blur-[2px] px-4 py-6 flex items-center justify-center">
+          <div className="w-full max-w-md theme-surface border border-white/15 rounded-2xl p-4">
+            <h3 className="text-lg font-extrabold">Editar correo</h3>
+            <p className="mt-1 text-sm theme-text-secondary">
+              Usuario:{' '}
+              <span className="font-semibold">
+                {editEmailUser.name} {editEmailUser.lastName}
+              </span>
+            </p>
+            <input
+              type="email"
+              value={editEmailValue}
+              onChange={(e) => setEditEmailValue(e.target.value)}
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              placeholder="correo@ejemplo.com"
+              className="mt-3 w-full theme-soft border border-white/15 rounded-lg px-3 py-2 text-sm outline-none focus:border-sky-400/60"
+            />
+            <div className="mt-4 flex gap-2">
+              <button
+                onClick={() => setEditEmailUser(null)}
+                disabled={savingEmail}
+                className="flex-1 theme-soft border border-white/15 rounded-lg px-3 py-2 text-sm font-semibold disabled:opacity-50"
+              >
+                Cancelar
+              </button>
+              <button
+                onClick={() => void submitEditEmail()}
+                disabled={savingEmail}
+                className="flex-1 btn-base btn-primary rounded-lg px-3 py-2 text-sm font-bold disabled:opacity-50"
+              >
+                {savingEmail ? 'Guardando...' : 'Guardar'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {toast && (
+        <div className="fixed bottom-36 left-1/2 -translate-x-1/2 bg-[#282828] text-white text-sm font-semibold px-5 py-2.5 rounded-full shadow-xl z-[230] fade-in-up">
+          {toast}
         </div>
       )}
     </div>

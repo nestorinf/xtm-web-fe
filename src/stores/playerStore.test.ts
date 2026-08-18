@@ -518,6 +518,50 @@ describe('shouldRestartSameTrack — darle play a lo pausado debe CONTINUAR', ()
   })
 })
 
+describe('shouldFallbackAdvanceAfterFailedBgFade — el corte del crossfade con Bluetooth', () => {
+  // EL BUG (log 13:35, 14:19, 15:16…): con Bluetooth conectado y la pantalla bloqueada, el
+  // pasivo llega vacío al borde (`passive:rebuffer readyState:0`), el fundido de respaldo
+  // intenta cargar la fuente dentro de la transición y tampoco carga (BT resetea la pila de
+  // red del elemento + iOS no bufferea en background). La transición termina con
+  // `completed:false`. El síntoma confirmado por el usuario: "se detiene del todo, no avanza",
+  // y "solo con pantalla bloqueada".
+  //
+  // El hueco: había red de seguridad para "el cruce nunca arrancó" (bg-fallback-next), pero no
+  // para "el cruce arrancó y la fuente entrante falló". El saliente ya terminó, así que sin
+  // avanzar la cola la reproducción quedaba muerta hasta desbloquear el teléfono.
+
+  it('avanza cuando la transición falló y seguimos reproduciendo', async () => {
+    // Verificación por mutación: forzar `false` aquí revive el "se detiene del todo".
+    const { shouldFallbackAdvanceAfterFailedBgFade } = await import('./playerStore')
+    expect(shouldFallbackAdvanceAfterFailedBgFade({ transitionFailed: true, isPlaying: true })).toBe(true)
+  })
+
+  it('NO avanza si el usuario pausó mientras tanto', async () => {
+    // Forzar un `next()` sobre una pausa deliberada sería pelearle el control al usuario.
+    const { shouldFallbackAdvanceAfterFailedBgFade } = await import('./playerStore')
+    expect(shouldFallbackAdvanceAfterFailedBgFade({ transitionFailed: true, isPlaying: false })).toBe(false)
+  })
+
+  it('NO avanza si la transición sí completó (caso normal)', async () => {
+    // El cruce funcionó: la siguiente ya está sonando, avanzar otra vez la saltaría.
+    const { shouldFallbackAdvanceAfterFailedBgFade } = await import('./playerStore')
+    expect(shouldFallbackAdvanceAfterFailedBgFade({ transitionFailed: false, isPlaying: true })).toBe(false)
+  })
+
+  it('el fallback se marca en AMBAS ramas de fallo (then !completed y catch)', async () => {
+    // La función pura no basta: hay que verificar el CABLEADO. Las dos vías por las que una
+    // transición de background puede no cargar la fuente —`result.completed === false` en el
+    // `.then` y una excepción en el `.catch`— deben marcar el avance de respaldo. Si una se
+    // queda sin marcar, ese camino deja la reproducción muerta y la función pura no lo ve.
+    const mod = (await import('./playerStore.ts?raw')) as { default: string }
+    const src = mod.default
+    const marks = src.match(/needsFallbackAdvance = true/g) ?? []
+    expect(marks.length).toBe(2)
+    // Y el `.finally` consume la marca a través de la función pura, no con una copia inline.
+    expect(src).toContain('shouldFallbackAdvanceAfterFailedBgFade({')
+  })
+})
+
 describe('resolveAudibilityAction — el estado audible es el único estado estable', () => {
   // EL CAMBIO DE CRITERIO: la sesión acumuló una familia de bugs con el mismo final
   // —contador avanzando, cero sonido— por caminos distintos (ganancia dejada en 0, contexto
@@ -579,6 +623,145 @@ describe('resolveAudibilityAction — el estado audible es el único estado esta
     const { resolveAudibilityAction } = await import('./playerStore')
     expect(resolveAudibilityAction(sano)).toBe('none')
     expect(resolveAudibilityAction({ ...sano, activeGain: 0.3 })).toBe('none')
+  })
+})
+
+describe('ninguna ruta automática puede abandonar el grafo (iOS y Android)', () => {
+  // EL BUG REPORTADO, en su forma definitiva: "voy a Instagram / escucho una nota de voz /
+  // veo un vídeo, vuelvo, le doy play y no se escucha nada; solo se arregla cerrando la app
+  // en segundo plano y volviéndola a abrir".
+  //
+  // Esa firma —que SOLO se cure reabriendo— es inconfundible: `createMediaElementSource`
+  // captura el elemento de POR VIDA. `disableWebAudioGraph` saca los gains de la ruta de
+  // señal y marca `graphReroutedDirect`, que no se limpia jamás. Solo elementos nuevos y un
+  // contexto nuevo (o sea, recargar) lo deshacen.
+  //
+  // Tenía CUATRO llamadores automáticos, y los cuatro se disparaban ante estados
+  // RECUPERABLES (un `AudioContext` en `suspended`/`interrupted`, que es lo NORMAL después de
+  // que otra app tome la sesión de audio):
+  //   1. interrupted-silent-output          (recoverFromInterruptionIfNeeded)
+  //   2. silent-graph-after-interruption    (scheduleSilentGraphCheck)
+  //   3. audio-frozen-in-background         (vuelta a foreground)
+  //   4. resume-failed                      (resume() fallando con la app visible)
+  //
+  // Impacto en LAS DOS plataformas — el código no distingue Android, solo `isIOSDevice()`:
+  //   · iOS     → `element.volume` es de solo lectura ⇒ silencio permanente.
+  //   · Android → `element.volume` responde ⇒ sin mudez, pero el crossfade de potencia
+  //               constante degrada a rampa de elemento para el resto de la sesión.
+  //
+  // Este test vigila la PROPIEDAD del módulo, no una función pura: el bug no vive en una
+  // decisión aislada sino en el cableado. Si alguien vuelve a conectar la palanca a una ruta
+  // automática, esto falla y explica por qué.
+
+  // El fuente se lee con `?raw` de Vite en vez de `node:fs`: bajo jsdom `import.meta.url` no
+  // es un `file://`, y el proyecto no tiene `@types/node` (usar `process` ensuciaría `tsc`).
+  const readStoreSource = async (): Promise<string> => {
+    const mod = (await import('./playerStore.ts?raw')) as { default: string }
+    return mod.default
+  }
+
+  it('`disableWebAudioGraph` no se invoca desde ningún camino automático', async () => {
+    const src = await readStoreSource()
+
+    // Se cuentan solo las INVOCACIONES REALES: la función exige un `reason: string`, así que
+    // una llamada de verdad siempre lleva un literal entre comillas. Eso excluye la
+    // declaración (`const disableWebAudioGraph = (reason: string)`) y las menciones en
+    // comentarios, que aparecen como `disableWebAudioGraph()` o sin paréntesis.
+    const invocations = src.match(/\bdisableWebAudioGraph\(\s*['"`]/g) ?? []
+    expect(invocations).toEqual([])
+  })
+
+  it('las cuatro razones de abandono ya no existen como llamada', async () => {
+    // Mutación: restaurar cualquiera de estas llamadas revive el silencio permanente en iOS
+    // y la degradación irreversible del crossfade en Android.
+    const src = await readStoreSource()
+
+    for (const reason of [
+      'interrupted-silent-output',
+      'silent-graph-after-interruption',
+      'audio-frozen-in-background',
+      'resume-failed',
+    ]) {
+      expect(src).not.toContain(`disableWebAudioGraph('${reason}')`)
+    }
+  })
+
+  it('el contexto se reanima ANTES del early return de `paused`', async () => {
+    // Al volver de otra app iOS deja el elemento PAUSADO y el contexto suspendido a la vez.
+    // Con la corrección por debajo de `if (active.paused) return`, nadie reanimaba el contexto
+    // hasta que el usuario pulsara play — y ese play encontraba la ruta muerta. Ese orden es
+    // justamente el "le doy play y no se escucha nada".
+    const src = await readStoreSource()
+
+    const resumeIdx = src.indexOf("audibility:resume-context")
+    const pausedGuardIdx = src.indexOf('if (active.paused) return\n\n      // INVARIANTE')
+    expect(resumeIdx).toBeGreaterThan(-1)
+    expect(pausedGuardIdx).toBeGreaterThan(-1)
+    expect(resumeIdx).toBeLessThan(pausedGuardIdx)
+  })
+
+  it('el foreground recupera la ruta del activo AUNQUE no haya interrupción registrada', async () => {
+    // LA 4ª PISTA EN SILENCIO: un crossfade normal en background (xfade:start/done SIN
+    // ios:audio-interrupted) puede dejar los sources desconectados del hardware. Como
+    // `rebuildGraphAfterForeignAudio` exige `iosAudioInterruptedAtMs > 0`, se saltaba y el
+    // motor activo quedaba con el contador avanzando y cero sonido. La recuperación
+    // incondicional al volver a foreground cierra ese hueco.
+    const src = await readStoreSource()
+    expect(src).toContain("recoverGraphRouting('foreground-unconditional')")
+  })
+
+  it('la categoría `playback` se reafirma al volver a foreground Y en el watchdog', async () => {
+    // EL SILENCIO DE LA NOTA DE VOZ DE WHATSAPP: Instagram/YouTube usan la misma categoría
+    // `playback`, así que al salir la sesión vuelve limpia. Pero una nota de voz activa
+    // `play-and-record`, que no enruta por el altavoz de música — el contexto queda `running`
+    // y el grafo bien conectado, y aun así no se oye nada. `resolveAudibilityAction` no lo ve
+    // (mide ganancia/estado del contexto, no la categoría del sistema). Se reafirma en las dos
+    // rutas: al volver a foreground (arreglo directo) y en el watchdog (red de seguridad).
+    const src = await readStoreSource()
+    expect(src).toContain("ensurePlaybackAudioSession('visibility-return')")
+    expect(src).toContain("ensurePlaybackAudioSession('watchdog')")
+    // La instrumentación registra el valor previo para PROBAR la hipótesis en el próximo log:
+    // si aparece `record`/`ambient`, la categoría era la causa.
+    expect(src).toContain("audiosession:reassert-playback")
+  })
+
+  it('la rama NO-promovida de la interrupción REVIVE al saliente (no lo deja pausado)', async () => {
+    // EL BUG DEL LOG DEL COCHE: iOS interrumpe el crossfade ANTES del punto medio
+    // (`gainIn:0.142 < gainOut:0.934`), `settleCrossfadeOnInterruption` devuelve `null` y la
+    // rama `if (!promoted)` hacía `return` a secas — dejando el saliente restaurado por
+    // `stopMix` pero PAUSADO por iOS y con `isPlaying:false`. Resultado: 32 minutos de
+    // silencio, la misma canción no continúa, el crossfade nunca vuelve a entrar.
+    //
+    // Mutación: si alguien vuelve a colapsar esta rama en un `return` desnudo, el saliente
+    // queda muerto otra vez. Estos anclajes prueban que la rama revive la reproducción.
+    const src = await readStoreSource()
+    const branchIdx = src.indexOf('if (!promoted) {')
+    expect(branchIdx).toBeGreaterThan(-1)
+    const branch = src.slice(branchIdx, branchIdx + 2600)
+    // Reanima el elemento saliente...
+    expect(branch).toContain('survivorEl.play()')
+    // ...revierte el isPlaying:false del listener de pause...
+    expect(branch).toContain('set({ isPlaying: true, isBuffering: false })')
+    // ...reafirma la media session y re-enruta (Bluetooth)...
+    expect(branch).toContain("recoverGraphRouting('survivor-on-interruption')")
+    // ...y encadena la siguiente para que haya qué cruzar en el próximo borde.
+    expect(branch).toContain('triggerPrefetch(get(), { allowBackground: true })')
+  })
+
+  it('forceIOSSingleAudioElement fuerza activeEngine=A INCONDICIONALMENTE (invariante)', async () => {
+    // REGRESIÓN QUE SE REVIRTIÓ: se intentó condicionar `activeEngine = 'A'` a que la migración
+    // fuera segura (respetar B si sonaba, para evitar un micro-tropezón). Pero eso ROMPIÓ una
+    // invariante de la que depende TODO el flujo de reproducción: tras `forceIOSSingleAudioElement`
+    // el activo SIEMPRE es A y el pasivo queda limpio. Al dejarlo en B con el pasivo sucio, el
+    // siguiente cruce no encontraba el estado que espera → "el crossfade no entra y se repite la
+    // misma canción" (reportado en device, con crossfade + Bluetooth).
+    //
+    // El micro-tropezón es un mal MENOR frente a romper la cola. Se mantiene el comportamiento
+    // committeado —forzar A siempre— y este test impide volver a condicionarlo.
+    const src = await readStoreSource()
+    // La consolidación NO devuelve booleano ni condiciona el activeEngine.
+    expect(src).toContain('migrateIOSActiveEngineToA()\n  activeEngine = \'A\'\n  clearPassiveIOSAudio()')
+    expect(src).not.toContain('const consolidatedToA')
   })
 })
 
@@ -755,6 +938,21 @@ describe('shouldWatchdogRecoverStall — el watchdog no puede quedarse mirando',
     // background en vez de a todo iOS.
     const { shouldWatchdogRecoverStall } = await import('./playerStore')
     expect(shouldWatchdogRecoverStall({ ...stallReal, isHidden: true })).toBe(false)
+  })
+
+  it('EN BACKGROUND recupera SOLO si el elemento está vacío (readyState:0) y clavado hace mucho', async () => {
+    // EL CRASH POR ATASCO: en device, el activo arrancó una pista nueva (crossfade), el stream
+    // no entregó nada y quedó en readyState:0 ~20 min en background → iOS mató la app
+    // (`crash:detected`). Recargar un elemento VACÍO en background es seguro (no hay stream que
+    // cortar), así que se permite — pero solo con racha larga (30 ticks) para no interferir.
+    const { shouldWatchdogRecoverStall } = await import('./playerStore')
+    const bg = { ...stallReal, isHidden: true, readyState: 0 }
+    // Racha larga + vacío → sí recupera.
+    expect(shouldWatchdogRecoverStall({ ...bg, stalledTicks: 30 })).toBe(true)
+    // Vacío pero racha corta → todavía no (evita interferir con un rebuffer normal).
+    expect(shouldWatchdogRecoverStall({ ...bg, stalledTicks: 10 })).toBe(false)
+    // Racha larga pero con datos (readyState:1) → NO se toca: ahí sí se rompería la sesión iOS.
+    expect(shouldWatchdogRecoverStall({ ...bg, stalledTicks: 30, readyState: 1 })).toBe(false)
   })
 
   it('NO recupera un elemento pausado — no es un stall', async () => {
@@ -1349,5 +1547,90 @@ describe('playerStore — consolidación de iOS', () => {
       delete (audioB as unknown as Record<string, unknown>).paused
       delete (audioB as unknown as Record<string, unknown>).currentTime
     }
+  })
+})
+
+describe('applyCrossOriginForSource — la pista DJ firmada debe sonar por el grafo', () => {
+  // EL SILENCIO DE LA 5ª PISTA (pista DJ). Con el grafo de WebAudio montado, ambos elementos
+  // quedan capturados por `createMediaElementSource` de por vida. Una fuente cross-origin SIN
+  // `crossOrigin="anonymous"` la SILENCIA el navegador por seguridad: el contador avanza, cero
+  // sonido. La pista DJ se excluía de `crossOrigin` "porque va por cookie", pero cuando llega
+  // al elemento SIEMPRE ha pasado por `withStreamAuth` → URL firmada con token acotado en la
+  // query, que no necesita cookie. Por eso la URL DJ firmada SÍ debe llevar `crossOrigin`.
+
+  const makeAudio = () => document.createElement('audio')
+
+  it('una URL DJ (dj-sold) firmada recibe crossOrigin="anonymous"', async () => {
+    const { applyCrossOriginForSource } = await import('./playerStore')
+    const audio = makeAudio()
+    // Forma real que llega al elemento tras `withStreamAuth`: /stream/dj-sold + token en query.
+    applyCrossOriginForSource(audio, 'https://api.xtmusic.win/bk/library/stream/dj-sold?token=abc123')
+    // Verificación por mutación: reintroducir la exclusión de dj-sold deja esto en null y
+    // revive el silencio de la pista DJ.
+    expect(audio.crossOrigin).toBe('anonymous')
+  })
+
+  it('un stream normal de la API recibe crossOrigin="anonymous"', async () => {
+    const { applyCrossOriginForSource } = await import('./playerStore')
+    const audio = makeAudio()
+    applyCrossOriginForSource(audio, 'https://api.xtmusic.win/bk/stream?v=xyz')
+    expect(audio.crossOrigin).toBe('anonymous')
+  })
+
+  it('un blob local NO recibe crossOrigin (es same-origin)', async () => {
+    const { applyCrossOriginForSource } = await import('./playerStore')
+    const audio = makeAudio()
+    applyCrossOriginForSource(audio, 'blob:https://xtmusic.win/abc-123')
+    expect(audio.crossOrigin).toBeNull()
+  })
+
+  it('el render protegido del mixer sigue SIN crossOrigin', async () => {
+    const { applyCrossOriginForSource } = await import('./playerStore')
+    const audio = makeAudio()
+    applyCrossOriginForSource(audio, 'https://api.xtmusic.win/bk/api/mixer/xyz/rendered-stream')
+    expect(audio.crossOrigin).toBeNull()
+  })
+})
+
+// @vitest-environment jsdom
+describe('rebuildAudioPipeline — NO destructivo (recuperación por resume, no recreación)', () => {
+  // POR QUÉ CAMBIÓ: la versión anterior CERRABA el AudioContext y recreaba los elementos. Eso
+  // causaba en device (coche/Bluetooth, sampleRate 44100, al volver de una nota de voz de
+  // WhatsApp): (1) crash `null is not an object (evaluating 'state')` porque el watchdog leía
+  // `audioCtx.state` tras dejarlo en null, y (2) mudez permanente —`createMediaElementSource`
+  // captura el elemento de por vida y cerrar su contexto lo silencia hasta recargar—. Los logs
+  // prueban que `resume()` recupera el `interrupted` (route-recover→resumed→peak:255), así que
+  // la función se neutralizó: ya no cierra el contexto ni reemplaza elementos.
+  beforeEach(() => {
+    for (const method of ['play', 'load', 'pause'] as const) {
+      Object.defineProperty(HTMLMediaElement.prototype, method, {
+        configurable: true,
+        writable: true,
+        value: method === 'play' ? vi.fn(() => Promise.resolve()) : vi.fn(),
+      })
+    }
+  })
+
+  it('NO reemplaza los elementos (mismos audioA/audioB tras llamar)', async () => {
+    // Reemplazarlos era justo lo que dejaba el contexto viejo cerrado y crasheaba. Los
+    // elementos deben ser los MISMOS: la recuperación es por `resume()`, no por recreación.
+    const mod = await import('./playerStore')
+
+    const beforeA = mod.audioA
+    const beforeB = mod.audioB
+
+    await mod.rebuildAudioPipeline('test')
+
+    expect(mod.audioA).toBe(beforeA)
+    expect(mod.audioB).toBe(beforeB)
+    // Y no se saca nada del DOM.
+    expect(document.body.contains(beforeA)).toBe(true)
+  })
+
+  it('no lanza aunque el contexto sea null (el crash Me.state que arreglamos)', async () => {
+    // El crash original: leer `audioCtx.state` tras dejarlo en null. La versión no destructiva
+    // no toca el contexto, así que llamarla debe ser inofensiva pase lo que pase.
+    const mod = await import('./playerStore')
+    await expect(mod.rebuildAudioPipeline('test')).resolves.toBeUndefined()
   })
 })

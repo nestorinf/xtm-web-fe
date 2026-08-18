@@ -15,7 +15,8 @@ const Icon = ({ name, className = '' }: { name: string; className?: string }) =>
 )
 const SEARCH_PAGE_SIZE = 10
 const LOAD_MORE_TARGET = 10
-const DEFAULT_BPM = 120
+// 0 = sin definir: una canción sin BPM medido muestra 0, no un 120 inventado.
+const DEFAULT_BPM = 0
 const SEARCH_VARIANTS = ['', 'remix', 'live', 'lyrics', 'mix', 'cover', 'official audio', 'extended']
 
 const getTrackKey = (track: Track) => track.trackId || track.id || track.url
@@ -82,6 +83,7 @@ export default function Search() {
   const SWIPE_DRAG_RESISTANCE = 0.62
 
   const play = usePlayerStore(s => s.play)
+  const setHideTrackNav = usePlayerStore(s => s.setHideTrackNav)
   const currentTrack = usePlayerStore(s => s.currentTrack)
   const isPlaying = usePlayerStore(s => s.isPlaying)
   const isExpanded = usePlayerStore(s => s.isExpanded)
@@ -315,6 +317,10 @@ export default function Search() {
     // Search plays a single track on purpose: avoid auto-advancing through
     // arbitrary results and triggering extra stream/bucket activity.
     play({ ...song }, [{ ...song }])
+    // Explorar / XB Music no tienen cola navegable (cola de 1): se ocultan los botones de
+    // anterior/siguiente del reproductor maximizado. `play()` ya reseteó el flag a false, así
+    // que basta con activarlo aquí para esta reproducción.
+    setHideTrackNav(true)
   }
 
   const handleToggleLike = async (song: Track) => {

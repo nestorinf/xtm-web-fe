@@ -3,6 +3,19 @@ import ReactDOM from 'react-dom/client'
 import { BrowserRouter } from 'react-router-dom'
 import App from './App'
 import AppErrorBoundary from './components/AppErrorBoundary'
+// Fuentes e iconos AUTO-HOSPEDADOS (no CDN de Google): Vite los empaqueta como .woff2 locales
+// y el service worker los precachea (globPatterns incluye woff2). Así funcionan OFFLINE — antes
+// venían de fonts.googleapis.com y sin red los iconos se rompían (se veía "play_arrow" en vez
+// del símbolo). Los pesos de Inter son los mismos que pedía el <link> del index.html.
+// Solo el subconjunto `latin`: cubre el español (ñ y tildes viven en Latin-1 básico). Evita
+// empaquetar cyrillic/greek/vietnamese, que inflaban el precache offline sin usarse.
+import '@fontsource/inter/latin-400.css'
+import '@fontsource/inter/latin-500.css'
+import '@fontsource/inter/latin-600.css'
+import '@fontsource/inter/latin-700.css'
+import '@fontsource/inter/latin-800.css'
+import '@fontsource/inter/latin-900.css'
+import '@fontsource/material-icons/latin-400.css'
 import './index.css'
 import { installAuthFetchInterceptor } from './authFetchInterceptor'
 import { setupPwa } from './pwa'

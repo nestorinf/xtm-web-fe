@@ -147,6 +147,16 @@ class NotificationSocketClient {
       }
     })
 
+    // Aviso al panel de usuarios conectados de que alguien entró o salió. Sólo lo
+    // reciben los sockets con permiso (el servidor los mete en su propia sala), y no
+    // trae datos del usuario: es un disparador para que el panel recargue en el acto
+    // en vez de esperar a su siguiente sondeo.
+    this.socket.on('admin.sessions.changed', (payload: unknown) => {
+      if (typeof window === 'undefined') return
+      const detail = payload && typeof payload === 'object' ? payload as Record<string, unknown> : {}
+      window.dispatchEvent(new CustomEvent('xtm:admin-sessions-changed', { detail }))
+    })
+
     this.socket.on('auth.session.revoked', (payload: unknown) => {
       if (typeof window === 'undefined') return
       const detail = payload && typeof payload === 'object' ? payload as Record<string, unknown> : {}

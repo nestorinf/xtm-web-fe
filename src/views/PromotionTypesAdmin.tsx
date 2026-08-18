@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { confirmDialog } from '../components/ConfirmModal'
 import { useNavigate } from 'react-router-dom'
 import { useLibraryStore, type PromotionTypeItem } from '../stores/libraryStore'
 import { useAuthStore } from '../stores/authStore'
@@ -73,7 +74,7 @@ export default function PromotionTypesAdmin() {
 
   const handleDelete = async () => {
     if (!editing) return
-    if (!window.confirm('¿Eliminar este tipo de promoción? Dejará de estar disponible.')) return
+    if (!(await confirmDialog({ message: '¿Eliminar este tipo de promoción? Dejará de estar disponible.', danger: true }))) return
     setSubmitting(true)
     try {
       await updatePromotionType(editing.id, { active: false })

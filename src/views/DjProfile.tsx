@@ -10,6 +10,7 @@ import PromotionEditorSheet, { type PromotionEditorErrors } from '../components/
 import PurchasePromotionSheet from '../components/PurchasePromotionSheet'
 import PromotionDetailSheet from '../components/PromotionDetailSheet'
 import type { PromotionEditorState } from '../utils/promotionHelpers'
+import { AVATAR_ACCEPT_ATTR, avatarValidationMessage, validateAvatarFile } from '../utils/imageFile'
 import { parsePromotionPrice, formatAmount, formatDateDisplay, promotionHasPurchasableCurrency, toLocalDateInputValue } from '../utils/promotionHelpers'
 import { SkeletonCardGrid } from '../components/Skeleton'
 import { getApiUrl } from '../config'
@@ -409,6 +410,11 @@ export default function DjProfile() {
 
   const handleAvatarPick = async (file: File | null) => {
     if (!file || !djUser?.id) return
+    const validationError = validateAvatarFile(file)
+    if (validationError) {
+      showToast(avatarValidationMessage(validationError))
+      return
+    }
     setAvatarUploading(true)
     try {
       const form = new FormData()
@@ -1072,7 +1078,7 @@ export default function DjProfile() {
             <input
               ref={avatarInputRef}
               type="file"
-              accept="image/*"
+              accept={AVATAR_ACCEPT_ATTR}
               className="hidden"
               onChange={(e) => void handleAvatarPick(e.target.files?.[0] || null)}
             />

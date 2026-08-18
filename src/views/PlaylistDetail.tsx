@@ -1,4 +1,5 @@
 import { useParams, useNavigate } from 'react-router-dom'
+import { confirmDialog } from '../components/ConfirmModal'
 import { useEffect, useState } from 'react'
 import { useLibraryStore } from '../stores/libraryStore'
 import { useAuthStore } from '../stores/authStore'
@@ -13,7 +14,8 @@ import BpmEditorSheet from '../components/BpmEditorSheet'
 const Icon = ({ name, className = '' }: { name: string; className?: string }) => (
   <span className={`material-icons ${className}`}>{name}</span>
 )
-const DEFAULT_BPM = 120
+// 0 = sin definir: una canción sin BPM medido muestra 0, no un 120 inventado.
+const DEFAULT_BPM = 0
 const CROSSFADE_OPTIONS = [0, 3, 5, 8, 10, 15, 20, 30]
 
 const parseDurationToSec = (raw?: string) => {
@@ -95,11 +97,10 @@ export default function PlaylistDetail() {
     )
   }
 
-  const handleDelete = () => {
-    if (confirm('¿Seguro que deseas eliminar esta playlist?')) {
-      deletePlaylist(playlist.id)
-      navigate('/library')
-    }
+  const handleDelete = async () => {
+    if (!(await confirmDialog({ message: '¿Seguro que deseas eliminar esta playlist?', danger: true }))) return
+    deletePlaylist(playlist.id)
+    navigate('/library')
   }
 
   const addToMix = () => {

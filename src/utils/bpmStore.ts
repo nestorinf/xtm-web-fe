@@ -68,7 +68,13 @@ export const setStoredTrackBpm = (track: Partial<Track> | null | undefined, bpm:
   return normalized
 }
 
-export const getEffectiveTrackBpm = (track?: Partial<Track> | null, fallback = 120): number => {
+export const getEffectiveTrackBpm = (track?: Partial<Track> | null, fallback = 0): number => {
+  // El fallback es 0 = "sin definir". Antes era 120, que se mostraba como si fuera un BPM
+  // real y no había forma de distinguir una canción medida a 120 de una sin medir.
+  //
+  // 0 nunca se guarda: `isValidBpm` exige > 0, así que `normalizeTrackBpm(0)` da null y ni
+  // `setStoredTrackBpm` ni el editor lo aceptan. Solo existe como valor mostrado.
+  //
   // localStorage wins: covers user edits and auto-detected values.
   // track.bpm from the API is checked last because backends often send 120 as a
   // placeholder for "unknown" — it would hide a correctly detected BPM otherwise.

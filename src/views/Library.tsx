@@ -14,6 +14,8 @@ import { getEffectiveTrackBpm, setStoredTrackBpm } from '../utils/bpmStore'
 import { formatTrackMeta } from '../utils/trackMeta'
 import { randomInt } from '../utils/secureRandom'
 import { onActivateKey } from '../utils/a11y'
+import { isMp3File } from '../utils/audioFile'
+import { confirmDialog } from '../components/ConfirmModal'
 import BpmEditorSheet from '../components/BpmEditorSheet'
 import { SkeletonCircle, SkeletonTrackList, SkeletonCardGrid } from '../components/Skeleton'
 import { DndContext, MouseSensor, TouchSensor, closestCenter, useSensor, useSensors } from '@dnd-kit/core'
@@ -25,7 +27,8 @@ const Icon = ({ name, className = '' }: { name: string; className?: string }) =>
   <span className={`material-icons ${className}`}>{name}</span>
 )
 const MIX_KEYS = ['1A', '2A', '3A', '4A', '5A', '6A', '7A', '8A', '1B', '2B', '3B', '4B']
-const DEFAULT_BPM = 120
+// 0 = sin definir: una canción sin BPM medido muestra 0, no un 120 inventado.
+const DEFAULT_BPM = 0
 const MIN_CLIP_SEC = 5
 const MIX_FOLDER_ORDER_STORAGE_KEY = 'xtreme_library_mix_folder_order_v1'
 const SAVED_MIXES_CACHE_KEY = 'xtreme_saved_mixes_cache_v1'
@@ -2660,11 +2663,8 @@ export default function Library() {
       return
     }
     if (!uploadName.trim()) return showToast('Agrega nombre a la playlist')
-    const invalid = uploadFiles.find((f) => {
-      const n = f.name.toLowerCase()
-      return !n.endsWith('.mp3') && !n.endsWith('.mp4')
-    })
-    if (invalid) return showToast(`Archivo no valido: ${invalid.name}`)
+    const invalid = uploadFiles.find((f) => !isMp3File(f))
+    if (invalid) return showToast('Solo se permiten archivos MP3')
     createUploadDraft(uploadName.trim(), uploadFiles)
     setUploadName('')
     setUploadFiles([])
@@ -2680,11 +2680,8 @@ export default function Library() {
   const onDraftAppendFilesSelected = (files: FileList | null) => {
     if (!draftAppendTargetId || !files?.length) return
     const selected = Array.from(files)
-    const invalid = selected.find((f) => {
-      const n = f.name.toLowerCase()
-      return !n.endsWith('.mp3') && !n.endsWith('.mp4')
-    })
-    if (invalid) return showToast(`Archivo no valido: ${invalid.name}`)
+    const invalid = selected.find((f) => !isMp3File(f))
+    if (invalid) return showToast('Solo se permiten archivos MP3')
     appendFilesToUploadDraft(draftAppendTargetId, selected)
     setDraftAppendTargetId(null)
     if (draftAppendInputRef.current) draftAppendInputRef.current.value = ''
@@ -2878,7 +2875,7 @@ export default function Library() {
   }
 
   const handleDeleteUploadedPlaylist = async (playlistId: string) => {
-    if (!window.confirm('¿Eliminar playlist subida completa?')) return
+    if (!(await confirmDialog({ message: '¿Eliminar playlist subida completa?', danger: true }))) return
     try {
       await deleteUploadedPlaylist(playlistId)
       showToast('Playlist subida eliminada')
@@ -2982,13 +2979,9 @@ export default function Library() {
   const onAppendFilesSelected = async (files: FileList | null) => {
     if (!appendTarget || !files?.length) return
     const selected = Array.from(files)
-    const isDjAlbum = appendTarget.type === 'dj_sold'
-    const invalid = selected.find((f) => {
-      const n = f.name.toLowerCase()
-      // DJ album tracks are mp3 only; uploaded playlists allow mp3/mp4.
-      return isDjAlbum ? !n.endsWith('.mp3') : (!n.endsWith('.mp3') && !n.endsWith('.mp4'))
-    })
-    if (invalid) return showToast(`Archivo no válido: ${invalid.name}`)
+    // Solo MP3 en todos los flujos de subida (álbumes DJ y playlists subidas).
+    const invalid = selected.find((f) => !isMp3File(f))
+    if (invalid) return showToast('Solo se permiten archivos MP3')
 
     try {
       setAppendProgress(0)
@@ -3901,7 +3894,7 @@ export default function Library() {
         <input
           ref={appendInputRef}
           type="file"
-          accept=".mp3,.mp4,audio/mpeg,audio/mp4,video/mp4"
+          accept=".mp3,audio/mpeg"
           multiple
           className="hidden"
           onChange={(e) => void onAppendFilesSelected(e.target.files)}
@@ -3909,7 +3902,7 @@ export default function Library() {
         <input
           ref={draftAppendInputRef}
           type="file"
-          accept=".mp3,.mp4,audio/mpeg,audio/mp4,video/mp4"
+          accept=".mp3,audio/mpeg"
           multiple
           className="hidden"
           onChange={(e) => onDraftAppendFilesSelected(e.target.files)}
@@ -3923,8 +3916,7 @@ export default function Library() {
             const file = e.target.files?.[0]
             e.target.value = ''
             if (!file || !activeCollection.sourceId) return
-            const isMp3 = file.type === 'audio/mpeg' || /\.mp3$/i.test(file.name)
-            if (!isMp3) {
+            if (!isMp3File(file)) {
               showToast('Solo se permiten archivos MP3')
               return
             }
@@ -5404,7 +5396,7 @@ export default function Library() {
               <>
                 <input
                   type="file"
-                  accept=".mp3,.mp4,audio/mpeg,audio/mp4,video/mp4"
+                  accept=".mp3,audio/mpeg"
                   multiple
                   onChange={(e) =>
                     setUploadFiles((prev) => {
@@ -5677,7 +5669,7 @@ export default function Library() {
       <input
         ref={appendInputRef}
         type="file"
-        accept=".mp3,.mp4,audio/mpeg,audio/mp4,video/mp4"
+        accept=".mp3,audio/mpeg"
         multiple
         className="hidden"
         onChange={(e) => void onAppendFilesSelected(e.target.files)}

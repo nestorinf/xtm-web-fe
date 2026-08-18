@@ -94,6 +94,7 @@ const PERMISSION_CATEGORY: Record<string, string> = {
   gen_users_list: 'Administración',
   gen_users_create: 'Administración',
   gen_users_edit: 'Administración',
+  gen_users_sessions: 'Administración',
   gen_permissions_admin: 'Administración',
   gen_app_versions_view: 'Administración',
   gen_app_versions_publish: 'Administración',

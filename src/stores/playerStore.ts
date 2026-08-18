@@ -287,10 +287,6 @@ const isProtectedMixerRenderSource = (src?: string | null) =>
   !!src && (
     src.includes('/api/mixer/') && (src.includes('/rendered-stream') || src.includes('/preview/'))
   )
-/** Fuentes que el backend autentica por COOKIE. `crossOrigin="anonymous"` no envía cookies,
- *  así que ponerlo aquí haría que la pista no cargara (ver `applyCrossOriginForSource`). */
-const isCookieAuthenticatedSource = (src?: string | null) =>
-  !!src && src.includes('/stream/dj-sold')
 // En iOS `element.volume` es de SOLO LECTURA: se asigna sin error pero no tiene efecto (el
 // volumen lo manda el botón físico). Fuera de iOS sí funciona, y es la vía de respaldo
 // cuando no hay grafo de WebAudio.
@@ -488,9 +484,10 @@ const assignAudioSource = async (engine: 'A' | 'B', track: Track) => {
     throw new Error('LOCAL_TRACK_BLOB_MISSING')
   }
 
-  // `withStreamAuth` solo actúa sobre las URLs de dj-sold, donde pide un token acotado.
-  // Un object URL de IndexedDB no lleva token: ya está resuelto y no vuelve a la red, así
-  // que el `||` evita la llamada cuando la pista sale de la caché local.
+  // `withStreamAuth` solo actúa sobre las URLs que exigen credencial —dj-sold y pistas
+  // subidas—, donde pide un token acotado a esa pista. Un object URL de IndexedDB no lleva
+  // token: ya está resuelto y no vuelve a la red, así que el `||` evita la llamada cuando
+  // la pista sale de la caché local.
   const finalSrc = cachedObjectUrl || (await withStreamAuth(streamUrl))
   // ANTES del `src`: la política CORS se evalúa al cargar el recurso, así que cambiarla
   // después no tendría efecto sobre esta pista.
@@ -783,12 +780,40 @@ const setMediaSessionPlaybackState = (isPlaying: boolean) => {
 // other apps steal the Now Playing slot and the session is released a few seconds
 // after pausing, so playback cannot be resumed from the locked screen. Setting
 // "playback" mirrors a native music app and keeps the session alive across pause.
-const ensurePlaybackAudioSession = () => {
+const ensurePlaybackAudioSession = (context?: string) => {
   if (typeof navigator === 'undefined') return
   const audioSession = (navigator as Navigator & { audioSession?: { type?: string } }).audioSession
-  if (!audioSession) return
+  if (!audioSession) {
+    // DIAGNÓSTICO: si esta API no existe en el iOS del device, TODO el mecanismo de categoría
+    // es un no-op y el silencio tras Instagram/WhatsApp tiene otra causa. Se loguea una vez
+    // por contexto de foreground para saberlo del próximo log, sin ensuciar cada tick.
+    if (context && context !== 'watchdog') {
+      plog('audiosession:unavailable', { context })
+    }
+    return
+  }
   try {
-    if (audioSession.type !== 'playback') audioSession.type = 'playback'
+    // LA CATEGORÍA DE SESIÓN DE iOS — la causa sospechada del silencio tras una NOTA DE VOZ
+    // de WhatsApp. `audioSession.type` es la categoría del sistema. Nosotros la ponemos en
+    // `playback` (= "soy música"). Instagram y YouTube también usan `playback`, así que al
+    // salir la sesión vuelve limpia y el audio regresa. Pero grabar/reproducir una nota de
+    // voz activa `play-and-record`/`ambient`, una categoría que NO enruta por el altavoz de
+    // música: aunque el AudioContext quede `running` y el grafo bien conectado, no se oye
+    // nada. Reafirmar `playback` al volver debería devolver el enrutado.
+    //
+    // Se registra el valor PREVIO para confirmarlo en el próximo log del device: si tras una
+    // nota de voz aparece aquí `record`/`ambient`, la hipótesis queda probada.
+    const previous = audioSession.type
+    // DIAGNÓSTICO: en la vuelta a foreground se registra la categoría SIEMPRE (aunque ya sea
+    // `playback`), para saber con qué la dejó la otra app. Solo en `visibility-return` para no
+    // saturar con los ticks del watchdog.
+    if (context === 'visibility-return') {
+      plog('audiosession:observed', { context, type: String(previous ?? 'unknown') })
+    }
+    if (previous !== 'playback') {
+      if (context) plog('audiosession:reassert-playback', { context, previous: String(previous ?? 'unknown') })
+      audioSession.type = 'playback'
+    }
   } catch {}
 }
 
@@ -882,6 +907,17 @@ const setNowPlayingMetadata = (track: Track | null) => {
     safeSetHandler('pause', () => {
       const active = getActive()
       const now = Date.now()
+      // DIAGNÓSTICO: ¿este `pause` llegó justo tras un cruce? Si sí, el sospechoso es el
+      // dispositivo Bluetooth mandando un AVRCP pause al ver la transición de pista. `msSince`
+      // pequeño (<1500) con `isPlaying:true` es la firma del corte reportado.
+      const msSinceCrossfade = lastCrossfadeFinalizedAtMs ? now - lastCrossfadeFinalizedAtMs : -1
+      plog('mediasession:pause', {
+        msSinceCrossfade,
+        justAfterCrossfade: msSinceCrossfade >= 0 && msSinceCrossfade < 1500,
+        wasPlaying: getStore().isPlaying,
+        activePaused: active.paused,
+        transitioning: isMixing || isCrossfadePending || crossfadeEngine.isTransitioning(),
+      })
       if (isIOSDevice() && now < iosMediaSessionActionLockUntilMs) return
       // iOS lockscreen can show a stale "pause" button while the music is actually
       // paused (the keep-alive element makes iOS believe the app is playing). A
@@ -945,6 +981,11 @@ interface PlayerState {
   progress: number
   duration: number
   isExpanded: boolean
+  // Oculta los botones de anterior/siguiente en el reproductor maximizado. Lo activan las
+  // reproducciones que NO tienen una cola navegable —hoy, Explorar y XB Music (vista Search),
+  // que reproducen una pista suelta con cola de 1—. Cualquier `play()` normal lo resetea a
+  // false, así que solo dura mientras suena esa pista.
+  hideTrackNav: boolean
   crossfadeSec: number
 
   setCrossfadeSec: (sec: number) => void
@@ -970,6 +1011,7 @@ interface PlayerState {
   setIsPlaying: (v: boolean) => void
   setBuffering: (v: boolean) => void
   setExpanded: (v: boolean) => void
+  setHideTrackNav: (v: boolean) => void
 }
 
 // ─── Dual-Audio DJ Engine ────────────────────────────────
@@ -988,9 +1030,18 @@ const resolvePlayerAudioElement = (id: string) => {
   return audio
 }
 
-export const audioA = resolvePlayerAudioElement('xtm-player-audio-a')
-export const audioB = resolvePlayerAudioElement('xtm-player-audio-b')
+// `let` y no `const`: estos elementos se REEMPLAZAN cuando otra app se lleva la sesión de
+// audio y el contexto queda mudo (ver `rebuildAudioPipeline`). Los import de otros módulos
+// son enlaces vivos de ES modules, así que ven el elemento nuevo sin hacer nada — siempre
+// que lo lean en el momento de usarlo y no lo guarden en una variable de módulo.
+export let audioA = resolvePlayerAudioElement('xtm-player-audio-a')
+export let audioB = resolvePlayerAudioElement('xtm-player-audio-b')
 
+/** Crea un elemento NUEVO para reemplazar a uno capturado por un contexto muerto.
+ *
+ *  Se le da un id distinto a propósito: `resolvePlayerAudioElement` reutiliza por id, y aquí
+ *  lo que hace falta es justo lo contrario — un elemento que NUNCA haya pasado por
+ *  `createMediaElementSource`. */
 // ─── iOS PWA pause keep-alive ────────────────────────────
 // When a standalone PWA pauses audio while the screen is locked, iOS suspends the
 // app and RELEASES its audio session within seconds. A later lockscreen play (or
@@ -1208,6 +1259,11 @@ let recoveryInFlight = false
 let playbackWatchdogTimer: ReturnType<typeof setInterval> | null = null
 let watchdogLastTime = -1
 let watchdogStalledTicks = 0
+// Contador aparte para el stall del ACTIVO VACÍO en background (readyState:0 clavado). Va
+// separado de `watchdogStalledTicks` porque ese solo cuenta en foreground (debajo del early
+// return de `document.hidden`), y este caso justo ocurre oculto.
+let watchdogBgEmptyTicks = 0
+let lastBgEmptyRecoverAtMs = 0
 // Timestamp of the last audio.src (re)assignment per engine — used by the watchdog to
 // give a live YouTube stream time to buffer on startup before treating it as stalled.
 // Without this, a slow ffmpeg/yt-dlp warmup gets misread as a stall, the watchdog calls
@@ -1244,6 +1300,11 @@ let iosBackgroundResumeKickPending = false
 let iosPauseRequestedAtMs = 0
 let iosResumeGuardUntilMs = 0
 let iosMediaSessionActionLockUntilMs = 0
+// DIAGNÓSTICO del corte tras crossfade con ciertos dispositivos Bluetooth: marca cuándo
+// terminó el último cruce (`finalizeSwitch`). Si un `pause` llega en los ~1500 ms siguientes,
+// el log lo delata como "pausa justo tras el cruce" — la firma de un dispositivo BT que manda
+// un comando AVRCP pause al ver la transición de pista.
+let lastCrossfadeFinalizedAtMs = 0
 let backgroundFadeInTrackKey: string | null = null
 let backgroundFadeInSec = 0
 
@@ -1257,28 +1318,35 @@ audioB.preload = 'auto'
  *   - El grafo de WebAudio EXIGE `crossOrigin` en fuentes cross-origin. Sin él, el navegador
  *     entrega silencio al `MediaElementSourceNode` por seguridad (el audio se oye por la ruta
  *     nativa, pero cualquier rampa cae en el vacío).
- *   - `anonymous` NO envía cookies, y las pistas de DJ (`/stream/dj-sold`) se autentican
- *     justamente por cookie. Ponerlo siempre las rompe — el comentario del repo ya lo
- *     advertía mientras el código lo hacía igual.
+ *   - `anonymous` NO envía cookies. Una fuente que DEPENDA de cookie de sesión dejaría de
+ *     cargar si se le pone.
  *
- * Se resuelve mirando la fuente concreta: una pista protegida por cookie nunca lleva
- * `crossOrigin` (y por tanto no se le puede aplicar fundido por grafo, que es el precio
- * correcto: sonar > fundir); el resto sí, para que el cruce funcione.
+ * EL SILENCIO DE LA PISTA DJ (5ª pista del log): las pistas DJ (`/stream/dj-sold`) se
+ * excluían de `crossOrigin` "porque van por cookie". Eso ya NO es cierto y era la causa del
+ * silencio. Cuando la URL DJ llega a este punto SIEMPRE ha pasado por `withStreamAuth`, que la
+ * convierte en una URL FIRMADA con un token acotado en la query — se autoriza sola, sin cookie
+ * (confirmado con backend). Con el grafo montado (cualquier sesión con crossfade) el elemento
+ * queda capturado por `createMediaElementSource`, y una fuente cross-origin SIN `crossOrigin`
+ * la silencia el navegador por seguridad: contador avanzando, cero sonido. La URL DJ firmada
+ * debe llevar `crossOrigin` igual que cualquier otro stream de la API.
+ *
+ * (Si `withStreamAuth` fallara y devolviera la URL DJ cruda sin firmar, esa pista daría 401 y
+ * no sonaría CON o SIN CORS — así que forzar `crossOrigin` no cambia ese caso ya roto. Por eso
+ * la antigua exclusión de dj-sold desaparece por completo.)
+ *
+ * QUÉ SIGUE SIN CORS: solo el render protegido del mixer, que es un caso real distinto.
  *
  * Debe fijarse ANTES de asignar `src`: cambiarlo después no reevalúa la política CORS de un
  * recurso ya cargado.
  */
-const applyCrossOriginForSource = (audio: HTMLAudioElement, src: string) => {
+export const applyCrossOriginForSource = (audio: HTMLAudioElement, src: string) => {
   if (!ENABLE_WEB_AUDIO_CROSSFADE) {
     if (audio.crossOrigin !== null) audio.removeAttribute('crossorigin')
     return
   }
   // Un blob local es same-origin por definición: no necesita CORS y pedirlo no aporta nada.
-  // Las fuentes autenticadas por COOKIE se excluyen: `anonymous` no las envía y la pista
-  // dejaría de cargar. Sonar sin fundido es correcto; no sonar, no.
   const needsCors =
     !src.startsWith('blob:') &&
-    !isCookieAuthenticatedSource(src) &&
     !isProtectedMixerRenderSource(src)
   const desired = needsCors ? 'anonymous' : null
   if (audio.crossOrigin === desired) return
@@ -1517,21 +1585,34 @@ const resumeAudioContextInner = async () => {
       plog('webaudio:resume-deferred', { reason: 'hidden-transient' })
       return
     }
-    // Visible y aun así no arranca: ahora sí es irrecuperable. Se abandona el grafo para
-    // que el volumen vuelva al elemento y la música se oiga, aunque sea sin fundido.
-    disableWebAudioGraph('resume-failed')
+    // VISIBLE Y FALLANDO TAMPOCO ES DEFINITIVO — SE REINTENTA, NO SE DESTRUYE.
+    //
+    // Este era el último camino que quedaba hacia el estado irreversible, y justo el que la
+    // recuperación por interrupción hace más probable: al volver de un vídeo o una nota de
+    // voz la app YA está visible, pero iOS puede tardar cientos de milisegundos en soltar la
+    // sesión de audio. Ese `resume()` falla una o dos veces y luego funciona solo.
+    //
+    // Con la lógica anterior ese fallo pasajero costaba el grafo para siempre: en iOS,
+    // silencio hasta cerrar y reabrir la PWA; en Android, crossfade degradado el resto de la
+    // sesión. Se cambia por reintento — el invariante del watchdog (`resolveAudibilityAction`)
+    // vuelve a llamar aquí cada segundo mientras el contexto no esté `running`, así que la
+    // insistencia ya está garantizada sin temporizadores nuevos.
+    plog('webaudio:resume-retry-pending', { state: String(audioCtx?.state ?? 'null') })
   }
 }
 
-// Tras una interrupción del sistema (llamada, Siri, alarma) iOS deja el
-// `MediaElementSourceNode` conectado pero SIN SEÑAL. Reanudar el contexto no lo arregla:
-// el nodo es irreparable una vez que pierde la ruta, y todo lo que salga por él es
-// silencio aunque el contador avance.
+// Tras una interrupción del sistema (llamada, Siri, alarma, u otra app reproduciendo) iOS
+// devuelve el `AudioContext` en `suspended`/`interrupted`. Eso NO es una avería del grafo:
+// es el estado normal de ceder la sesión de audio, y `resume()` lo devuelve a `running`.
 //
-// La única salida es abandonar el grafo: `disableWebAudioGraph` reconecta los sources
-// DIRECTO al destino y el audio vuelve a oírse. Se pierde el fundido por software (en iOS
-// `element.volume` es de solo lectura), pero se recupera el sonido — que es lo que importa
-// en mitad de una clase. El crossfade siguiente cae a corte seco, no a silencio.
+// CORREGIDO: durante un tiempo esto abandonaba el grafo (`disableWebAudioGraph`) partiendo de
+// que el `MediaElementSourceNode` quedaba irreparable. La premisa era falsa y el "remedio" sí
+// era irreversible — `createMediaElementSource` se crea UNA vez por elemento y de por vida:
+//   · iOS     → sin `element.volume` escribible, silencio hasta cerrar y reabrir la PWA.
+//   · Android → crossfade degradado a rampa de elemento el resto de la sesión.
+// Ese abandono era la causa del silencio reportado al volver de Instagram o de una nota de
+// voz. Hoy TODAS las rutas automáticas usan `recoverGraphRouting` (resume + reasentar
+// ganancias) y el watchdog insiste cada segundo hasta que el contexto vuelva a `running`.
 //
 // Se llama desde TODOS los caminos que devuelven audio tras una interrupción: el resume de
 // iOS y el cambio de pista. Antes vivía dentro de `playIOSActiveAudio` con la condición
@@ -1660,9 +1741,13 @@ const settleCrossfadeOnInterruption = (engine: 'A' | 'B') => {
  * EL BUG: abres Instagram / una nota de voz / un vídeo, la app pausa bien; al volver y darle
  * play, silencio total — solo se cura cerrando la app y reabriéndola. La causa es que iOS
  * devuelve el `AudioContext` en `running` pero con los `MediaElementSourceNode` desconectados
- * del hardware. La recuperación existente (`disableWebAudioGraph`, que reconecta directo al
- * destino) SÍ sabe curarlo, pero solo se disparaba con el contexto fuera de `running`, así
- * que en este caso nunca corría.
+ * del hardware.
+ *
+ * QUÉ HACE HOY ESTE DIAGNÓSTICO: alimenta el log y dispara `recoverGraphRouting` (resume del
+ * contexto vivo + ganancias reasentadas). Ya NO abandona el grafo: esa reparación era
+ * irreversible y el propio analizador no puede sostener la conclusión que la justificaba —
+ * mide ANTES del `destination`, así que un pico de 0 significa "no entra señal al grafo",
+ * nunca "la salida al hardware está rota".
  *
  * El diagnóstico necesita las tres cosas a la vez, y por eso no se puede deducir del estado
  * del contexto:
@@ -1718,10 +1803,10 @@ const SILENT_GRAPH_MIN_CONSECUTIVE_READS = 3
  *
  * Pura y exportada para poder testear la regla (ver playerStore.test.ts).
  *
- * Gobierna una reparación DESTRUCTIVA E IRREVERSIBLE (`disableWebAudioGraph` saca los gains
- * de la ruta de señal y no se pueden volver a meter: `createMediaElementSource` se crea una
- * sola vez por elemento). Por eso el criterio tiene que ser estrecho: el coste de un falso
- * positivo es la app muda hasta que el usuario la cierra y la reabre.
+ * Gobernó en su día una reparación DESTRUCTIVA E IRREVERSIBLE; hoy dispara la recuperación no
+ * destructiva (`recoverGraphRouting`). El criterio se mantiene estrecho de todos modos: un
+ * falso positivo ya no rompe nada, pero reasentar ganancias a destiempo puede pisar un fundido
+ * de background en curso.
  *
  * EL BUG que corrige: la versión anterior solo miraba "estuvo oculta mucho + el tiempo no
  * avanzó". Pero que `currentTime` no avance tiene dos causas distintas, y confundirlas es
@@ -1857,19 +1942,34 @@ export const shouldWatchdogRecoverStall = (input: {
   isPaused: boolean
   /** Dentro de la ventana de gracia del arranque y aún sin buffer reproducible. */
   withinStartupGrace: boolean
+  /** `readyState` del elemento activo. 0 = vacío, sin datos que perder. */
+  readyState?: number
 }): boolean => {
-  // Oculto no se toca: ahí sí se puede romper la sesión de audio de iOS.
-  if (input.isHidden) return false
   // Pausado no es un stall.
   if (input.isPaused) return false
   // Arranque lento de un stream (ffmpeg/yt-dlp transcodificando) no es un stall: forzar una
   // recarga cancelaría el GET en vuelo y reiniciaría la espera.
   if (input.withinStartupGrace) return false
+
+  if (input.isHidden) {
+    // OCULTO: normalmente no se toca —recargar un elemento que SUENA rompe la sesión de audio
+    // de iOS—. PERO hay un caso seguro y necesario: el elemento está COMPLETAMENTE VACÍO
+    // (`readyState:0`, sin buffer que perder) y clavado desde hace MUCHO. Ahí no hay stream en
+    // curso que cortar, y si no se reintenta la pista se queda muda hasta que iOS mate la app.
+    // Visto en device: A clavado en `currentTime:0`/`readyState:0` ~20 min en background →
+    // `crash:detected`. Se exige una racha larga para no interferir con un rebuffer normal.
+    return input.readyState === 0 && input.stalledTicks >= WATCHDOG_STALL_TICKS_BG_EMPTY
+  }
+
   return input.stalledTicks >= WATCHDOG_STALL_TICKS
 }
 
 /** Ticks de 1 s sin avance antes de tratarlo como stall. */
 const WATCHDOG_STALL_TICKS = 3
+/** En BACKGROUND, con el elemento vacío (readyState:0), se espera MUCHO más antes de tocarlo:
+ *  30 ticks (~30 s). Es la salvaguarda contra el atasco prolongado que iOS castiga matando la
+ *  app, sin interferir con los reintentos normales de rebuffer de los primeros segundos. */
+const WATCHDOG_STALL_TICKS_BG_EMPTY = 30
 
 /**
  * INVARIANTE DE AUDIBILIDAD: fuera de un cruce, el motor activo que reproduce DEBE ser
@@ -2015,6 +2115,28 @@ export const shouldRestartSameTrack = (input: {
  *  tras una asignación de `src`, que no siempre aterriza en 0 exacto. */
 const RESTART_POSITION_TOLERANCE_SEC = 0.25
 
+/**
+ * Tras un fundido de background que NO cargó la fuente entrante, ¿hay que avanzar la cola?
+ *
+ * Pura y exportada para poder testear la regla (ver playerStore.test.ts).
+ *
+ * EL BUG QUE RESUELVE — el corte del crossfade con Bluetooth en background: el pasivo llega
+ * vacío al borde (`readyState:0`), el fundido de respaldo intenta cargar la fuente dentro de
+ * la transición y —con BT + red apretada + pantalla bloqueada— tampoco carga. La transición
+ * termina con `completed:false`. Antes solo se devolvía el volumen al saliente y se hacía
+ * `return`, pero el saliente YA se acabó: sin avanzar, la reproducción quedaba MUERTA hasta
+ * que el usuario desbloqueaba el teléfono ("se detiene del todo, no avanza").
+ *
+ * Se avanza solo si seguimos en modo reproducción: si el usuario pausó mientras tanto, forzar
+ * un `next()` sería pelearle el control.
+ */
+export const shouldFallbackAdvanceAfterFailedBgFade = (input: {
+  /** La transición terminó sin cargar/entregar la fuente entrante. */
+  transitionFailed: boolean
+  /** El reproductor sigue en estado de reproducción (no lo pausó el usuario). */
+  isPlaying: boolean
+}): boolean => input.transitionFailed && input.isPlaying
+
 /** Por debajo de esta ganancia el silencio es esperable y no se diagnostica avería. */
 const SILENT_GRAPH_MIN_AUDIBLE_GAIN = 0.05
 /** Pico del analizador considerado "sin señal". No es 0 exacto: un stream real siempre deja
@@ -2054,11 +2176,11 @@ let consecutiveSilentReads = 0
  * Comprueba —ya con el audio en marcha— si el grafo quedó mudo tras una interrupción, y lo
  * repara si es así.
  *
- * La reparación es `disableWebAudioGraph`: reconecta los sources DIRECTO al destino,
- * saltándose los gains. Es IRREVERSIBLE y cuesta el control de volumen por software (el
- * crossfade degrada a corte seco), así que solo se ejecuta con evidencia medida — nunca por
- * sospecha. El precio de equivocarse en el otro sentido es peor: la app muda hasta que el
- * usuario la cierra y la reabre.
+ * La reparación es `recoverGraphRouting`: `resume()` del contexto vivo y ganancias
+ * reasentadas. Es idempotente y reversible, al contrario que el antiguo abandono del grafo
+ * —que costaba el control de volumen para siempre y, en iOS, dejaba la app muda hasta
+ * reabrirla—. Aun así se exige evidencia medida antes de actuar, para no pisar un fundido en
+ * curso.
  */
 const scheduleSilentGraphCheck = (context: string) => {
   if (!webAudioReady || graphReroutedDirect) return
@@ -2124,12 +2246,18 @@ const scheduleSilentGraphCheck = (context: string) => {
       consecutiveSilentReads = 0
 
       // Evidencia: reproduce, el tiempo avanza, la ganancia es audible y no sale señal.
+      //
+      // LO QUE ESTA MEDIDA *NO* PUEDE PROBAR. El `AnalyserNode` cuelga de los GainNode, o
+      // sea ANTES del `destination`: mide lo que ENTRA al grafo, nunca lo que sale al
+      // hardware. Un pico de 0 dice "no llega señal al grafo" (elemento sin decodificar,
+      // buffer vacío) — jamás "el grafo está roto". Y esos casos se curan solos en cuanto
+      // el elemento entrega datos.
+      //
+      // Antes esto llamaba a `disableWebAudioGraph`, una reparación IRREVERSIBLE, apoyada en
+      // una inferencia que la medición no sostiene. Se conserva el diagnóstico —vale oro en
+      // los logs del device— y se sustituye la acción por la recuperación no destructiva.
       plog('webaudio:silent-graph-detected', { context, peak })
-      disableWebAudioGraph('silent-graph-after-interruption')
-      // Tras el re-enrutado el volumen vuelve al elemento; se reasienta para que el activo
-      // quede audible y el ocioso callado.
-      setEngineVolume(activeEngine, 1)
-      setEngineVolume(activeEngine === 'A' ? 'B' : 'A', 0)
+      recoverGraphRouting(`silent-graph:${context}`)
     }, SILENT_GRAPH_CONFIRM_MS)
   }, SILENT_GRAPH_CHECK_DELAY_MS)
 }
@@ -2226,12 +2354,35 @@ const recoverFromInterruptionIfNeeded = (context: string) => {
     return
   }
 
-  plog('webaudio:abandon-after-interruption', {
+  // CONTEXTO NO-`running`: SE REANIMA, NO SE ABANDONA.
+  //
+  // `suspended` e `interrupted` (este último, no estándar, es de WebKit) NO son averías: son
+  // el estado NORMAL después de que otra app se lleve la sesión de audio — abrir Instagram,
+  // escuchar una nota de voz, ver un vídeo. `resume()` los devuelve a `running`.
+  //
+  // Abandonar el grafo aquí trataba ese estado recuperable como terminal, y la "cura" era
+  // peor que la enfermedad EN LAS DOS PLATAFORMAS:
+  //   · iOS    → `element.volume` es de solo lectura; tras `rerouted-direct` no queda NINGÚN
+  //              control de volumen. Si el gain estaba bajo, silencio permanente: la única
+  //              salida era cerrar la PWA en segundo plano y reabrirla (exactamente el
+  //              síntoma reportado, y la firma inconfundible de un source ya capturado).
+  //   · Android→ `element.volume` sí responde, así que no hay mudez, pero el crossfade de
+  //              potencia constante degrada a rampa de elemento PARA SIEMPRE. Una pérdida
+  //              silenciosa que nadie asocia con haber abierto otra app.
+  //
+  // `graphReroutedDirect` no se limpia nunca, así que el daño duraba toda la sesión y además
+  // desactivaba el invariante de audibilidad del watchdog (que exige `hasGraph`) — es decir,
+  // desarmaba justo la red que debía recuperar el sonido.
+  //
+  // El reintento es barato e idempotente: si iOS aún no devolvió la sesión, `resume()` se
+  // rechaza y se vuelve a intentar al siguiente tick del watchdog, que aplica el invariante
+  // hasta que el contexto vuelva a `running`.
+  plog('webaudio:resume-after-interruption', {
     context,
     sinceInterruptionMs: Date.now() - iosAudioInterruptedAtMs,
     ctxState,
   })
-  disableWebAudioGraph('interrupted-silent-output')
+  recoverGraphRouting(`interruption:${context}`)
   iosAudioInterruptedAtMs = 0
 }
 
@@ -2531,15 +2682,51 @@ const recoverGraphRouting = (reason: string) => {
  *  reenganchó el audio a otra salida (típico al conectar Bluetooth). */
 let lastKnownSampleRate: number | null = null
 
+// Lee el estado de red del navegador para correlacionar los fallos de streaming con la
+// conexión. `connection` es la Network Information API (Android/Chrome; en iOS/Safari no
+// existe, y entonces solo tenemos `onLine`). No detecta Bluetooth —ninguna API web lo hace—
+// pero sirve para saber si un `passive:rebuffer readyState:0` coincide con red caída/lenta.
+const readNetworkInfo = () => {
+  const nav = typeof navigator !== 'undefined' ? (navigator as any) : null
+  const conn = nav?.connection || nav?.mozConnection || nav?.webkitConnection || null
+  return {
+    onLine: nav?.onLine ?? null,
+    effectiveType: conn?.effectiveType ?? null,
+    downlink: conn?.downlink ?? null,
+  }
+}
+
 /** Comprueba si la salida cambió y, en tal caso, recupera la ruta SIN tirar el grafo. */
 const checkAudioOutputChanged = (reason: string) => {
   if (!audioCtx || !webAudioReady) return
   const rate = audioCtx.sampleRate
   if (lastKnownSampleRate === null) {
     lastKnownSampleRate = rate
+    // Primera observación: deja constancia de la salida inicial y su interpretación.
+    plog('audio:output-route', {
+      reason: `${reason}:initial`,
+      sampleRate: rate,
+      // Lo MÁXIMO que la web permite inferir sobre la salida: 48000 = altavoz interno del
+      // iPhone; distinto (típ. 44100) = salida externa, casi siempre Bluetooth o auriculares.
+      // NO es el modelo del dispositivo ni confirma que el audio salga por ahí (iOS no lo
+      // expone a la web), pero sí es un proxy fiable de "hay salida externa conectada".
+      likelyExternalOutput: rate !== 48000,
+      network: readNetworkInfo(),
+    })
     return
   }
   if (rate !== lastKnownSampleRate) {
+    // CAMBIO DE SALIDA — lo más cercano a "se conectó/desconectó un Bluetooth" que la PWA
+    // puede detectar. Un salto 48000→44100 = probablemente conectaste BT/auriculares;
+    // 44100→48000 = los quitaste. Se loguea con el estado de red para ver si un cambio de
+    // salida coincide con los fallos de streaming.
+    plog('audio:output-route', {
+      reason: `${reason}:changed`,
+      from: lastKnownSampleRate,
+      to: rate,
+      likelyExternalOutput: rate !== 48000,
+      network: readNetworkInfo(),
+    })
     lastKnownSampleRate = rate
     recoverGraphRouting(reason)
   }
@@ -2575,6 +2762,65 @@ const rebuildGraphAfterForeignAudio = (reason: string) => {
   recoverGraphRouting(reason)
 }
 
+
+/**
+ * RECONSTRUYE LA CADENA DE AUDIO ENTERA: elementos NUEVOS + AudioContext NUEVO.
+ *
+ * ── El problema que resuelve ──
+ * Cuando otra app se lleva la sesión, iOS deja el AudioContext en un estado del que
+ * `resume()` NO lo recupera de verdad: el estado pasa a `running`, el elemento avanza y el
+ * `AnalyserNode` mide señal plena — pero al altavoz no llega nada. En el log del device:
+ *
+ *   12:34:39 webaudio:route-recover {"state":"suspended"} → webaudio:resumed {"running"}
+ *   12:34:43 watchdog:stall-recover {"A", at:96.22}
+ *   12:35:24 el:pause {"A", currentTime:137.47}      ← avanzó 41 s en 41 s, SIN sonido
+ *   12:35:27 webaudio:silence-check {"silent":false,"peak":218}
+ *
+ * El analizador cuelga de los GainNode, o sea ANTES del `destination`: mide lo que entra al
+ * grafo, no lo que sale al hardware. Por eso ve señal mientras el usuario no oye nada, y por
+ * eso NINGUNA medición desde dentro puede detectarlo.
+ *
+ * ── Por qué no vale nada más ──
+ * `resume()` no basta (probado en device, arriba). Cerrar el contexto tampoco: los elementos
+ * capturados por `createMediaElementSource` quedan atados a él DE POR VIDA y se quedarían
+ * mudos hasta recargar la app (ver el OJO de `teardownAudioGraph`). Y no se puede mover un
+ * nodo a otro contexto ni recapturar un elemento ya capturado.
+ *
+ * Queda un solo camino: elementos que NUNCA hayan sido capturados, colgados de un contexto
+ * NUEVO. Los viejos se abandonan —seguirán atados al contexto muerto— y se quitan del DOM.
+ *
+ * ── Cuándo se dispara ──
+ * Solo al volver a primer plano habiendo visto `interrupted`. En operación normal no corre
+ * nunca, así que el riesgo queda acotado al caso en que hoy ya no se oye nada.
+ */
+/**
+ * DESACTIVADA — recuperación NO destructiva en su lugar (`recoverGraphRouting`).
+ *
+ * Esta función CERRABA el `AudioContext` (`audioCtx.close()` + `audioCtx = null`) y recreaba los
+ * elementos. Causaba DOS fallos graves, ambos vistos en device con el coche/Bluetooth
+ * (sampleRate 44100) al volver de una nota de voz de WhatsApp:
+ *
+ *   1. CRASH: tras `audioCtx = null`, el watchdog / `recoverGraphRouting` leían `audioCtx.state`
+ *      en paralelo → `null is not an object (evaluating 'state')`. La recuperación crasheaba y
+ *      quedaba en silencio.
+ *   2. MUDEZ PERMANENTE: `createMediaElementSource` captura el elemento de por vida; cerrar su
+ *      contexto lo deja mudo hasta recargar la app. Es exactamente el bug central que esta
+ *      sesión eliminó de todas las demás rutas.
+ *
+ * Los logs prueban que NO hace falta recrear nada: `route-recover {state:"interrupted"}` seguido
+ * de `webaudio:resumed` y `silence-check peak:255` — `resume()` recupera el `interrupted`, y el
+ * invariante del watchdog insiste hasta que arranca.
+ *
+ * Se conserva la firma como no-op (registra el motivo y delega en la recuperación no destructiva)
+ * para no romper llamadores externos; no vuelve a cerrar el contexto ni a recrear elementos.
+ */
+export const rebuildAudioPipeline = async (reason: string) => {
+  if (typeof document === 'undefined') return
+  plog('webaudio:pipeline-rebuild-skipped', { reason, note: 'non-destructive-recovery' })
+  recoverGraphRouting(`pipeline-rebuild:${reason}`)
+  await ensureAudioGraphResumed().catch(() => {})
+}
+
 // OJO: cerrar el AudioContext acá sería un error grave. `createMediaElementSource`
 // re-enruta el elemento hacia el grafo de forma PERMANENTE e irreversible: una vez
 // conectado, su salida ya no va a los altavoces sino al nodo. Si se cierra el contexto,
@@ -2593,9 +2839,25 @@ const teardownAudioGraph = () => {
   } catch {}
 }
 
-// Desactiva el grafo en caliente y devuelve el volumen al elemento. Se expone para poder
-// abandonarlo si en el device resulta que el AudioContext tumba la reproducción con la
-// pantalla bloqueada — sin recargar la app y sin desplegar otra versión.
+// PALANCA MANUAL DE DIAGNÓSTICO — NO CABLEAR A NINGUNA RUTA AUTOMÁTICA.
+//
+// Desactiva el grafo en caliente y devuelve el volumen al elemento. Existe para poder
+// abandonarlo desde la consola si en device resultara que el AudioContext tumba la
+// reproducción con la pantalla bloqueada, sin recargar la app ni desplegar otra versión.
+//
+// POR QUÉ NO TIENE LLAMADORES AUTOMÁTICOS. Es IRREVERSIBLE: `graphReroutedDirect` no se
+// limpia nunca y `createMediaElementSource` no se puede rehacer. Tuvo cuatro
+// (`interrupted-silent-output`, `silent-graph-after-interruption`,
+// `audio-frozen-in-background`, `resume-failed`) y las cuatro se disparaban ante estados
+// RECUPERABLES —un contexto `suspended` tras abrir otra app—, con este resultado:
+//   · iOS     → sin `element.volume` escribible, silencio permanente. Solo se curaba
+//               cerrando la PWA en segundo plano y reabriéndola.
+//   · Android → sin mudez, pero el crossfade de potencia constante degradaba a rampa de
+//               elemento durante el resto de la sesión, sin aviso.
+// Y de propina desarmaba el invariante de audibilidad del watchdog, que exige `hasGraph`.
+//
+// Hoy todas esas rutas usan `recoverGraphRouting`. Si aparece un caso nuevo que parezca
+// pedir esto, casi siempre la respuesta correcta es insistir con `resume()`.
 const disableWebAudioGraph = (reason: string) => {
   if (!webAudioReady) return
   plog('webaudio:disabled', { reason })
@@ -3070,8 +3332,12 @@ const prefetchAdjacentForIOS = (state: PlayerState) => {
 export const usePlayerStore = create<PlayerState>()((set, get) => {
   getStore = get
 
-  const recoverActivePlayback = async (reason: string) => {
-    if (typeof document !== 'undefined' && document.hidden) return
+  const recoverActivePlayback = async (reason: string, options?: { allowBackground?: boolean }) => {
+    // En background NO se toca el elemento... salvo el caso seguro explícito: está vacío
+    // (readyState:0) y clavado hace mucho, así que un `load()` no corta ningún stream en curso
+    // (no hay ninguno) y es la única forma de evitar que iOS mate la app. Ese caso llega con
+    // `allowBackground: true` desde el watchdog.
+    if (typeof document !== 'undefined' && document.hidden && !options?.allowBackground) return
     const state = get()
     const track = state.currentTrack
     if (!track || !state.isPlaying || recoveryInFlight) return
@@ -3372,6 +3638,13 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
     isCrossfadePending = true
     mixStateTouchedAtMs = Date.now()
 
+    // Si el fundido de background termina SIN cargar la fuente entrante (el pasivo llegó
+    // vacío y `assignAudioSource` tampoco pudo bufferear), la reproducción se quedaba muerta:
+    // el saliente ya terminó, el entrante nunca sonó y NADA avanzaba la cola. Se anota para
+    // avanzar en el `.finally`, cuando las banderas de mezcla ya están limpias (avanzar dentro
+    // del `.then` se bloquea a sí mismo: `advanceFromTrackEnd` sale si `isMixing`).
+    let needsFallbackAdvance = false
+
     mixStartPromise = crossfadeEngine
       .transitionTo({
         from: engine,
@@ -3395,9 +3668,14 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
       .then((result) => {
         if (sessionNonce !== mixSessionNonce) return
         if (!result.completed) {
-          // El cambio de fuente falló (red caída a mitad de clase). Se devuelve el
-          // volumen y se deja que el final de pista siga su curso normal.
+          // El cambio de fuente falló (red caída a mitad de clase; o el pasivo llegó vacío al
+          // borde y `assignAudioSource` tampoco pudo bufferear — el caso Bluetooth en
+          // background). Se devuelve el volumen al saliente. Pero "seguir su curso normal" NO
+          // basta: el saliente ya se terminó, así que sin avanzar la cola la reproducción
+          // queda MUERTA (síntoma reportado: "se detiene del todo, no avanza"). Se marca para
+          // avanzar a la siguiente en el `.finally`, ya con las banderas de mezcla limpias.
           ensureEngineAudible(engine)
+          needsFallbackAdvance = true
           return
         }
         reportCompletedPlay(state.currentTrack)
@@ -3425,13 +3703,29 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
       })
       .catch(() => {
         if (sessionNonce !== mixSessionNonce) return
+        // Excepción a mitad de la transición (p. ej. `assignAudioSource` con fuente imposible):
+        // mismo escenario que `!result.completed` — saliente terminado, entrante muerto. Se
+        // marca el avance de respaldo igual, para no dejar la reproducción parada.
         ensureEngineAudible(engine)
+        needsFallbackAdvance = true
       })
       .finally(() => {
         if (sessionNonce !== mixSessionNonce) return
         isMixing = false
         isCrossfadePending = false
         mixStartPromise = null
+        // Con las banderas ya limpias, avanzar a la siguiente si el fundido no cargó la
+        // fuente entrante. Sin esto la música se detiene del todo hasta que el usuario
+        // desbloquea el teléfono — el corte del crossfade con Bluetooth en background.
+        // `advanceFromTrackEnd` trae sus propias guardas (nonce iOS, en-vuelo), así que es
+        // seguro llamarlo aquí aunque un cambio de pista del usuario se haya cruzado.
+        if (shouldFallbackAdvanceAfterFailedBgFade({
+          transitionFailed: needsFallbackAdvance,
+          isPlaying: get().isPlaying,
+        })) {
+          plog('xfade:bg-fallback-next', { reason: 'incoming-source-failed' })
+          advanceFromTrackEnd('timeupdate')
+        }
       })
   }
 
@@ -3546,6 +3840,9 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
       ensureEngineAudible(activeEngine)
       isCrossfadePending = false
       isMixing = false
+      // Sello de diagnóstico: fin del cruce. Un `pause` en los ms siguientes es sospechoso de
+      // venir del dispositivo Bluetooth (ver `lastCrossfadeFinalizedAtMs`).
+      lastCrossfadeFinalizedAtMs = Date.now()
       set({
         activeEngine,
         queueIndex: resolvedIdx,
@@ -3814,6 +4111,21 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
     const state = get()
     if (!state.currentTrack) return
 
+    // DIAGNÓSTICO del corte tras crossfade: un `ended` del elemento ENTRANTE justo tras el
+    // cruce significaría que su stream se cortó (algunos dispositivos BT lo provocan). El
+    // `at`/`duration` dicen si terminó de verdad o se cortó a mitad.
+    {
+      const el = engine === 'A' ? audioA : audioB
+      const msSinceCrossfade = lastCrossfadeFinalizedAtMs ? Date.now() - lastCrossfadeFinalizedAtMs : -1
+      plog('el:ended', {
+        engine,
+        at: Number((el.currentTime || 0).toFixed(2)),
+        duration: Number.isFinite(el.duration) ? Number(el.duration.toFixed(2)) : null,
+        msSinceCrossfade,
+        justAfterCrossfade: msSinceCrossfade >= 0 && msSinceCrossfade < 1500,
+      })
+    }
+
     // El `ended` solo avanza la cola si este elemento sigue llevando la pista ACTUAL.
     //
     // Cuando un cruce acaba de cerrarse, `finalizeSwitch` ya movió `queueIndex` y
@@ -3925,210 +4237,293 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
     })
   })
 
-  audioA.addEventListener('timeupdate', handleTimeUpdate('A'))
-  audioB.addEventListener('timeupdate', handleTimeUpdate('B'))
+  // TODOS los listeners de los elementos viven aquí dentro para poder RE-REGISTRARLOS.
+  //
+  // Cuando otra app se lleva la sesión de audio, iOS deja el AudioContext inservible y los
+  // elementos capturados por `createMediaElementSource` no se pueden despegar de él. La única
+  // salida es crear elementos NUEVOS (ver `rebuildAudioPipeline`), y esos nacen sin ningún
+  // listener: sin esta función habría que duplicar los 30+ registros de abajo.
+  const bindEngineElements = () => {
+    audioA.addEventListener('timeupdate', handleTimeUpdate('A'))
+    audioB.addEventListener('timeupdate', handleTimeUpdate('B'))
   
-  audioA.addEventListener('loadedmetadata', handleLoadedMetadata('A'))
-  audioB.addEventListener('loadedmetadata', handleLoadedMetadata('B'))
+    audioA.addEventListener('loadedmetadata', handleLoadedMetadata('A'))
+    audioB.addEventListener('loadedmetadata', handleLoadedMetadata('B'))
 
-  audioA.addEventListener('ended', handleEnded('A'))
-  audioB.addEventListener('ended', handleEnded('B'))
-  audioA.addEventListener('waiting', handleBufferingStart('A'))
-  audioB.addEventListener('waiting', handleBufferingStart('B'))
-  audioA.addEventListener('stalled', handleBufferingStart('A'))
-  audioB.addEventListener('stalled', handleBufferingStart('B'))
-  audioA.addEventListener('loadstart', handleBufferingStart('A'))
-  audioB.addEventListener('loadstart', handleBufferingStart('B'))
-  audioA.addEventListener('playing', handleBufferingEnd('A'))
-  audioB.addEventListener('playing', handleBufferingEnd('B'))
-  // Corta el audio fantasma en el acto. iOS reanuda por su cuenta cualquier elemento con
-  // sesión de audio al desbloquear, y el pasivo precargado la tiene: se pone a sonar solo,
-  // encima de la pista real. Dos elementos sonando también confunden a iOS sobre cuál
-  // controla el lockscreen, y por eso los botones de play/pause dejan de responder.
-  const stopPhantomPlayback = (engine: 'A' | 'B') => {
-    if (activeEngine === engine) return false
-    // Durante un cruce el pasivo DEBE sonar: es la mitad entrante del solape.
-    if (isMixing || isCrossfadePending || crossfadeEngine.isTransitioning()) return false
-    const el = engine === 'A' ? audioA : audioB
-    plog('idle:stop-phantom', { engine, at: el.currentTime, source: 'playing-event' })
-    try {
-      el.pause()
-    } catch {}
-    setEngineVolume(engine, 0)
-    return true
-  }
-
-  audioA.addEventListener('playing', () => {
-    if (stopPhantomPlayback('A')) return
-    if (activeEngine !== 'A') return
-    if (!shouldStartBackgroundFadeInForTrack(get().currentTrack)) ensureEngineAudible('A')
-    set({ isPlaying: true, isBuffering: false })
-    setMediaSessionPlaybackState(true)
-    kickIOSBackgroundResumeIfNeeded(audioA)
-    maybeCheckSilentGraphOnPlay('playing-A')
-  })
-  audioB.addEventListener('playing', () => {
-    if (stopPhantomPlayback('B')) return
-    if (activeEngine !== 'B') return
-    if (!shouldStartBackgroundFadeInForTrack(get().currentTrack)) ensureEngineAudible('B')
-    set({ isPlaying: true, isBuffering: false })
-    setMediaSessionPlaybackState(true)
-    kickIOSBackgroundResumeIfNeeded(audioB)
-    maybeCheckSilentGraphOnPlay('playing-B')
-  })
-  audioA.addEventListener('canplay', handleBufferingEnd('A'))
-  audioB.addEventListener('canplay', handleBufferingEnd('B'))
-  audioA.addEventListener('pause', handleBufferingEnd('A'))
-  audioB.addEventListener('pause', handleBufferingEnd('B'))
-  // Un elemento que llega a su final emite `pause` justo antes de `ended`, y ese `pause`
-  // cumple todas las condiciones de "pausa que la app no pidió". Sin este filtro, el final
-  // NATURAL de cada pista se registraba como interrupción del sistema.
-  //
-  // Visto en device: `el:pause {currentTime:94.16}` → `ios:audio-interrupted` →
-  // `el:ended {currentTime:94.16}` 2 ms después. El mismo `currentTime` exacto en dos
-  // reproducciones distintas — una llamada real no se repite al milisegundo.
-  //
-  // El daño no era el log: `iosAudioInterruptedAtMs` dispara la maquinaria de recuperación
-  // (abandonar el grafo de WebAudio, asentar cruces) en cada cambio de pista.
-  const isPauseFromNaturalEnd = (audio: HTMLAudioElement) => {
-    if (audio.ended) return true
-    const duration = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : null
-    if (duration === null) return false
-    return audio.currentTime >= duration - 0.5
-  }
-
-  audioA.addEventListener('pause', () => {
-    if (activeEngine !== 'A') return
-    if (isIOSDevice()) {
-      iosPausedAtSec = Number.isFinite(audioA.currentTime) ? audioA.currentTime : null
-      const manualPauseRecently = Date.now() - iosPauseRequestedAtMs < 1600
-      if (!manualPauseRecently && typeof document !== 'undefined' && document.hidden) {
-        iosBackgroundResumeKickPending = true
-      }
-      // Pausa que la app NO pidió = interrupción del sistema (llamada, Siri, alarma).
-      // Se anota porque tras eso el grafo de WebAudio puede quedar mudo, y el resume
-      // necesita saber que hubo interrupción para poder abandonarlo.
-      if (!manualPauseRecently && get().isPlaying && !isPauseFromNaturalEnd(audioA)) {
-        iosAudioInterruptedAtMs = Date.now()
-        plog('ios:audio-interrupted', { engine: 'A', at: audioA.currentTime })
-        // Un `pause` que la app no pidió es también la señal de CAMBIO DE RUTA de audio:
-        // iOS pausa los elementos al conectar/desconectar Bluetooth o auriculares. Si la
-        // salida cambió, el contexto quedó atado al dispositivo viejo y hay que rehacerlo.
-        checkAudioOutputChanged('ios-audio-interrupted')
-      }
+    audioA.addEventListener('ended', handleEnded('A'))
+    audioB.addEventListener('ended', handleEnded('B'))
+    audioA.addEventListener('waiting', handleBufferingStart('A'))
+    audioB.addEventListener('waiting', handleBufferingStart('B'))
+    audioA.addEventListener('stalled', handleBufferingStart('A'))
+    audioB.addEventListener('stalled', handleBufferingStart('B'))
+    audioA.addEventListener('loadstart', handleBufferingStart('A'))
+    audioB.addEventListener('loadstart', handleBufferingStart('B'))
+    audioA.addEventListener('playing', handleBufferingEnd('A'))
+    audioB.addEventListener('playing', handleBufferingEnd('B'))
+    // Corta el audio fantasma en el acto. iOS reanuda por su cuenta cualquier elemento con
+    // sesión de audio al desbloquear, y el pasivo precargado la tiene: se pone a sonar solo,
+    // encima de la pista real. Dos elementos sonando también confunden a iOS sobre cuál
+    // controla el lockscreen, y por eso los botones de play/pause dejan de responder.
+    const stopPhantomPlayback = (engine: 'A' | 'B') => {
+      if (activeEngine === engine) return false
+      // Durante un cruce el pasivo DEBE sonar: es la mitad entrante del solape.
+      if (isMixing || isCrossfadePending || crossfadeEngine.isTransitioning()) return false
+      const el = engine === 'A' ? audioA : audioB
+      plog('idle:stop-phantom', { engine, at: el.currentTime, source: 'playing-event' })
+      try {
+        el.pause()
+      } catch {}
+      setEngineVolume(engine, 0)
+      return true
     }
-    set({ isPlaying: false, isBuffering: false })
-    setMediaSessionPlaybackState(false)
-  })
-  audioB.addEventListener('pause', () => {
-    if (activeEngine !== 'B') return
-    if (isIOSDevice()) {
-      iosPausedAtSec = Number.isFinite(audioB.currentTime) ? audioB.currentTime : null
-      const manualPauseRecently = Date.now() - iosPauseRequestedAtMs < 1600
-      if (!manualPauseRecently && typeof document !== 'undefined' && document.hidden) {
-        iosBackgroundResumeKickPending = true
-      }
-      // Pausa que la app NO pidió = interrupción del sistema (llamada, Siri, alarma).
-      // Se anota porque tras eso el grafo de WebAudio puede quedar mudo, y el resume
-      // necesita saber que hubo interrupción para poder abandonarlo.
-      if (!manualPauseRecently && get().isPlaying && !isPauseFromNaturalEnd(audioB)) {
-        iosAudioInterruptedAtMs = Date.now()
-        plog('ios:audio-interrupted', { engine: 'B', at: audioB.currentTime })
-        checkAudioOutputChanged('ios-audio-interrupted')
-      }
+
+    audioA.addEventListener('playing', () => {
+      if (stopPhantomPlayback('A')) return
+      if (activeEngine !== 'A') return
+      if (!shouldStartBackgroundFadeInForTrack(get().currentTrack)) ensureEngineAudible('A')
+      set({ isPlaying: true, isBuffering: false })
+      setMediaSessionPlaybackState(true)
+      kickIOSBackgroundResumeIfNeeded(audioA)
+      maybeCheckSilentGraphOnPlay('playing-A')
+    })
+    audioB.addEventListener('playing', () => {
+      if (stopPhantomPlayback('B')) return
+      if (activeEngine !== 'B') return
+      if (!shouldStartBackgroundFadeInForTrack(get().currentTrack)) ensureEngineAudible('B')
+      set({ isPlaying: true, isBuffering: false })
+      setMediaSessionPlaybackState(true)
+      kickIOSBackgroundResumeIfNeeded(audioB)
+      maybeCheckSilentGraphOnPlay('playing-B')
+    })
+    audioA.addEventListener('canplay', handleBufferingEnd('A'))
+    audioB.addEventListener('canplay', handleBufferingEnd('B'))
+    audioA.addEventListener('pause', handleBufferingEnd('A'))
+    audioB.addEventListener('pause', handleBufferingEnd('B'))
+    // Un elemento que llega a su final emite `pause` justo antes de `ended`, y ese `pause`
+    // cumple todas las condiciones de "pausa que la app no pidió". Sin este filtro, el final
+    // NATURAL de cada pista se registraba como interrupción del sistema.
+    //
+    // Visto en device: `el:pause {currentTime:94.16}` → `ios:audio-interrupted` →
+    // `el:ended {currentTime:94.16}` 2 ms después. El mismo `currentTime` exacto en dos
+    // reproducciones distintas — una llamada real no se repite al milisegundo.
+    //
+    // El daño no era el log: `iosAudioInterruptedAtMs` dispara la maquinaria de recuperación
+    // (abandonar el grafo de WebAudio, asentar cruces) en cada cambio de pista.
+    const isPauseFromNaturalEnd = (audio: HTMLAudioElement) => {
+      if (audio.ended) return true
+      const duration = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : null
+      if (duration === null) return false
+      return audio.currentTime >= duration - 0.5
     }
-    set({ isPlaying: false, isBuffering: false })
-    setMediaSessionPlaybackState(false)
-  })
-  // INTERRUPCIÓN A MITAD DE UN CRUCE.
-  //
-  // Los listeners de `pause` de arriba descartan el evento si el elemento no es el activo
-  // (`activeEngine !== 'A') return`), y durante un crossfade hay DOS elementos sonando: si
-  // iOS interrumpe justo entonces, el caso no se detecta y las ganancias quedan a medias.
-  //
-  // Estos listeners no filtran por motor a propósito: cubren exactamente ese hueco. Solo
-  // hacen algo si hay un cruce vivo Y la pausa no la pidió la app, así que en la operación
-  // normal no se activan nunca.
-  const handleInterruptionDuringMix = (engine: 'A' | 'B') => () => {
-    if (!isIOSDevice()) return
-    if (Date.now() - iosPauseRequestedAtMs < 1600) return
-    const promoted = settleCrossfadeOnInterruption(engine)
-    if (!promoted) return
-    // El cruce ya había pasado el punto medio: la pista NUEVA es la que continúa. El motor
-    // activo YA lo adoptó `settleCrossfadeOnInterruption` (tiene que hacerlo antes de
-    // `stopMix` para que este no pause al entrante); aquí solo falta sincronizar el estado
-    // VISIBLE — si no, la UI y la Dynamic Island seguirían mostrando la canción anterior.
-    activeEngine = promoted
-    crossfadeEngine.adoptActiveEngine(promoted)
-    const state = get()
-    const nextIdx = (state.queueIndex + 1) % Math.max(1, state.queue.length)
-    const nextTrack = state.queue[nextIdx]
-    if (!nextTrack) return
-    // `isPlaying: true` NO es cosmético, es lo que mantiene viva la reproducción.
+
+    audioA.addEventListener('pause', () => {
+      if (activeEngine !== 'A') return
+      // DIAGNÓSTICO del corte tras crossfade (dispositivo Bluetooth): el elemento ACTIVO se
+      // pausó. Si es justo tras un cruce y con `isPlaying:true`, algo externo lo pausó — el
+      // dispositivo BT es el principal sospechoso.
+      {
+        const msSinceCrossfade = lastCrossfadeFinalizedAtMs ? Date.now() - lastCrossfadeFinalizedAtMs : -1
+        plog('el:pause', {
+          engine: 'A',
+          at: Number((audioA.currentTime || 0).toFixed(2)),
+          msSinceCrossfade,
+          justAfterCrossfade: msSinceCrossfade >= 0 && msSinceCrossfade < 1500,
+          wasPlaying: get().isPlaying,
+          naturalEnd: isPauseFromNaturalEnd(audioA),
+          hidden: typeof document !== 'undefined' && document.hidden,
+        })
+      }
+      if (isIOSDevice()) {
+        iosPausedAtSec = Number.isFinite(audioA.currentTime) ? audioA.currentTime : null
+        const manualPauseRecently = Date.now() - iosPauseRequestedAtMs < 1600
+        if (!manualPauseRecently && typeof document !== 'undefined' && document.hidden) {
+          iosBackgroundResumeKickPending = true
+        }
+        // Pausa que la app NO pidió = interrupción del sistema (llamada, Siri, alarma).
+        // Se anota porque tras eso el grafo de WebAudio puede quedar mudo, y el resume
+        // necesita saber que hubo interrupción para poder abandonarlo.
+        if (!manualPauseRecently && get().isPlaying && !isPauseFromNaturalEnd(audioA)) {
+          iosAudioInterruptedAtMs = Date.now()
+          plog('ios:audio-interrupted', { engine: 'A', at: audioA.currentTime })
+          // Un `pause` que la app no pidió es también la señal de CAMBIO DE RUTA de audio:
+          // iOS pausa los elementos al conectar/desconectar Bluetooth o auriculares. Si la
+          // salida cambió, el contexto quedó atado al dispositivo viejo y hay que rehacerlo.
+          checkAudioOutputChanged('ios-audio-interrupted')
+        }
+      }
+      set({ isPlaying: false, isBuffering: false })
+      setMediaSessionPlaybackState(false)
+    })
+    audioB.addEventListener('pause', () => {
+      if (activeEngine !== 'B') return
+      // DIAGNÓSTICO del corte tras crossfade (dispositivo Bluetooth) — ver gemelo en audioA.
+      {
+        const msSinceCrossfade = lastCrossfadeFinalizedAtMs ? Date.now() - lastCrossfadeFinalizedAtMs : -1
+        plog('el:pause', {
+          engine: 'B',
+          at: Number((audioB.currentTime || 0).toFixed(2)),
+          msSinceCrossfade,
+          justAfterCrossfade: msSinceCrossfade >= 0 && msSinceCrossfade < 1500,
+          wasPlaying: get().isPlaying,
+          naturalEnd: isPauseFromNaturalEnd(audioB),
+          hidden: typeof document !== 'undefined' && document.hidden,
+        })
+      }
+      if (isIOSDevice()) {
+        iosPausedAtSec = Number.isFinite(audioB.currentTime) ? audioB.currentTime : null
+        const manualPauseRecently = Date.now() - iosPauseRequestedAtMs < 1600
+        if (!manualPauseRecently && typeof document !== 'undefined' && document.hidden) {
+          iosBackgroundResumeKickPending = true
+        }
+        // Pausa que la app NO pidió = interrupción del sistema (llamada, Siri, alarma).
+        // Se anota porque tras eso el grafo de WebAudio puede quedar mudo, y el resume
+        // necesita saber que hubo interrupción para poder abandonarlo.
+        if (!manualPauseRecently && get().isPlaying && !isPauseFromNaturalEnd(audioB)) {
+          iosAudioInterruptedAtMs = Date.now()
+          plog('ios:audio-interrupted', { engine: 'B', at: audioB.currentTime })
+          checkAudioOutputChanged('ios-audio-interrupted')
+        }
+      }
+      set({ isPlaying: false, isBuffering: false })
+      setMediaSessionPlaybackState(false)
+    })
+    // INTERRUPCIÓN A MITAD DE UN CRUCE.
     //
-    // Los listeners de `pause` de arriba corren ANTES que este (se registraron primero) y,
-    // como el elemento que se pausó ERA el activo, ejecutan `set({ isPlaying: false })`. Si
-    // no se revierte aquí, el store queda convencido de que está en pausa mientras la pista
-    // promovida sigue sonando de verdad. Todo lo que depende de `isPlaying` deja de actuar
-    // —`handleTimeUpdate` no arranca el cruce siguiente, el watchdog no recupera— y la
-    // reproducción muere al terminar la pista actual.
+    // Los listeners de `pause` de arriba descartan el evento si el elemento no es el activo
+    // (`activeEngine !== 'A') return`), y durante un crossfade hay DOS elementos sonando: si
+    // iOS interrumpe justo entonces, el caso no se detecta y las ganancias quedan a medias.
     //
-    // En el log del device: tras `xfade:promoted-on-interruption` no volvía a aparecer NADA
-    // hasta que el usuario desbloqueaba el teléfono 3 minutos después.
-    set(buildPromotedStateOnInterruption({ promoted, nextIdx, nextTrack }))
-    setNowPlayingMetadata(nextTrack)
-    setEngineVolume(promoted, 1)
-    setEngineVolume(promoted === 'A' ? 'B' : 'A', 0)
-    // Ídem que en `finalizeSwitch`: el listener de `pause` ya le dijo a iOS que estamos
-    // pausados, así que hay que desdecirlo o la Dynamic Island se queda en pausa con la
-    // música sonando, y los controles del lockscreen dejan de responder.
-    setMediaSessionPlaybackState(true)
-    scheduleMediaSessionTransportRefresh()
-    plog('xfade:promoted-on-interruption', { engine: promoted, track: nextTrack.title })
-    // ENCADENAR LA SIGUIENTE. Esta ruta reemplaza a `finalizeSwitch` cuando el cruce se
-    // rompe por interrupción, y `finalizeSwitch` termina justamente con esto. Sin ello el
-    // elemento que acaba de salir nunca se prepara y no hay nada que cruzar en el próximo
-    // borde: la música se detiene al acabar la pista promovida.
-    //
-    // `allowBackground` es seguro por lo mismo que allí: el elemento a preparar es el que
-    // acaba de salir —pausado y sin sesión de audio—, así que cargarlo no le roba nada al
-    // que suena.
-    triggerPrefetch(get(), { allowBackground: true })
+    // Estos listeners no filtran por motor a propósito: cubren exactamente ese hueco. Solo
+    // hacen algo si hay un cruce vivo Y la pausa no la pidió la app, así que en la operación
+    // normal no se activan nunca.
+    const handleInterruptionDuringMix = (engine: 'A' | 'B') => () => {
+      if (!isIOSDevice()) return
+      if (Date.now() - iosPauseRequestedAtMs < 1600) return
+      const promoted = settleCrossfadeOnInterruption(engine)
+      if (!promoted) {
+        // EL CRUCE SE ROMPIÓ ANTES DEL PUNTO MEDIO: la pista SALIENTE (la que sonaba) es
+        // la que debe continuar. `settleCrossfadeOnInterruption` ya llamó a `stopMix`, que
+        // dejó el saliente como activo con ganancia 1 —PERO iOS lo pausó (el `el:pause`
+        // del device) y el listener de `pause` de arriba, que corre ANTES que este, puso
+        // `isPlaying: false`. Sin reanimarlo, el saliente queda restaurado pero MUERTO:
+        // pausado, el store se cree en pausa, `handleTimeUpdate` no arranca el siguiente
+        // cruce y el watchdog no recupera. En el device se veía justo esto: crossfade
+        // interrumpido con `gainIn:0.142` → todo pausado → 32 minutos de silencio y "la
+        // misma canción no continúa, el crossfade nunca vuelve a entrar".
+        //
+        // Es el caso SIMÉTRICO al de `promoted`: allí revive al entrante, aquí al saliente.
+        if (!get().isPlaying) return
+        const survivor = activeEngine
+        const survivorEl = survivor === 'A' ? audioA : audioB
+        setEngineVolume(survivor, 1)
+        setEngineVolume(survivor === 'A' ? 'B' : 'A', 0)
+        if (survivorEl.paused) {
+          survivorEl.play().catch(() => {})
+        }
+        // Revertir el `isPlaying: false` que dejó el listener de `pause`, por lo mismo que
+        // en la rama de `promoted`: es lo que mantiene vivo el ciclo de reproducción.
+        set({ isPlaying: true, isBuffering: false })
+        setMediaSessionPlaybackState(true)
+        scheduleMediaSessionTransportRefresh()
+        plog('xfade:survivor-on-interruption', { engine: survivor })
+        // Re-enrutar por si la salida cambió durante la interrupción (Bluetooth del coche):
+        // idempotente y no destructivo.
+        recoverGraphRouting('survivor-on-interruption')
+        scheduleSilentGraphCheck('survivor-on-interruption')
+        // Encadenar la siguiente: sin esto el pasivo nunca se prepara y no hay nada que
+        // cruzar en el próximo borde — la música se detendría al acabar la pista actual.
+        triggerPrefetch(get(), { allowBackground: true })
+        return
+      }
+      // El cruce ya había pasado el punto medio: la pista NUEVA es la que continúa. El motor
+      // activo YA lo adoptó `settleCrossfadeOnInterruption` (tiene que hacerlo antes de
+      // `stopMix` para que este no pause al entrante); aquí solo falta sincronizar el estado
+      // VISIBLE — si no, la UI y la Dynamic Island seguirían mostrando la canción anterior.
+      activeEngine = promoted
+      crossfadeEngine.adoptActiveEngine(promoted)
+      const state = get()
+      const nextIdx = (state.queueIndex + 1) % Math.max(1, state.queue.length)
+      const nextTrack = state.queue[nextIdx]
+      if (!nextTrack) return
+      // `isPlaying: true` NO es cosmético, es lo que mantiene viva la reproducción.
+      //
+      // Los listeners de `pause` de arriba corren ANTES que este (se registraron primero) y,
+      // como el elemento que se pausó ERA el activo, ejecutan `set({ isPlaying: false })`. Si
+      // no se revierte aquí, el store queda convencido de que está en pausa mientras la pista
+      // promovida sigue sonando de verdad. Todo lo que depende de `isPlaying` deja de actuar
+      // —`handleTimeUpdate` no arranca el cruce siguiente, el watchdog no recupera— y la
+      // reproducción muere al terminar la pista actual.
+      //
+      // En el log del device: tras `xfade:promoted-on-interruption` no volvía a aparecer NADA
+      // hasta que el usuario desbloqueaba el teléfono 3 minutos después.
+      set(buildPromotedStateOnInterruption({ promoted, nextIdx, nextTrack }))
+      setNowPlayingMetadata(nextTrack)
+      setEngineVolume(promoted, 1)
+      setEngineVolume(promoted === 'A' ? 'B' : 'A', 0)
+      // Ídem que en `finalizeSwitch`: el listener de `pause` ya le dijo a iOS que estamos
+      // pausados, así que hay que desdecirlo o la Dynamic Island se queda en pausa con la
+      // música sonando, y los controles del lockscreen dejan de responder.
+      setMediaSessionPlaybackState(true)
+      scheduleMediaSessionTransportRefresh()
+      plog('xfade:promoted-on-interruption', { engine: promoted, track: nextTrack.title })
+      // RE-ENRUTAR TRAS PROMOVER — el silencio de la pista promovida con Bluetooth.
+      //
+      // Cuando el cruce se rompe por interrupción y se promueve B, ESE elemento empieza a
+      // sonar "por primera vez" como activo. Si mientras tanto la salida cambió (conectaste el
+      // Bluetooth del coche), su ruta puede haber quedado mal enrutada → contador avanzando,
+      // cero sonido, justo lo reportado: "al volver, la canción continuaba pero no se oía".
+      // `recoverGraphRouting` es idempotente (resume + reasentar ganancias) y no destructivo.
+      recoverGraphRouting('promoted-on-interruption')
+      // Y se programa una comprobación de señal real: si aun así B queda mudo, el log lo dirá
+      // con un `silence-check peak:0`, en vez de que solo lo sepamos por el reporte del usuario.
+      scheduleSilentGraphCheck('promoted-on-interruption')
+      // ENCADENAR LA SIGUIENTE. Esta ruta reemplaza a `finalizeSwitch` cuando el cruce se
+      // rompe por interrupción, y `finalizeSwitch` termina justamente con esto. Sin ello el
+      // elemento que acaba de salir nunca se prepara y no hay nada que cruzar en el próximo
+      // borde: la música se detiene al acabar la pista promovida.
+      //
+      // `allowBackground` es seguro por lo mismo que allí: el elemento a preparar es el que
+      // acaba de salir —pausado y sin sesión de audio—, así que cargarlo no le roba nada al
+      // que suena.
+      triggerPrefetch(get(), { allowBackground: true })
+    }
+    audioA.addEventListener('pause', handleInterruptionDuringMix('A'))
+    audioB.addEventListener('pause', handleInterruptionDuringMix('B'))
+    audioA.addEventListener('error', handleAudioError('A'))
+    audioB.addEventListener('error', handleAudioError('B'))
+    audioA.addEventListener('emptied', () => {
+      if (!allowAggressiveRecovery) return
+      if (activeEngine !== 'A') return
+      if (typeof document !== 'undefined' && document.hidden) return
+      void recoverActivePlayback('emptied')
+    })
+    audioB.addEventListener('emptied', () => {
+      if (!allowAggressiveRecovery) return
+      if (activeEngine !== 'B') return
+      if (typeof document !== 'undefined' && document.hidden) return
+      void recoverActivePlayback('emptied')
+    })
+    // 'suspend' also fires when the browser simply stops fetching because the media
+    // is fully buffered (a live stream delivers the whole file quickly, then closes).
+    // Recovering there would pause+load() a perfectly playing track — an audible cut
+    // plus a duplicate GET /api/stream. Only recover when playback actually halted.
+    audioA.addEventListener('suspend', () => {
+      if (!allowAggressiveRecovery) return
+      if (activeEngine !== 'A') return
+      if (typeof document !== 'undefined' && document.hidden) return
+      if (!audioA.paused) return
+      void recoverActivePlayback('suspend')
+    })
+    audioB.addEventListener('suspend', () => {
+      if (!allowAggressiveRecovery) return
+      if (activeEngine !== 'B') return
+      if (typeof document !== 'undefined' && document.hidden) return
+      if (!audioB.paused) return
+      void recoverActivePlayback('suspend')
+    })
   }
-  audioA.addEventListener('pause', handleInterruptionDuringMix('A'))
-  audioB.addEventListener('pause', handleInterruptionDuringMix('B'))
-  audioA.addEventListener('error', handleAudioError('A'))
-  audioB.addEventListener('error', handleAudioError('B'))
-  audioA.addEventListener('emptied', () => {
-    if (!allowAggressiveRecovery) return
-    if (activeEngine !== 'A') return
-    if (typeof document !== 'undefined' && document.hidden) return
-    void recoverActivePlayback('emptied')
-  })
-  audioB.addEventListener('emptied', () => {
-    if (!allowAggressiveRecovery) return
-    if (activeEngine !== 'B') return
-    if (typeof document !== 'undefined' && document.hidden) return
-    void recoverActivePlayback('emptied')
-  })
-  // 'suspend' also fires when the browser simply stops fetching because the media
-  // is fully buffered (a live stream delivers the whole file quickly, then closes).
-  // Recovering there would pause+load() a perfectly playing track — an audible cut
-  // plus a duplicate GET /api/stream. Only recover when playback actually halted.
-  audioA.addEventListener('suspend', () => {
-    if (!allowAggressiveRecovery) return
-    if (activeEngine !== 'A') return
-    if (typeof document !== 'undefined' && document.hidden) return
-    if (!audioA.paused) return
-    void recoverActivePlayback('suspend')
-  })
-  audioB.addEventListener('suspend', () => {
-    if (!allowAggressiveRecovery) return
-    if (activeEngine !== 'B') return
-    if (typeof document !== 'undefined' && document.hidden) return
-    if (!audioB.paused) return
-    void recoverActivePlayback('suspend')
-  })
+
+  bindEngineElements()
 
   if (typeof window !== 'undefined' && typeof document !== 'undefined' && !playbackWatchdogTimer) {
     const maybeRecoverOnForeground = (reason: string) => {
@@ -4212,7 +4607,11 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
           // de tocar nada; no hay que adivinar aquí.
           hadKnownInterruption: iosAudioInterruptedAtMs > 0,
         })) {
-          disableWebAudioGraph('audio-frozen-in-background')
+          // Recuperación NO destructiva, igual que en las otras dos rutas: `resume()` sobre el
+          // contexto vivo y ganancias reasentadas. Un `currentTime` congelado es, como mucho,
+          // indicio de un contexto suspendido — y eso se reanima. Abandonar el grafo aquí
+          // dejaba iOS mudo de por vida y Android sin crossfade real de forma permanente.
+          recoverGraphRouting('audio-frozen-in-background')
         }
       }
       hiddenAtMs = 0
@@ -4229,6 +4628,15 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
       // destino— así que medir aquí daría un falso "todo bien" mientras el usuario no oye
       // nada. Ver `rebuildGraphAfterForeignAudio`.
       rebuildGraphAfterForeignAudio('visibility-return')
+      // REAFIRMAR LA CATEGORÍA `playback` — el silencio tras una NOTA DE VOZ de WhatsApp.
+      //
+      // Instagram/YouTube usan la misma categoría `playback` que nosotros, así que al salir la
+      // sesión de audio del sistema vuelve limpia. Pero una nota de voz de WhatsApp activa
+      // `play-and-record`, que NO enruta por el altavoz de música: el AudioContext puede quedar
+      // `running` y el grafo bien conectado, y aun así no se oye nada porque la CATEGORÍA del
+      // sistema sigue en modo grabación. Reafirmarla aquí, antes de reanudar el contexto,
+      // devuelve el enrutado por altavoz. Es idempotente: si ya era `playback`, no hace nada.
+      ensurePlaybackAudioSession('visibility-return')
       // Tras una interrupción del sistema (llamada, Siri) el AudioContext vuelve
       // suspendido. Se reanuda acá para que la música siga sin que el usuario tenga que
       // tocar nada — y sobre todo para que play/pause no queden mudos.
@@ -4237,6 +4645,35 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
       backgroundFadeInSec = 0
       setEngineVolume(activeEngine, 1)
       releaseIdleEngineOnForeground()
+      // RECUPERACIÓN DE RUTA INCONDICIONAL AL VOLVER — la 4ª pista en silencio.
+      //
+      // `rebuildGraphAfterForeignAudio` (arriba) solo actúa si hubo una interrupción
+      // REGISTRADA (`iosAudioInterruptedAtMs > 0`). Pero el silencio reportado no siempre
+      // viene de una interrupción marcada: si durante el rato en background se ejecutó un
+      // crossfade normal (los `xfade:start`/`xfade:done` del log, SIN `ios:audio-interrupted`
+      // de por medio), iOS puede dejar los sources del grafo desconectados del hardware sin
+      // que nada lo señale. Ahí `rebuildGraphAfterForeignAudio` se salta y el motor activo
+      // quedaba con el contador avanzando y cero sonido — exactamente "la 4ª comenzó pero en
+      // silencio, en reproducción".
+      //
+      // `recoverGraphRouting` es idempotente y no destructivo (resume + reasentar ganancias),
+      // así que reejecutarlo aquí sin condición no tiene coste. Solo se llama con la app
+      // reproduciendo de verdad: un usuario en pausa no necesita re-enrutar nada.
+      if (webAudioReady && audioCtx && !graphReroutedDirect && get().isPlaying && !getActive().paused) {
+        recoverGraphRouting('foreground-unconditional')
+      }
+      // NOTA: aquí antes había un "último recurso" (`rebuildAudioPipeline`) que, al ver el
+      // estado `interrupted`, CERRABA el AudioContext y creaba elementos nuevos. Se eliminó:
+      //   1. Reintroducía justo el bug central de la sesión —cerrar el contexto deja los
+      //      elementos capturados mudos de por vida (`createMediaElementSource` es permanente)—
+      //      y contradecía `recoverGraphRouting`, que NUNCA cierra.
+      //   2. Provocaba un crash: tras `audioCtx = null`, el watchdog / `route-recover` leían
+      //      `audioCtx.state` en paralelo → `null is not an object (evaluating 'state')` →
+      //      la recuperación crasheaba y quedaba en silencio. Justo el caso reportado con el
+      //      coche/Bluetooth (sampleRate 44100) al volver de una nota de voz de WhatsApp.
+      //   3. Los logs del device muestran que NO hace falta: `resume()` sí recupera el
+      //      `interrupted` (`route-recover {state:"interrupted"}` → `webaudio:resumed` →
+      //      `silence-check peak:255`). El watchdog insiste con `resume()` hasta que arranca.
       maybeRecoverOnForeground('visibility-return')
     }
     window.addEventListener('focus', () => {
@@ -4297,6 +4734,11 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
             // es un problema local (raro); un stream atascado es iOS negándose a
             // descargar en background (lo esperable).
             blob: idleEl.src.startsWith('blob:'),
+            // Estado de red + salida: para saber si el stream que no carga coincide con red
+            // caída/lenta o con un cambio de salida (Bluetooth). Es el dato que faltaba para
+            // separar "el backend no responde" de "la conexión del coche va mal".
+            network: readNetworkInfo(),
+            sampleRate: audioCtx?.sampleRate ?? null,
           })
           try {
             idleEl.load()
@@ -4307,6 +4749,46 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
         lastPassiveRebufferAtMs = 0
       }
 
+      // STALL DEL ACTIVO VACÍO EN BACKGROUND — la salvaguarda contra el crash por atasco.
+      //
+      // Va ANTES del early return de `document.hidden` porque justo ocurre oculto: el activo
+      // arrancó una pista nueva (crossfade), el stream no entregó nada y quedó en `readyState:0`
+      // clavado. El watchdog de foreground (abajo) no llega, y `passive:rebuffer` solo toca el
+      // OCIOSO. Resultado en device: A ~20 min en `currentTime:0` → iOS mata la app
+      // (`crash:detected`). Recargar un elemento VACÍO es seguro incluso en background: no hay
+      // stream en curso que cortar. Se exige racha larga (~30 s) y espaciado de 30 s entre
+      // intentos para no interferir con un rebuffer normal ni insistir en balde sin red.
+      {
+        const bgActive = getActive()
+        const bgEmptyStalled =
+          document.hidden &&
+          get().isPlaying &&
+          !bgActive.paused &&
+          !!bgActive.src &&
+          !bgActive.src.startsWith('blob:') &&
+          bgActive.readyState === 0 &&
+          (typeof navigator === 'undefined' || navigator.onLine !== false) &&
+          !isMixing && !isCrossfadePending && !crossfadeEngine.isTransitioning()
+        if (bgEmptyStalled) {
+          watchdogBgEmptyTicks += 1
+          const nowMs = Date.now()
+          if (
+            watchdogBgEmptyTicks >= WATCHDOG_STALL_TICKS_BG_EMPTY &&
+            nowMs - lastBgEmptyRecoverAtMs >= 30000
+          ) {
+            lastBgEmptyRecoverAtMs = nowMs
+            plog('watchdog:bg-empty-recover', {
+              engine: activeEngine,
+              ticks: watchdogBgEmptyTicks,
+              network: readNetworkInfo(),
+            })
+            void recoverActivePlayback('watchdog-bg-empty', { allowBackground: true })
+          }
+        } else {
+          watchdogBgEmptyTicks = 0
+        }
+      }
+
       if (document.hidden) return
       const state = get()
       if (!state.isPlaying || !state.currentTrack) {
@@ -4315,6 +4797,45 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
         return
       }
       const active = getActive()
+
+      // EL CONTEXTO SE REANIMA AUNQUE EL ELEMENTO ESTÉ PAUSADO — va ANTES del early return.
+      //
+      // Al volver de otra app (Instagram, una nota de voz, un vídeo) iOS deja DOS cosas
+      // rotas a la vez: el elemento pausado Y el `AudioContext` en `suspended`/`interrupted`.
+      // Con esta corrección por debajo del `if (active.paused) return`, nadie reanimaba el
+      // contexto hasta que el usuario pulsara play — y ese play se encontraba el contexto
+      // parado, que es exactamente el "le doy play y no se escucha nada" reportado.
+      //
+      // Reanudar un contexto suspendido es seguro e independiente de que algo esté sonando:
+      // sin señal de entrada, un contexto `running` es silencio igual. Así, cuando llegue el
+      // play, la ruta ya está viva.
+      if (webAudioReady && audioCtx && audioCtx.state !== 'running') {
+        contextResumeStrikes += 1
+        if (contextResumeStrikes === 1 || contextResumeStrikes % 5 === 0) {
+          plog('audibility:resume-context', {
+            strikes: contextResumeStrikes,
+            state: String(audioCtx.state),
+            paused: active.paused,
+          })
+        }
+        void audioCtx.resume().catch(() => {})
+      } else if (audioCtx?.state === 'running') {
+        contextResumeStrikes = 0
+      }
+
+      // RED DE SEGURIDAD DE CATEGORÍA — el silencio al volver de Instagram / nota de voz de
+      // WhatsApp. Va FUERA del if/else de arriba a propósito: antes vivía en el `else`
+      // (contexto ya `running`), así que en el tick que REANUDABA el contexto (rama `if`) no se
+      // reafirmaba la categoría. Y ese es justo el tick crítico: al volver de un vídeo de
+      // Instagram el contexto está `suspended` Y la categoría quedó en `play-and-record`
+      // (grabación) — se hacía `resume()` pero el enrutado seguía en grabación → contexto
+      // `running`, todo sano, y AUN ASÍ silencio. `resolveAudibilityAction` no lo ve (mide
+      // ganancia/estado del contexto, no la categoría del sistema). Reafirmar `playback` es
+      // idempotente y solo loguea cuando de verdad corrige, así que correr cada tick no cuesta.
+      if (webAudioReady && !active.paused) {
+        ensurePlaybackAudioSession('watchdog')
+      }
+
       if (active.paused) return
 
       // INVARIANTE DE AUDIBILIDAD (ver `resolveAudibilityAction`): en primer plano y
@@ -4335,19 +4856,9 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
         })
         ensureEngineAudible(activeEngine)
         setEngineVolume(activeEngine === 'A' ? 'B' : 'A', 0)
-      } else if (audibility === 'resume-context') {
-        contextResumeStrikes += 1
-        // Se insiste cada tick (con elementos capturados no hay plan B: el contexto DEBE
-        // correr), pero el log se espacia para no ahogar el diagnóstico.
-        if (contextResumeStrikes === 1 || contextResumeStrikes % 5 === 0) {
-          plog('audibility:resume-context', {
-            strikes: contextResumeStrikes,
-            state: audioCtx ? String(audioCtx.state) : null,
-          })
-        }
-        void audioCtx?.resume().catch(() => {})
       }
-      if (audibility !== 'resume-context') contextResumeStrikes = 0
+      // `resume-context` ya se atendió arriba, antes del early return de `paused` — y con
+      // más alcance, porque allí también cubre el elemento pausado. No se repite aquí.
 
       const now = Number.isFinite(active.currentTime) ? active.currentTime : 0
       if (Math.abs(now - watchdogLastTime) < 0.01) {
@@ -4401,6 +4912,7 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
     progress: 0,
     duration: 0,
     isExpanded: false,
+    hideTrackNav: false,
     crossfadeSec: readStoredCrossfadeSec(), // 0 means normal playback, >0 means DJ mix
 
     setCrossfadeSec: (sec) => {
@@ -4425,6 +4937,7 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
     },
     setBuffering: (v) => set({ isBuffering: v }),
     setExpanded: (v) => set({ isExpanded: v }),
+    setHideTrackNav: (v) => set({ hideTrackNav: v }),
 
     // Antes horneaba especulativamente la primera ventana a WAV para que el play
     // arrancara instantáneo. Con el motor en vivo ya no hay nada que hornear: el play
@@ -4578,6 +5091,11 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
       }
 
       endAdvanceInFlight = false
+      // Toda reproducción normal tiene cola navegable → se muestran anterior/siguiente. Las
+      // que no la tienen (Explorar / XB Music) reactivan el flag justo después de este `play()`
+      // vía `setHideTrackNav(true)`. Resetear aquí garantiza que no se arrastre de una
+      // reproducción anterior.
+      set({ hideTrackNav: false })
       stopMix()
       forceIOSSingleAudioElement()
       nextPrepareKey = null
@@ -4960,6 +5478,7 @@ export const usePlayerStore = create<PlayerState>()((set, get) => {
         progress: 0,
         duration: 0,
         isExpanded: false,
+        hideTrackNav: false,
       })
       setMediaSessionPlaybackState(false)
     },

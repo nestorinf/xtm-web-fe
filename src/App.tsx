@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type TouchEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, lazy, Suspense, type TouchEvent } from 'react'
 import Backdrop from './components/Backdrop'
 import { Routes, Route, Link, useLocation, Navigate, useNavigate, useSearchParams } from 'react-router-dom'
 import { usePlayerStore } from './stores/playerStore'
@@ -11,34 +11,41 @@ import { useLocalStore } from './stores/localStore'
 import Home from './views/Home'
 import Search from './views/Search'
 import Library from './views/Library'
-import AdminUsers from './views/AdminUsers'
 import DjPromotions from './views/DjPromotions'
 import DjsList from './views/DjsList'
 import DjProfile from './views/DjProfile'
 import FollowUsers from './views/FollowUsers'
 import UserSocialProfile from './views/UserSocialProfile'
 import Profile from './views/Profile'
-import AppVersions from './views/AppVersions'
-import PermissionsAdmin from './views/PermissionsAdmin'
-import BillingRatesAdmin from './views/BillingRatesAdmin'
-import BillingRateSyncAdmin from './views/BillingRateSyncAdmin'
-import BankAccountsAdmin from './views/BankAccountsAdmin'
-import CurrenciesAdmin from './views/CurrenciesAdmin'
-import BanksAdmin from './views/BanksAdmin'
-import PromotionTypesAdmin from './views/PromotionTypesAdmin'
-import PromotionPriceConfigsAdmin from './views/PromotionPriceConfigsAdmin'
-import ReportsAdmin from './views/ReportsAdmin'
-import MembershipPayment from './views/MembershipPayment'
-import MembershipConfigAdmin from './views/MembershipConfigAdmin'
-import MembershipPaymentTypesAdmin from './views/MembershipPaymentTypesAdmin'
-import MembershipReview from './views/MembershipReview'
-import MembershipHistory from './views/MembershipHistory'
-import PlayerDiagnostics from './views/PlayerDiagnostics'
 import { isPlayerDiagEnabled } from './playerDiagnostics'
-import CustomLibraryAdmin from './views/CustomLibraryAdmin'
-import CreateUserAdmin from './views/CreateUserAdmin'
 import ChangePasswordSelf from './views/ChangePasswordSelf'
 import PlaylistDetail from './views/PlaylistDetail'
+
+// LAZY: vistas de administración y de uso poco frecuente. No entran en el chunk de arranque;
+// se descargan solo cuando el usuario navega a su ruta (envueltas en <Suspense> más abajo).
+// Un usuario normal (instructor/DJ) casi nunca abre estas pantallas, así que sacarlas del
+// arranque aligera la carga inicial en móvil.
+const AdminUsers = lazy(() => import('./views/AdminUsers'))
+const OnlineUsersAdmin = lazy(() => import('./views/OnlineUsersAdmin'))
+const AppVersions = lazy(() => import('./views/AppVersions'))
+const PermissionsAdmin = lazy(() => import('./views/PermissionsAdmin'))
+const BillingRatesAdmin = lazy(() => import('./views/BillingRatesAdmin'))
+const BillingRateSyncAdmin = lazy(() => import('./views/BillingRateSyncAdmin'))
+const SettingXbMusicAdmin = lazy(() => import('./views/SettingXbMusicAdmin'))
+const BankAccountsAdmin = lazy(() => import('./views/BankAccountsAdmin'))
+const CurrenciesAdmin = lazy(() => import('./views/CurrenciesAdmin'))
+const BanksAdmin = lazy(() => import('./views/BanksAdmin'))
+const PromotionTypesAdmin = lazy(() => import('./views/PromotionTypesAdmin'))
+const PromotionPriceConfigsAdmin = lazy(() => import('./views/PromotionPriceConfigsAdmin'))
+const ReportsAdmin = lazy(() => import('./views/ReportsAdmin'))
+const MembershipPayment = lazy(() => import('./views/MembershipPayment'))
+const MembershipConfigAdmin = lazy(() => import('./views/MembershipConfigAdmin'))
+const MembershipPaymentTypesAdmin = lazy(() => import('./views/MembershipPaymentTypesAdmin'))
+const MembershipReview = lazy(() => import('./views/MembershipReview'))
+const MembershipHistory = lazy(() => import('./views/MembershipHistory'))
+const PlayerDiagnostics = lazy(() => import('./views/PlayerDiagnostics'))
+const CustomLibraryAdmin = lazy(() => import('./views/CustomLibraryAdmin'))
+const CreateUserAdmin = lazy(() => import('./views/CreateUserAdmin'))
 import Login from './views/Login'
 import Terms from './views/Terms'
 import ChangePassword from './views/ChangePassword'
@@ -259,6 +266,7 @@ export default function App() {
   const progress = usePlayerStore(s => s.progress)
   const duration = usePlayerStore(s => s.duration)
   const isExpanded = usePlayerStore(s => s.isExpanded)
+  const hideTrackNav = usePlayerStore(s => s.hideTrackNav)
   const togglePlay = usePlayerStore(s => s.togglePlay)
   const seek = usePlayerStore(s => s.seek)
   const next = usePlayerStore(s => s.next)
@@ -688,8 +696,22 @@ export default function App() {
         // Do NOT interrupt active playback. If a track is playing, defer the expired
         // session modal (and the logout) until playback stops; the watcher effect on
         // isPlaying will surface it then.
+        //
+        // Excepción: la expulsión decidida por un administrador desde el panel de
+        // usuarios conectados. Ahí el sentido de la acción es sacar a la persona AHORA,
+        // y aplazarla hasta que acabe la canción la dejaba navegando con normalidad
+        // durante minutos — el admin veía la sesión cerrada en la base de datos pero
+        // al usuario seguir dentro. El resto de revocaciones (cierre de sesión en otro
+        // dispositivo, cambio de contraseña, fuerza de login) mantienen el aplazamiento:
+        // en esas cortar la música no aporta nada.
+        const isAdminRevocation = String(detail?.reason || '') === 'admin_revoked'
+        // Sesión muerta ya confirmada contra el servidor (dos 401 seguidos en
+        // /auth/refresh). Tampoco se aplaza: con la sesión caída TODAS las peticiones
+        // fallan, así que esperar a que acabe la canción sólo deja al usuario mirando
+        // una app que no carga nada, sin saber por qué.
+        const isConfirmedDead = detail?.confirmed === true
         const isPlayingNow = usePlayerStore.getState().isPlaying && !!usePlayerStore.getState().currentTrack
-        if (isPlayingNow) {
+        if (isPlayingNow && !isAdminRevocation && !isConfirmedDead) {
           pendingSessionExpiredRef.current = true
           return
         }
@@ -699,7 +721,11 @@ export default function App() {
         setSessionExpiredOpen(true)
       }
 
-      if (isSocketEvent) {
+      // Los eventos de socket son revocaciones explícitas del servidor, ya filtradas por
+      // id de sesión. Y `confirmed` marca los que ya vienen comprobados dos veces contra
+      // /auth/refresh (los emite el interceptor de fetch). En ninguno de los dos casos
+      // hay nada que reconfirmar: repetirlo sólo retrasaría el modal otros 2 s.
+      if (isSocketEvent || detail?.confirmed === true) {
         surfaceExpiredSession()
         return
       }
@@ -955,6 +981,13 @@ export default function App() {
 
   useEffect(() => {
     if (typeof window === 'undefined') return
+    // La sonda de conectividad solo importa DENTRO de una sesión activa: sin token
+    // no hay app con la cual "estar offline". Sin esto, /health se pegaba en la
+    // pantalla de login y con la pestaña parada sin sesión — innecesario.
+    if (!isAuthenticated) {
+      setIsOffline(false)
+      return
+    }
     let disposed = false
     let probeInFlight = false
 
@@ -1015,7 +1048,7 @@ export default function App() {
       window.removeEventListener('pageshow', handleForeground)
       document.removeEventListener('visibilitychange', handleForeground)
     }
-  }, [])
+  }, [isAuthenticated])
 
   // Recovery poll: while OFFLINE, re-probe connectivity every few seconds so the
   // banner clears as soon as wifi/data returns. The main effect only re-checks on
@@ -1024,7 +1057,7 @@ export default function App() {
   // back. Runs ONLY while offline (no background polling once online). Ignores
   // navigator.onLine (stale on iOS) — the real test is whether /health responds.
   useEffect(() => {
-    if (!isOffline || typeof window === 'undefined') return
+    if (!isOffline || !isAuthenticated || typeof window === 'undefined') return
     let disposed = false
     let inFlight = false
     const probe = async () => {
@@ -1052,7 +1085,7 @@ export default function App() {
       disposed = true
       window.clearInterval(timer)
     }
-  }, [isOffline])
+  }, [isOffline, isAuthenticated])
 
   useEffect(() => {
     const handleOutsideTap = (event: MouseEvent | TouchEvent) => {
@@ -1577,20 +1610,54 @@ export default function App() {
   const NAV = buildNavFromMenus(authMenus)
   const fromSection = (location.state as any)?.fromSection
   const activeNavPath = resolveActiveNavPath(fromSection, location.pathname)
+  // Alerta "Tu cuenta está por vencer": aparece cuando la membresía está en gracia o ya venció.
+  // Solo para usuarios con ciclo de membresía (no ROOT/ADMINISTRADOR, que nunca llegan a
+  // 'grace'/'expired').
+  const membershipStatus = authUser?.membershipStatus
+  const showMembershipDuePrompt = Boolean(
+    !isAuthPage &&
+    isAuthenticated &&
+    !mustChangePassword &&
+    authUser &&
+    (membershipStatus === 'grace' || membershipStatus === 'expired')
+  )
+
+  // La alerta de membresía tiene PRIORIDAD: cuando aplica, se oculta la de MFA para no apilar
+  // dos avisos y dejar clara la acción urgente (pagar). La de MFA vuelve en cuanto la membresía
+  // esté solvente.
   const showMfaPrompt = Boolean(
     !isAuthPage &&
     isAuthenticated &&
     !mustChangePassword &&
     authUser &&
     authUser.mfaEnabled !== true &&
-    !mfaPromptDismissed
+    !mfaPromptDismissed &&
+    !showMembershipDuePrompt
   )
 
   const handleOpenMfaPrompt = () => {
     setNotifOpen(false)
     void openMfaSettings()
   }
+  const handleOpenMembershipPayment = () => {
+    setNotifOpen(false)
+    navigate('/membership')
+  }
   const topPrompts: TopPromptItem[] = [
+    // Membresía primero: es la de mayor prioridad. Si el usuario no tiene MFA y además está por
+    // vencer, esta se muestra encima.
+    ...(showMembershipDuePrompt
+      ? [{
+        id: 'membership-due',
+        title: 'Tu cuenta está por vencer',
+        description: membershipStatus === 'expired'
+          ? 'Tu membresía venció. Toca aquí para registrar tu pago.'
+          : 'Tu membresía está por vencer. Toca aquí para registrar tu pago.',
+        icon: 'warning',
+        tone: 'warning' as const,
+        onClick: handleOpenMembershipPayment,
+      }]
+      : []),
     ...(showMfaPrompt
       ? [{
         id: 'mfa-security',
@@ -1642,99 +1709,99 @@ export default function App() {
   // de acá reduce la del componente sin cambiar nada en runtime (mismo
   // criterio aplicado en el resto de la limpieza de Sonar).
   const renderHeader = () => (
-        <header className="fixed top-0 left-0 right-0 z-40 px-4 py-3 flex items-center justify-between liquid-glass border-b border-white/5">
-          <div className="flex items-center space-x-2">
-            {/* El logo es blanco: sobre los temas claros (light / pink-soft, ambos
+    <header className="fixed top-0 left-0 right-0 z-40 px-4 py-3 flex items-center justify-between liquid-glass border-b border-white/5">
+      <div className="flex items-center space-x-2">
+        {/* El logo es blanco: sobre los temas claros (light / pink-soft, ambos
                 con fondo casi blanco) se perdía. En esos se usa la variante
                 pintada con el gradiente azul marino → verde de la marca. */}
-            <img src={isLightTheme ? '/logo-gradient.png' : '/logo-transparent.png'} alt="XTM" className="w-9 h-9 object-contain" />
-          </div>
-          {isOffline && (
-            <div className="absolute left-1/2 -translate-x-1/2 text-[12px] font-semibold text-orange-400 pointer-events-none">
-              ✈️ Modo offline
-            </div>
-          )}
-          <div className="flex items-center space-x-3 text-xl relative">
-            {canViewPeople && (
-              <button
-                disabled={downloadBusy}
-                className={`theme-text-secondary hover:text-white transition-all duration-200 ease-out active:scale-95 ${downloadBusy ? 'opacity-50 pointer-events-none' : ''}`}
-                onClick={() => navigate('/people')}
-                title="Seguir usuarios"
-              >
-                <Icon name="group" />
-              </button>
+        <img src={isLightTheme ? '/logo-gradient.png' : '/logo-transparent.png'} alt="XTM" className="w-9 h-9 object-contain" />
+      </div>
+      {isOffline && (
+        <div className="absolute left-1/2 -translate-x-1/2 text-[12px] font-semibold text-orange-400 pointer-events-none">
+          ✈️ Modo offline
+        </div>
+      )}
+      <div className="flex items-center space-x-3 text-xl relative">
+        {canViewPeople && (
+          <button
+            disabled={downloadBusy}
+            className={`theme-text-secondary hover:text-white transition-all duration-200 ease-out active:scale-95 ${downloadBusy ? 'opacity-50 pointer-events-none' : ''}`}
+            onClick={() => navigate('/people')}
+            title="Seguir usuarios"
+          >
+            <Icon name="group" />
+          </button>
+        )}
+        <button
+          ref={notifButtonRef}
+          disabled={downloadBusy}
+          className={`text-xtreme-green animate-pulse transition-transform duration-200 ease-out active:scale-95 ${downloadBusy ? 'opacity-50 pointer-events-none' : ''}`}
+          onClick={() => setNotifOpen(v => !v)}
+        >
+          <div className="relative">
+            <Icon name="notifications_active" />
+            {unreadCount > 0 && (
+              <span className="absolute -top-1.5 -right-1.5 min-w-[16px] h-4 px-1 rounded-full bg-red-500 text-[10px] text-white font-bold flex items-center justify-center">
+                {unreadCount > 9 ? '9+' : unreadCount}
+              </span>
             )}
-            <button
-              ref={notifButtonRef}
-              disabled={downloadBusy}
-              className={`text-xtreme-green animate-pulse transition-transform duration-200 ease-out active:scale-95 ${downloadBusy ? 'opacity-50 pointer-events-none' : ''}`}
-              onClick={() => setNotifOpen(v => !v)}
-            >
-              <div className="relative">
-                <Icon name="notifications_active" />
-                {unreadCount > 0 && (
-                  <span className="absolute -top-1.5 -right-1.5 min-w-[16px] h-4 px-1 rounded-full bg-red-500 text-[10px] text-white font-bold flex items-center justify-center">
-                    {unreadCount > 9 ? '9+' : unreadCount}
-                  </span>
-                )}
-              </div>
-            </button>
           </div>
-        </header>
+        </button>
+      </div>
+    </header>
   )
 
   const renderMiniPlayer = () => (
-        <div
-          className="fixed left-0 right-0 z-[50] px-3 fade-in-up"
-          style={{ bottom: 'calc(max(env(safe-area-inset-bottom), 8px) + 75px)' }}
-          onClick={() => setExpanded(true)}>
-          <div className="rounded-2xl flex items-center p-2.5 relative overflow-hidden player-surface">
-            {isRenderedClipTrack ? (
-              <div className="w-10 h-10 rounded-lg flex-shrink-0 theme-soft border border-white/10 flex items-center justify-center">
-                <Icon name="content_cut" className="text-xtreme-green text-[20px]" />
-              </div>
-            ) : (
-              <img src={currentTrack.thumbnail} alt={currentTrack.title}
-                className="w-10 h-10 rounded-lg flex-shrink-0 object-cover" />
-            )}
-            <div className="flex-1 min-w-0 ml-3">
-              <p className="text-[13px] font-bold text-white truncate">{currentTrack.title}</p>
-              <p className="text-[11px] text-gray-400 truncate">{isRenderedClipTrack ? renderedClipDurationLabel : currentTrack.channel}</p>
-            </div>
-            <div className="flex items-center space-x-2.5 pr-1" onClick={e => e.stopPropagation()}>
-              <button
-                onClick={(e) => {
-                  e.stopPropagation()
-                  togglePlay()
-                }}
-                className="w-10 h-10 rounded-full player-control flex items-center justify-center transition-transform active:scale-95"
-                aria-label={isPlaying ? 'Pausar reproducción' : 'Reanudar reproducción'}
-              >
-                <Icon name={isPlaying ? 'pause' : 'play_arrow'} className="text-[24px]" />
-              </button>
-              <button
-                onClick={(e) => {
-                  e.stopPropagation()
-                  handleClosePlayer()
-                }}
-                className="w-8 h-8 rounded-full player-control text-gray-300 hover:text-white flex items-center justify-center transition-colors"
-                title="Cerrar reproductor"
-                aria-label="Cerrar reproductor"
-              >
-                <Icon name="close" className="text-[18px]" />
-              </button>
-            </div>
-            {isBuffering && (
-              <div className="absolute top-0 left-0 right-0 h-[2px] overflow-hidden">
-                <div className="h-full w-1/3 bg-xtreme-blue/90 animate-[loadingSlide_1s_ease-in-out_infinite]" />
-              </div>
-            )}
-            <div className="absolute bottom-0 left-0 right-0 h-[3px] theme-soft">
-              <div className="h-full bg-gradient-to-r from-xtreme-green to-xtreme-blue transition-all duration-100" style={{ width: `${pct}%` }} />
-            </div>
+    <div
+      className="fixed left-0 right-0 z-[50] px-3 fade-in-up"
+      style={{ bottom: 'calc(max(env(safe-area-inset-bottom), 8px) + 75px)' }}
+      onClick={() => setExpanded(true)}>
+      <div className="rounded-2xl flex items-center p-2.5 relative overflow-hidden player-surface">
+        {isRenderedClipTrack ? (
+          <div className="w-10 h-10 rounded-lg flex-shrink-0 theme-soft border border-white/10 flex items-center justify-center">
+            <Icon name="content_cut" className="text-xtreme-green text-[20px]" />
           </div>
+        ) : (
+          <img src={currentTrack.thumbnail} alt={currentTrack.title}
+            className="w-10 h-10 rounded-lg flex-shrink-0 object-cover" />
+        )}
+        <div className="flex-1 min-w-0 ml-3">
+          <p className="text-[13px] font-bold text-white truncate">{currentTrack.title}</p>
+          <p className="text-[11px] text-gray-400 truncate">{isRenderedClipTrack ? renderedClipDurationLabel : currentTrack.channel}</p>
         </div>
+        <div className="flex items-center space-x-2.5 pr-1" onClick={e => e.stopPropagation()}>
+          <button
+            onClick={(e) => {
+              e.stopPropagation()
+              togglePlay()
+            }}
+            className="w-10 h-10 rounded-full player-control flex items-center justify-center transition-transform active:scale-95"
+            aria-label={isPlaying ? 'Pausar reproducción' : 'Reanudar reproducción'}
+          >
+            <Icon name={isPlaying ? 'pause' : 'play_arrow'} className="text-[24px]" />
+          </button>
+          <button
+            onClick={(e) => {
+              e.stopPropagation()
+              handleClosePlayer()
+            }}
+            className="w-8 h-8 rounded-full player-control text-gray-300 hover:text-white flex items-center justify-center transition-colors"
+            title="Cerrar reproductor"
+            aria-label="Cerrar reproductor"
+          >
+            <Icon name="close" className="text-[18px]" />
+          </button>
+        </div>
+        {isBuffering && (
+          <div className="absolute top-0 left-0 right-0 h-[2px] overflow-hidden">
+            <div className="h-full w-1/3 bg-xtreme-blue/90 animate-[loadingSlide_1s_ease-in-out_infinite]" />
+          </div>
+        )}
+        <div className="absolute bottom-0 left-0 right-0 h-[3px] theme-soft">
+          <div className="h-full bg-gradient-to-r from-xtreme-green to-xtreme-blue transition-all duration-100" style={{ width: `${pct}%` }} />
+        </div>
+      </div>
+    </div>
   )
 
   // Extraído de renderFullScreenPlayer para acotar su complejidad; el JSX es
@@ -1818,730 +1885,736 @@ export default function App() {
   )
 
   const renderFullScreenPlayer = () => (
+    <div
+      className="fixed inset-0 z-[56] flex flex-col text-white overflow-hidden"
+      onTouchStart={handlePlayerTouchStart}
+      onTouchMove={handlePlayerTouchMove}
+      onTouchEnd={handlePlayerTouchEnd}
+      style={{
+        height: '100dvh',
+        // Reemplaza al preventDefault() que no podía funcionar en un listener
+        // passive: le dice al navegador que acá el gesto lo manejamos nosotros,
+        // así el arrastre no compite con el scroll ni con el pull-to-refresh.
+        touchAction: 'none',
+        transform: `translateY(${playerSwipeOffsetY}px)`,
+        transition: playerSwipeDragging
+          ? 'none'
+          : (playerSwipeClosing
+            ? 'transform 170ms cubic-bezier(0.22, 1, 0.36, 1)'
+            : 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)'),
+        willChange: 'transform',
+      }}>
+      <div className="absolute inset-0">
+        {renderPlayerArtworkBackground()}
+      </div>
+      {/* Bigger tap target to close player (top-left, above thumbnail area) */}
+      <button
+        aria-label="Cerrar reproductor"
+        onClick={() => setExpanded(false)}
+        className="absolute top-0 left-0 z-[2] w-[58%] h-[180px] bg-transparent"
+      />
+      <div className="relative z-[4] flex justify-between items-center px-4 py-3">
+        <button
+          onClick={() => setExpanded(false)}
+          className="w-11 h-11 rounded-full player-control text-2xl flex items-center justify-center transition-all active:scale-95"
+        >
+          <Icon name="keyboard_arrow_down" />
+        </button>
+        <div className="text-center">
+          <p className="text-[10px] uppercase tracking-widest text-gray-400 font-bold">{isRenderedClipTrack ? 'Recorte renderizado' : 'Reproduciendo de'}</p>
+          <p className="text-xs font-bold text-white truncate max-w-[200px]">{isRenderedClipTrack ? renderedClipDurationLabel : currentTrack.channel}</p>
+        </div>
+        <button
+          className="w-11 h-11 rounded-full player-control text-2xl flex items-center justify-center transition-all active:scale-95"
+          onClick={(e) => {
+            e.stopPropagation()
+            setPlayerMenuOpen(true)
+          }}
+        >
+          <Icon name="more_vert" />
+        </button>
+      </div>
+
+      <div className="relative z-[5] flex-1 flex items-center justify-center px-8 min-h-0 max-h-[59vh]">
         <div
-          className="fixed inset-0 z-[56] flex flex-col text-white overflow-hidden"
-          onTouchStart={handlePlayerTouchStart}
-          onTouchMove={handlePlayerTouchMove}
-          onTouchEnd={handlePlayerTouchEnd}
+          className="w-full max-w-[340px] aspect-square player-surface-strong rounded-[30px] flex items-center justify-center overflow-hidden"
           style={{
-            height: '100dvh',
-            // Reemplaza al preventDefault() que no podía funcionar en un listener
-            // passive: le dice al navegador que acá el gesto lo manejamos nosotros,
-            // así el arrastre no compite con el scroll ni con el pull-to-refresh.
-            touchAction: 'none',
-            transform: `translateY(${playerSwipeOffsetY}px)`,
-            transition: playerSwipeDragging
-              ? 'none'
-              : (playerSwipeClosing
-                ? 'transform 170ms cubic-bezier(0.22, 1, 0.36, 1)'
-                : 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)'),
+            animation: isPlaying ? 'xtmArtFloat 5.5s ease-in-out infinite' : 'none',
             willChange: 'transform',
-          }}>
-          <div className="absolute inset-0">
-            {renderPlayerArtworkBackground()}
+          }}
+        >
+          {renderPlayerArtwork()}
+        </div>
+      </div>
+
+      <div className="relative z-[6] px-6 pb-16">
+        <div className="flex items-end justify-between mb-5">
+          <div className="min-w-0 flex-1 pr-4">
+            <h2 className="text-2xl font-bold text-white truncate">{currentTrack.title}</h2>
+            <p className="text-gray-400 text-base truncate">{isRenderedClipTrack ? renderedClipDurationLabel : currentTrack.channel}</p>
           </div>
-          {/* Bigger tap target to close player (top-left, above thumbnail area) */}
-          <button
-            aria-label="Cerrar reproductor"
-            onClick={() => setExpanded(false)}
-            className="absolute top-0 left-0 z-[2] w-[58%] h-[180px] bg-transparent"
-          />
-          <div className="relative z-[4] flex justify-between items-center px-4 py-3">
-            <button
-              onClick={() => setExpanded(false)}
-              className="w-11 h-11 rounded-full player-control text-2xl flex items-center justify-center transition-all active:scale-95"
-            >
-              <Icon name="keyboard_arrow_down" />
-            </button>
-            <div className="text-center">
-              <p className="text-[10px] uppercase tracking-widest text-gray-400 font-bold">{isRenderedClipTrack ? 'Recorte renderizado' : 'Reproduciendo de'}</p>
-              <p className="text-xs font-bold text-white truncate max-w-[200px]">{isRenderedClipTrack ? renderedClipDurationLabel : currentTrack.channel}</p>
-            </div>
-            <button
-              className="w-11 h-11 rounded-full player-control text-2xl flex items-center justify-center transition-all active:scale-95"
-              onClick={(e) => {
-                e.stopPropagation()
-                setPlayerMenuOpen(true)
-              }}
-            >
-              <Icon name="more_vert" />
-            </button>
-          </div>
-
-          <div className="relative z-[5] flex-1 flex items-center justify-center px-8 min-h-0">
-            <div
-              className="w-full max-w-[340px] aspect-square player-surface-strong rounded-[30px] flex items-center justify-center overflow-hidden"
-              style={{
-                animation: isPlaying ? 'xtmArtFloat 5.5s ease-in-out infinite' : 'none',
-                willChange: 'transform',
-              }}
-            >
-              {renderPlayerArtwork()}
-            </div>
-          </div>
-
-          <div className="relative z-[5] px-6 pb-16">
-            <div className="flex items-end justify-between mb-5">
-              <div className="min-w-0 flex-1 pr-4">
-                <h2 className="text-2xl font-bold text-white truncate">{currentTrack.title}</h2>
-                <p className="text-gray-400 text-base truncate">{isRenderedClipTrack ? renderedClipDurationLabel : currentTrack.channel}</p>
-              </div>
-              {!isRenderedClipTrack && (
-                <div className="flex items-center gap-2 mb-1">
-                  <button
-                    onClick={toggleCommentsPanel}
-                    className={`text-3xl transition-colors ${playerCommentsOpen ? 'text-xtreme-blue' : 'text-gray-500'}`}
-                    title="Comentarios privados"
-                    aria-label="Comentarios privados"
-                  >
-                    <Icon name="sticky_note_2" />
-                  </button>
-                  <button
-                    onClick={() => { toggleLike(currentTrack) }}
-                    className={`text-3xl transition-colors ${isLiked(currentTrack.id) ? 'text-xtreme-green' : 'text-gray-500'}`}
-                    title="Me gusta"
-                    aria-label="Me gusta"
-                  >
-                    <Icon name={isLiked(currentTrack.id) ? 'favorite' : 'favorite_border'} />
-                  </button>
-                </div>
-              )}
-            </div>
-
-            <div className="mb-4 rounded-2xl player-surface px-3 py-3">
-              <input type="range" min={0} max={duration || 1} step={1} value={progress}
-                onChange={e => seek(Number(e.target.value))}
-                className="w-full h-1 rounded-full player-range cursor-pointer"
-                style={{ appearance: 'none', background: `linear-gradient(to right, var(--accent) ${pct}%, var(--bg-soft) ${pct}%)` }}
-              />
-              <div className="flex justify-between text-[11px] text-gray-400 font-mono mt-1">
-                <span>{formatTime(progress)}</span>
-                <span>{formatTime(duration)}</span>
-              </div>
-            </div>
-
-            <div className="flex items-center justify-center gap-4">
-              <button onClick={prev} className="w-12 h-12 rounded-full player-control text-4xl active:opacity-50 transition-opacity flex items-center justify-center"><Icon name="skip_previous" /></button>
-              <button onClick={togglePlay}
-                className="w-16 h-16 rounded-full flex items-center justify-center shadow-[0_0_30px_rgba(0,0,232,0.4),inset_0_1px_0_rgba(255,255,255,0.25)] hover:scale-105 active:scale-95 transition-transform bg-gradient-to-br from-xtreme-blue to-[#3d3dff]">
-                <Icon
-                  name={isBuffering ? 'autorenew' : (isPlaying ? 'pause' : 'play_arrow')}
-                  className={`text-white ${isBuffering ? 'text-3xl animate-spin' : 'text-4xl'}`}
-                />
+          {!isRenderedClipTrack && (
+            <div className="flex items-center gap-2 mb-1">
+              <button
+                onClick={toggleCommentsPanel}
+                className={`text-3xl transition-colors ${playerCommentsOpen ? 'text-xtreme-blue' : 'text-gray-500'}`}
+                title="Comentarios privados"
+                aria-label="Comentarios privados"
+              >
+                <Icon name="sticky_note_2" />
               </button>
-              <button onClick={next} className="w-12 h-12 rounded-full player-control text-4xl active:opacity-50 transition-opacity flex items-center justify-center"><Icon name="skip_next" /></button>
+              <button
+                onClick={() => { toggleLike(currentTrack) }}
+                className={`text-3xl transition-colors ${isLiked(currentTrack.id) ? 'text-xtreme-green' : 'text-gray-500'}`}
+                title="Me gusta"
+                aria-label="Me gusta"
+              >
+                <Icon name={isLiked(currentTrack.id) ? 'favorite' : 'favorite_border'} />
+              </button>
             </div>
-            <div className="mt-3 h-[2px] w-full rounded-full overflow-hidden bg-transparent">
-              {isBuffering && (
-                <>
-                  <div className="absolute" />
-                  <div className="h-full w-full bg-white/15">
-                    <div className="h-full w-1/4 bg-xtreme-green animate-[loadingSlide_1s_ease-in-out_infinite]" />
-                  </div>
-                </>
-              )}
-            </div>
-            {isBuffering && (
-              <p className="mt-0 mb-2 text-center text-xs text-gray-300">Cargando audio...</p>
-            )}
+          )}
+        </div>
 
-            {!isRenderedClipTrack && playerCommentsOpen && renderCommentsPanel()}
+        <div className="mb-4 rounded-2xl player-surface px-3 py-3">
+          <input type="range" min={0} max={duration || 1} step={1} value={progress}
+            onChange={e => seek(Number(e.target.value))}
+            className="w-full h-1 rounded-full player-range cursor-pointer"
+            style={{ appearance: 'none', background: `linear-gradient(to right, var(--accent) ${pct}%, var(--bg-soft) ${pct}%)` }}
+          />
+          <div className="flex justify-between text-[11px] text-gray-400 font-mono mt-1">
+            <span>{formatTime(progress)}</span>
+            <span>{formatTime(duration)}</span>
           </div>
         </div>
+
+        <div className="flex items-center justify-center gap-4">
+          {!hideTrackNav && (
+            <button onClick={prev} className="w-12 h-12 rounded-full player-control text-4xl active:opacity-50 transition-opacity flex items-center justify-center"><Icon name="skip_previous" /></button>
+          )}
+          <button onClick={togglePlay}
+            className="w-16 h-16 rounded-full flex items-center justify-center shadow-[0_0_30px_rgba(0,0,232,0.4),inset_0_1px_0_rgba(255,255,255,0.25)] hover:scale-105 active:scale-95 transition-transform bg-gradient-to-br from-xtreme-blue to-[#3d3dff]">
+            <Icon
+              name={isBuffering ? 'autorenew' : (isPlaying ? 'pause' : 'play_arrow')}
+              className={`text-white ${isBuffering ? 'text-3xl animate-spin' : 'text-4xl'}`}
+            />
+          </button>
+          {!hideTrackNav && (
+            <button onClick={next} className="w-12 h-12 rounded-full player-control text-4xl active:opacity-50 transition-opacity flex items-center justify-center"><Icon name="skip_next" /></button>
+          )}
+        </div>
+        <div className="mt-3 h-[2px] w-full rounded-full overflow-hidden bg-transparent">
+          {isBuffering && (
+            <>
+              <div className="absolute" />
+              <div className="h-full w-full bg-white/15">
+                <div className="h-full w-1/4 bg-xtreme-green animate-[loadingSlide_1s_ease-in-out_infinite]" />
+              </div>
+            </>
+          )}
+        </div>
+        {isBuffering && (
+          <p className="mt-0 mb-2 text-center text-xs text-gray-300">Cargando audio...</p>
+        )}
+
+        {!isRenderedClipTrack && playerCommentsOpen && renderCommentsPanel()}
+      </div>
+    </div>
   )
 
   const renderPlayerMenu = () => (
-        <div className="fixed inset-0 z-[95] flex flex-col justify-end">
-          <Backdrop className="absolute inset-0 bg-black/60" onClose={() => setPlayerMenuOpen(false)} />
-          <div className="relative liquid-glass-strong rounded-t-2xl text-white py-3 pb-[calc(max(env(safe-area-inset-bottom),12px)+76px)]">
-            {([
-              ...(canEditPlaylist ? [{ icon: 'playlist_add', label: 'Agregar a Playlist', action: () => { setPlayerMenuOpen(false); setTimeout(() => setPlayerPlaylistOpen(true), 50) } }] : []),
-              { icon: 'queue_music', label: 'Agregar a cola', action: () => { usePlayerStore.setState(s => ({ queue: [...s.queue, { ...currentTrack }] })); setPlayerMenuOpen(false); showPlayerToast('Añadida a la cola') } },
-              ...(canLikeTrack ? [{ icon: isLiked(currentTrack.id) ? 'favorite' : 'favorite_border', label: isLiked(currentTrack.id) ? 'Quitar de Me Gusta' : 'Guardar en Me Gusta', action: () => { toggleLike(currentTrack); setPlayerMenuOpen(false) } }] : []),
-            ] as { icon: string; label: string; action: () => void }[]).map(item => (
-              <button key={item.label} onClick={item.action}
-                className="w-full flex items-center space-x-4 px-6 py-3.5 hover:bg-white/5 transition-colors">
-                <Icon name={item.icon} className="text-xl text-gray-300" />
-                <span className="font-semibold">{item.label}</span>
-              </button>
-            ))}
-          </div>
-        </div>
+    <div className="fixed inset-0 z-[95] flex flex-col justify-end">
+      <Backdrop className="absolute inset-0 bg-black/60" onClose={() => setPlayerMenuOpen(false)} />
+      <div className="relative liquid-glass-strong rounded-t-2xl text-white py-3 pb-[calc(max(env(safe-area-inset-bottom),12px)+76px)]">
+        {([
+          ...(canEditPlaylist ? [{ icon: 'playlist_add', label: 'Agregar a Playlist', action: () => { setPlayerMenuOpen(false); setTimeout(() => setPlayerPlaylistOpen(true), 50) } }] : []),
+          { icon: 'queue_music', label: 'Agregar a cola', action: () => { usePlayerStore.setState(s => ({ queue: [...s.queue, { ...currentTrack }] })); setPlayerMenuOpen(false); showPlayerToast('Añadida a la cola') } },
+          ...(canLikeTrack ? [{ icon: isLiked(currentTrack.id) ? 'favorite' : 'favorite_border', label: isLiked(currentTrack.id) ? 'Quitar de Me Gusta' : 'Guardar en Me Gusta', action: () => { toggleLike(currentTrack); setPlayerMenuOpen(false) } }] : []),
+        ] as { icon: string; label: string; action: () => void }[]).map(item => (
+          <button key={item.label} onClick={item.action}
+            className="w-full flex items-center space-x-4 px-6 py-3.5 hover:bg-white/5 transition-colors">
+            <Icon name={item.icon} className="text-xl text-gray-300" />
+            <span className="font-semibold">{item.label}</span>
+          </button>
+        ))}
+      </div>
+    </div>
   )
 
   const renderPlayerPlaylistDialog = () => (
-        <div className="fixed inset-0 z-[95] flex flex-col justify-end">
-          <Backdrop className="absolute inset-0 bg-black/60" onClose={() => setPlayerPlaylistOpen(false)} />
-          <div className="relative liquid-glass-strong rounded-t-2xl text-white p-5 pb-[calc(max(env(safe-area-inset-bottom),12px)+76px)] max-h-[70vh] overflow-y-auto no-scrollbar">
-            <h3 className="font-bold text-lg mb-4">Agregar a Playlist</h3>
-            <div className="flex items-center space-x-2 mb-4">
-              <input value={playerNewPL} onChange={e => setPlayerNewPL(e.target.value)}
-                onKeyDown={e => { if (e.key === 'Enter' && playerNewPL.trim()) { createPlaylist(playerNewPL.trim(), currentTrack); setPlayerNewPL(''); setPlayerPlaylistOpen(false); showPlayerToast('Playlist creada ✓') } }}
-                placeholder="Nueva playlist..."
-                className="flex-1 bg-[#222] rounded-lg px-4 py-2.5 text-sm text-white outline-none border border-gray-700 focus:border-xtreme-green" />
-              <button onClick={() => { if (playerNewPL.trim()) { createPlaylist(playerNewPL.trim(), currentTrack); setPlayerNewPL(''); setPlayerPlaylistOpen(false); showPlayerToast('Playlist creada ✓') } }}
-                className="btn-base btn-primary p-2.5 rounded-lg font-bold"><Icon name="add" /></button>
-            </div>
-            <div className="space-y-1">
-              {playlists.map(pl => (
-                <button key={pl.id} onClick={() => { addToPlaylist(pl.id, currentTrack); setPlayerPlaylistOpen(false); showPlayerToast('Agregada ✓') }}
-                  className="w-full flex items-center space-x-3 p-2.5 rounded-xl hover:bg-[#1f1f1f] transition-colors">
-                  <div className="w-10 h-10 bg-[#282828] rounded flex items-center justify-center flex-shrink-0">
-                    <Icon name="queue_music" className="text-xtreme-blue text-lg" />
-                  </div>
-                  <div className="text-left">
-                    <p className="font-semibold text-sm">{pl.name}</p>
-                    <p className="text-xs text-gray-500">{pl.tracks.length} canciones</p>
-                  </div>
-                </button>
-              ))}
-            </div>
-          </div>
+    <div className="fixed inset-0 z-[95] flex flex-col justify-end">
+      <Backdrop className="absolute inset-0 bg-black/60" onClose={() => setPlayerPlaylistOpen(false)} />
+      <div className="relative liquid-glass-strong rounded-t-2xl text-white p-5 pb-[calc(max(env(safe-area-inset-bottom),12px)+76px)] max-h-[70vh] overflow-y-auto no-scrollbar">
+        <h3 className="font-bold text-lg mb-4">Agregar a Playlist</h3>
+        <div className="flex items-center space-x-2 mb-4">
+          <input value={playerNewPL} onChange={e => setPlayerNewPL(e.target.value)}
+            onKeyDown={e => { if (e.key === 'Enter' && playerNewPL.trim()) { createPlaylist(playerNewPL.trim(), currentTrack); setPlayerNewPL(''); setPlayerPlaylistOpen(false); showPlayerToast('Playlist creada ✓') } }}
+            placeholder="Nueva playlist..."
+            className="flex-1 bg-[#222] rounded-lg px-4 py-2.5 text-sm text-white outline-none border border-gray-700 focus:border-xtreme-green" />
+          <button onClick={() => { if (playerNewPL.trim()) { createPlaylist(playerNewPL.trim(), currentTrack); setPlayerNewPL(''); setPlayerPlaylistOpen(false); showPlayerToast('Playlist creada ✓') } }}
+            className="btn-base btn-primary p-2.5 rounded-lg font-bold"><Icon name="add" /></button>
         </div>
+        <div className="space-y-1">
+          {playlists.map(pl => (
+            <button key={pl.id} onClick={() => { addToPlaylist(pl.id, currentTrack); setPlayerPlaylistOpen(false); showPlayerToast('Agregada ✓') }}
+              className="w-full flex items-center space-x-3 p-2.5 rounded-xl hover:bg-[#1f1f1f] transition-colors">
+              <div className="w-10 h-10 bg-[#282828] rounded flex items-center justify-center flex-shrink-0">
+                <Icon name="queue_music" className="text-xtreme-blue text-lg" />
+              </div>
+              <div className="text-left">
+                <p className="font-semibold text-sm">{pl.name}</p>
+                <p className="text-xs text-gray-500">{pl.tracks.length} canciones</p>
+              </div>
+            </button>
+          ))}
+        </div>
+      </div>
+    </div>
   )
 
   const renderNotifPanel = () => (
-        <div ref={notifPanelRef} className="fixed top-[56px] right-2 left-2 sm:left-auto sm:w-[390px] theme-dropdown-layer liquid-glass-strong rounded-2xl shadow-2xl overflow-hidden">
-          <div className="px-4 py-3 border-b border-gray-800 flex items-center justify-between">
-            <p className="font-bold">Notificaciones</p>
-            <div className="flex items-center gap-2">
-              {pendingNotifications.length > 0 && (
-                <button
-                  className="px-2.5 py-1 rounded-md bg-[#2a2a2f] text-gray-200 text-xs font-bold disabled:opacity-60"
-                  onClick={() => void handleClearNotifications()}
-                  disabled={clearingNotifications}
-                >
-                  {clearingNotifications ? 'Limpiando...' : 'Limpiar'}
-                </button>
-              )}
-              <button className="text-gray-400 hover:text-white" onClick={() => setNotifOpen(false)}>
-                <Icon name="close" />
-              </button>
-            </div>
-          </div>
-          <div className="max-h-[55vh] overflow-y-auto no-scrollbar">
-            {pendingNotifications.length === 0 ? (
-              <p className="text-sm text-gray-400 p-4">No tienes notificaciones nuevas.</p>
-            ) : (
-              pendingNotifications.map((n) => (
-                <div
-                  key={n.id}
-                  className="p-4 border-b border-gray-900 theme-pressable cursor-pointer"
-                  onClick={() => void handleNotificationOpen(n)}
-                >
-                  <p className="text-sm font-bold text-white">{n.title}</p>
-                  <p className="text-xs text-gray-400 mt-1">{n.message}</p>
-                  {/* Responder una invitacion que YA recibiste no depende de
+    <div ref={notifPanelRef} className="fixed top-[56px] right-2 left-2 sm:left-auto sm:w-[390px] theme-dropdown-layer liquid-glass-strong rounded-2xl shadow-2xl overflow-hidden">
+      <div className="px-4 py-3 border-b border-gray-800 flex items-center justify-between">
+        <p className="font-bold">Notificaciones</p>
+        <div className="flex items-center gap-2">
+          {pendingNotifications.length > 0 && (
+            <button
+              className="px-2.5 py-1 rounded-md bg-[#2a2a2f] text-gray-200 text-xs font-bold disabled:opacity-60"
+              onClick={() => void handleClearNotifications()}
+              disabled={clearingNotifications}
+            >
+              {clearingNotifications ? 'Limpiando...' : 'Limpiar'}
+            </button>
+          )}
+          <button className="text-gray-400 hover:text-white" onClick={() => setNotifOpen(false)}>
+            <Icon name="close" />
+          </button>
+        </div>
+      </div>
+      <div className="max-h-[55vh] overflow-y-auto no-scrollbar">
+        {pendingNotifications.length === 0 ? (
+          <p className="text-sm text-gray-400 p-4">No tienes notificaciones nuevas.</p>
+        ) : (
+          pendingNotifications.map((n) => (
+            <div
+              key={n.id}
+              className="p-4 border-b border-gray-900 theme-pressable cursor-pointer"
+              onClick={() => void handleNotificationOpen(n)}
+            >
+              <p className="text-sm font-bold text-white">{n.title}</p>
+              <p className="text-xs text-gray-400 mt-1">{n.message}</p>
+              {/* Responder una invitacion que YA recibiste no depende de
                       gen_playlist_share (ese permiso es para compartir): sin esto, un
                       rol sin ese permiso veia la notificacion pero no podia aceptarla
                       nunca, y la playlist jamas llegaba a Compartidas. */}
-                  {n.type === 'PLAYLIST_SHARED' && n.payload?.shareId && (
-                    <div className="flex items-center gap-2 mt-3">
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          void handleShareResponse(n, 'accept')
-                        }}
-                        className="btn-base btn-primary px-3 py-1.5 rounded-lg text-xs font-bold disabled:opacity-60"
-                        disabled={!!notificationActionIds[String(n.id)]}
-                      >
-                        Aceptar
-                      </button>
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          void handleShareResponse(n, 'reject')
-                        }}
-                        className="px-3 py-1.5 rounded-lg bg-[#2a2a2f] text-gray-200 text-xs font-bold disabled:opacity-60"
-                        disabled={!!notificationActionIds[String(n.id)]}
-                      >
-                        Rechazar
-                      </button>
-                    </div>
-                  )}
-                  {n.payload?.promotionId && (
-                    <div className="flex items-center gap-2 mt-3">
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          void openPromotionFromNotification(n)
-                        }}
-                        className="btn-base btn-primary px-3 py-1.5 rounded-lg text-xs font-bold"
-                      >
-                        {promotionPreviewLoadingId === String(n.id) ? 'Cargando...' : 'Ver'}
-                      </button>
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          void closePromotionNotification(n)
-                        }}
-                        className="px-3 py-1.5 rounded-lg bg-[#2a2a2f] text-gray-200 text-xs font-bold"
-                      >
-                        Cerrar
-                      </button>
-                    </div>
-                  )}
+              {n.type === 'PLAYLIST_SHARED' && n.payload?.shareId && (
+                <div className="flex items-center gap-2 mt-3">
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      void handleShareResponse(n, 'accept')
+                    }}
+                    className="btn-base btn-primary px-3 py-1.5 rounded-lg text-xs font-bold disabled:opacity-60"
+                    disabled={!!notificationActionIds[String(n.id)]}
+                  >
+                    Aceptar
+                  </button>
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      void handleShareResponse(n, 'reject')
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-[#2a2a2f] text-gray-200 text-xs font-bold disabled:opacity-60"
+                    disabled={!!notificationActionIds[String(n.id)]}
+                  >
+                    Rechazar
+                  </button>
                 </div>
-              ))
-            )}
-          </div>
-        </div>
+              )}
+              {n.payload?.promotionId && (
+                <div className="flex items-center gap-2 mt-3">
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      void openPromotionFromNotification(n)
+                    }}
+                    className="btn-base btn-primary px-3 py-1.5 rounded-lg text-xs font-bold"
+                  >
+                    {promotionPreviewLoadingId === String(n.id) ? 'Cargando...' : 'Ver'}
+                  </button>
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      void closePromotionNotification(n)
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-[#2a2a2f] text-gray-200 text-xs font-bold"
+                  >
+                    Cerrar
+                  </button>
+                </div>
+              )}
+            </div>
+          ))
+        )}
+      </div>
+    </div>
   )
 
   // El panel de Ajustes tenía 4 vistas mutuamente excluyentes metidas en un
   // solo ternario anidado — cada una en su propio const para que Sonar la
   // puntúe aparte (mismo criterio del resto de la limpieza de Sonar).
   const renderSettingsMain = () => (
-            <div className="space-y-5 pb-28">
-              <div className="sticky top-0 liquid-glass z-10 px-4 pt-3 pb-3 flex items-center gap-2">
-                <button
-                  onClick={() => closeSettingsPanel()}
-                  className="w-9 h-9 rounded-full theme-soft theme-pressable flex items-center justify-center shrink-0"
-                  aria-label="Cerrar"
-                >
-                  <Icon name="arrow_back" />
-                </button>
-                <h1 className="text-lg font-bold truncate flex-1">Perfil</h1>
-              </div>
+    <div className="space-y-5 pb-28">
+      <div className="sticky top-0 liquid-glass z-10 px-4 pt-3 pb-3 flex items-center gap-2">
+        <button
+          onClick={() => closeSettingsPanel()}
+          className="w-9 h-9 rounded-full theme-soft theme-pressable flex items-center justify-center shrink-0"
+          aria-label="Cerrar"
+        >
+          <Icon name="arrow_back" />
+        </button>
+        <h1 className="text-lg font-bold truncate flex-1">Perfil</h1>
+      </div>
 
-              <div className="px-4 flex items-center gap-4">
-                <button
-                  onClick={() => canEditProfile && avatarFileInputRef.current?.click()}
-                  disabled={uploadingAvatar || !canEditProfile}
-                  className="relative w-20 h-20 shrink-0"
-                  aria-label="Cambiar avatar"
-                >
-                  <Avatar
-                    src={resolveAvatarUrl(authUser?.avatarUrl)}
-                    label={authUser?.username || `${authUser?.name || ''} ${authUser?.lastName || ''}`.trim() || '?'}
-                    size={80}
-                    uploading={uploadingAvatar}
-                  />
-                  {!uploadingAvatar && canEditProfile && (
-                    <span className="absolute bottom-0 right-0 w-7 h-7 rounded-full bg-xtreme-green text-black flex items-center justify-center border-2 border-black/40">
-                      <Icon name="photo_camera" className="text-[14px]" />
+      <div className="px-4 flex items-center gap-4">
+        <button
+          onClick={() => canEditProfile && avatarFileInputRef.current?.click()}
+          disabled={uploadingAvatar || !canEditProfile}
+          className="relative w-20 h-20 shrink-0"
+          aria-label="Cambiar avatar"
+        >
+          <Avatar
+            src={resolveAvatarUrl(authUser?.avatarUrl)}
+            label={authUser?.username || `${authUser?.name || ''} ${authUser?.lastName || ''}`.trim() || '?'}
+            size={80}
+            uploading={uploadingAvatar}
+          />
+          {!uploadingAvatar && canEditProfile && (
+            <span className="absolute bottom-0 right-0 w-7 h-7 rounded-full bg-xtreme-green text-black flex items-center justify-center border-2 border-black/40">
+              <Icon name="photo_camera" className="text-[14px]" />
+            </span>
+          )}
+        </button>
+        <input
+          ref={avatarFileInputRef}
+          type="file"
+          accept="image/*"
+          className="hidden"
+          onChange={(e) => void handleAvatarPick(e.target.files?.[0] || null)}
+        />
+        <div className="min-w-0">
+          <p className="text-xl font-black truncate">
+            {authUser?.name} {authUser?.lastName}
+          </p>
+          {authUser?.username && <p className="text-sm text-gray-400 truncate">@{authUser.username}</p>}
+        </div>
+      </div>
+
+      <div className="px-3 space-y-5">
+        {([
+          {
+            title: 'Cuenta',
+            items: [
+              { key: 'profile', visible: true, icon: 'person', label: 'Editar perfil', onClick: () => openProfileEditor() },
+              { key: 'theme', visible: canChangeTheme, icon: 'palette', label: 'Cambiar tema', onClick: () => openSettingsView('themes') },
+              { key: 'mfa', visible: hasPermission('user_mfa'), icon: 'shield', label: 'Seguridad MFA', onClick: () => void openMfaSettings() },
+              { key: 'sessions', visible: hasPermission('user_manage_sessions'), icon: 'devices', label: 'Sesiones activas', onClick: () => void openSessionsSettings() },
+            ],
+          },
+          {
+            title: 'XTM',
+            items: [
+              { key: 'library', visible: canCustomLibrary, icon: 'label', label: 'Biblioteca Personalizada', onClick: () => navigate('/library/categories') },
+              { key: 'membership', visible: !isRoot && hasPermission('user_membership'), icon: 'workspace_premium', label: 'Membresía', onClick: () => navigate('/membership') },
+              // "Promociones DJ" es el Centro de Promociones (gestión: editar,
+              // liberar/rechazar) — un INSTRUCTOR nunca gestiona promociones,
+              // solo las compra desde el perfil del DJ, así que no debe verlo
+              // acá aunque dj_promotion_view (permiso también usado para ver
+              // carpetas públicas) esté activo en su rol.
+              { key: 'dj-promotions', visible: authUser?.role !== 'INSTRUCTOR' && hasPermission('dj_promotion_view'), icon: 'campaign', label: 'Promociones DJ', onClick: () => navigate('/dj/promotions') },
+            ],
+          },
+          {
+            title: 'Promociones',
+            items: [
+              { key: 'promotion-types', visible: hasPermission('gen_promotion_type_list'), icon: 'sell', label: 'Tipo de Promoción', onClick: () => navigate('/admin/promotion-types') },
+              { key: 'promotion-price-configs', visible: hasPermission('gen_promotion_type_list'), icon: 'price_change', label: 'Configuración Precio Promoción', onClick: () => navigate('/admin/promotion-price-configs') },
+            ],
+          },
+          {
+            title: 'Reportes',
+            items: [
+              { key: 'reports', visible: hasPermission('gen_reports'), icon: 'summarize', label: 'Reportes', onClick: () => navigate('/admin/reports') },
+            ],
+          },
+          {
+            // Temporal, para diagnosticar los cortes de audio en la clase. Como
+            // PWA instalada no hay barra de direcciones, así que la pantalla
+            // tiene que ser alcanzable desde el menú.
+            title: 'Diagnóstico',
+            items: [
+              // Visible para admins, y para CUALQUIER rol en el dispositivo donde
+              // el diagnóstico esté activado. El corte de audio se reproduce con
+              // el perfil instructor y con el teléfono bloqueado: sin esto, quien
+              // hace la prueba no tiene forma de abrir el log (en la PWA no hay
+              // barra de direcciones). Apagado por defecto, así que un instructor
+              // normal nunca lo ve.
+              { key: 'player-diagnostics', visible: authUser?.role === 'ROOT' || authUser?.role === 'ADMINISTRADOR' || isPlayerDiagEnabled(), icon: 'monitor_heart', label: 'Diagnóstico del player', onClick: () => navigate('/debug/player') },
+            ],
+          },
+          {
+            title: 'Administración',
+            items: [
+              { key: 'users', visible: hasPermission('gen_users_list'), icon: 'groups', label: 'Usuarios', onClick: () => navigate('/admin/users') },
+              { key: 'online-users', visible: hasPermission('gen_users_sessions'), icon: 'wifi_tethering', label: 'Usuarios conectados', onClick: () => navigate('/admin/online-users') },
+              { key: 'permissions', visible: hasPermission('gen_permissions_admin'), icon: 'key', label: 'Permisos', onClick: () => navigate('/admin/permissions') },
+              { key: 'membership-requests', visible: hasPermission('gen_validate_payment_membership'), icon: 'fact_check', label: 'Revisión de membresía', onClick: () => navigate('/admin/membership/requests') },
+              { key: 'membership-config', visible: hasPermission('gen_validate_payment_membership'), icon: 'workspace_premium', label: 'Configuración de membresía', onClick: () => navigate('/admin/membership/config') },
+              { key: 'membership-payment-types', visible: hasPermission('gen_validate_payment_membership'), icon: 'payment', label: 'Tipos de pago (membresía)', onClick: () => navigate('/admin/membership/payment-types') },
+              { key: 'setting-xb-music', visible: hasPermission('gen_validate_payment_membership'), icon: 'settings', label: 'Configuración general', onClick: () => navigate('/admin/settings/general') },
+              { key: 'billing-rates', visible: hasPermission('gen_billing_rate_list'), icon: 'currency_exchange', label: 'Tasas de cambio', onClick: () => navigate('/admin/billing-rates') },
+              { key: 'billing-rate-sync', visible: hasPermission('gen_billing_rate_automatic'), icon: 'update', label: 'Configuración Tasa Automática', onClick: () => navigate('/admin/billing-rate-sync') },
+              { key: 'bank-accounts', visible: hasPermission('gen_bank_account_list'), icon: 'account_balance', label: 'Cuentas bancarias', onClick: () => navigate('/admin/bank-accounts') },
+              { key: 'currencies', visible: hasPermission('gen_currency_list'), icon: 'payments', label: 'Monedas', onClick: () => navigate('/admin/currencies') },
+              { key: 'banks', visible: hasPermission('gen_bank_list'), icon: 'account_balance_wallet', label: 'Bancos', onClick: () => navigate('/admin/banks') },
+              { key: 'app-versions', visible: hasPermission('gen_app_versions_view'), icon: 'new_releases', label: 'Versiones App', onClick: () => navigate('/admin/app-versions') },
+            ],
+          },
+        ] as { title: string; items: { key: string; visible: boolean; icon: string; label: string; onClick: () => void }[] }[]).map((section) => {
+          const visibleItems = section.items.filter((item) => item.visible)
+          if (visibleItems.length === 0) return null
+          return (
+            <div key={section.title}>
+              <h3 className="text-xs font-bold uppercase tracking-wider theme-text-secondary mb-2 px-1">{section.title}</h3>
+              <div className="theme-surface border border-white/10 rounded-2xl divide-y divide-white/10 overflow-hidden">
+                {visibleItems.map((item) => (
+                  <button
+                    key={item.key}
+                    onClick={item.onClick}
+                    className="w-full flex items-center gap-3 px-4 py-3 text-left transition-colors duration-150 ease-out active:scale-[0.99] hover:bg-white/5"
+                  >
+                    <span className="w-9 h-9 rounded-xl theme-soft flex items-center justify-center shrink-0">
+                      <Icon name={item.icon} className="text-lg theme-text-secondary" />
                     </span>
-                  )}
-                </button>
-                <input
-                  ref={avatarFileInputRef}
-                  type="file"
-                  accept="image/*"
-                  className="hidden"
-                  onChange={(e) => void handleAvatarPick(e.target.files?.[0] || null)}
-                />
-                <div className="min-w-0">
-                  <p className="text-xl font-black truncate">
-                    {authUser?.name} {authUser?.lastName}
-                  </p>
-                  {authUser?.username && <p className="text-sm text-gray-400 truncate">@{authUser.username}</p>}
-                </div>
-              </div>
-
-              <div className="px-3 space-y-5">
-                {([
-                  {
-                    title: 'Cuenta',
-                    items: [
-                      { key: 'profile', visible: true, icon: 'person', label: 'Editar perfil', onClick: () => openProfileEditor() },
-                      { key: 'theme', visible: canChangeTheme, icon: 'palette', label: 'Cambiar tema', onClick: () => openSettingsView('themes') },
-                      { key: 'mfa', visible: hasPermission('user_mfa'), icon: 'shield', label: 'Seguridad MFA', onClick: () => void openMfaSettings() },
-                      { key: 'sessions', visible: hasPermission('user_manage_sessions'), icon: 'devices', label: 'Sesiones activas', onClick: () => void openSessionsSettings() },
-                    ],
-                  },
-                  {
-                    title: 'XTM',
-                    items: [
-                      { key: 'library', visible: canCustomLibrary, icon: 'label', label: 'Biblioteca Personalizada', onClick: () => navigate('/library/categories') },
-                      { key: 'membership', visible: !isRoot && hasPermission('user_membership'), icon: 'workspace_premium', label: 'Membresía', onClick: () => navigate('/membership') },
-                      // "Promociones DJ" es el Centro de Promociones (gestión: editar,
-                      // liberar/rechazar) — un INSTRUCTOR nunca gestiona promociones,
-                      // solo las compra desde el perfil del DJ, así que no debe verlo
-                      // acá aunque dj_promotion_view (permiso también usado para ver
-                      // carpetas públicas) esté activo en su rol.
-                      { key: 'dj-promotions', visible: authUser?.role !== 'INSTRUCTOR' && hasPermission('dj_promotion_view'), icon: 'campaign', label: 'Promociones DJ', onClick: () => navigate('/dj/promotions') },
-                    ],
-                  },
-                  {
-                    title: 'Promociones',
-                    items: [
-                      { key: 'promotion-types', visible: hasPermission('gen_promotion_type_list'), icon: 'sell', label: 'Tipo de Promoción', onClick: () => navigate('/admin/promotion-types') },
-                      { key: 'promotion-price-configs', visible: hasPermission('gen_promotion_type_list'), icon: 'price_change', label: 'Configuración Precio Promoción', onClick: () => navigate('/admin/promotion-price-configs') },
-                    ],
-                  },
-                  {
-                    title: 'Reportes',
-                    items: [
-                      { key: 'reports', visible: hasPermission('gen_reports'), icon: 'summarize', label: 'Reportes', onClick: () => navigate('/admin/reports') },
-                    ],
-                  },
-                  {
-                    // Temporal, para diagnosticar los cortes de audio en la clase. Como
-                    // PWA instalada no hay barra de direcciones, así que la pantalla
-                    // tiene que ser alcanzable desde el menú.
-                    title: 'Diagnóstico',
-                    items: [
-                      // Visible para admins, y para CUALQUIER rol en el dispositivo donde
-                      // el diagnóstico esté activado. El corte de audio se reproduce con
-                      // el perfil instructor y con el teléfono bloqueado: sin esto, quien
-                      // hace la prueba no tiene forma de abrir el log (en la PWA no hay
-                      // barra de direcciones). Apagado por defecto, así que un instructor
-                      // normal nunca lo ve.
-                      { key: 'player-diagnostics', visible: authUser?.role === 'ROOT' || authUser?.role === 'ADMINISTRADOR' || isPlayerDiagEnabled(), icon: 'monitor_heart', label: 'Diagnóstico del player', onClick: () => navigate('/debug/player') },
-                    ],
-                  },
-                  {
-                    title: 'Administración',
-                    items: [
-                      { key: 'users', visible: hasPermission('gen_users_list'), icon: 'groups', label: 'Usuarios', onClick: () => navigate('/admin/users') },
-                      { key: 'permissions', visible: hasPermission('gen_permissions_admin'), icon: 'key', label: 'Permisos', onClick: () => navigate('/admin/permissions') },
-                      { key: 'membership-requests', visible: hasPermission('gen_validate_payment_membership'), icon: 'fact_check', label: 'Revisión de membresía', onClick: () => navigate('/admin/membership/requests') },
-                      { key: 'membership-config', visible: hasPermission('gen_validate_payment_membership'), icon: 'workspace_premium', label: 'Configuración de membresía', onClick: () => navigate('/admin/membership/config') },
-                      { key: 'membership-payment-types', visible: hasPermission('gen_validate_payment_membership'), icon: 'payment', label: 'Tipos de pago (membresía)', onClick: () => navigate('/admin/membership/payment-types') },
-                      { key: 'billing-rates', visible: hasPermission('gen_billing_rate_list'), icon: 'currency_exchange', label: 'Tasas de cambio', onClick: () => navigate('/admin/billing-rates') },
-                      { key: 'billing-rate-sync', visible: hasPermission('gen_billing_rate_automatic'), icon: 'update', label: 'Configuración Tasa Automática', onClick: () => navigate('/admin/billing-rate-sync') },
-                      { key: 'bank-accounts', visible: hasPermission('gen_bank_account_list'), icon: 'account_balance', label: 'Cuentas bancarias', onClick: () => navigate('/admin/bank-accounts') },
-                      { key: 'currencies', visible: hasPermission('gen_currency_list'), icon: 'payments', label: 'Monedas', onClick: () => navigate('/admin/currencies') },
-                      { key: 'banks', visible: hasPermission('gen_bank_list'), icon: 'account_balance_wallet', label: 'Bancos', onClick: () => navigate('/admin/banks') },
-                      { key: 'app-versions', visible: hasPermission('gen_app_versions_view'), icon: 'new_releases', label: 'Versiones App', onClick: () => navigate('/admin/app-versions') },
-                    ],
-                  },
-                ] as { title: string; items: { key: string; visible: boolean; icon: string; label: string; onClick: () => void }[] }[]).map((section) => {
-                  const visibleItems = section.items.filter((item) => item.visible)
-                  if (visibleItems.length === 0) return null
-                  return (
-                    <div key={section.title}>
-                      <h3 className="text-xs font-bold uppercase tracking-wider theme-text-secondary mb-2 px-1">{section.title}</h3>
-                      <div className="theme-surface border border-white/10 rounded-2xl divide-y divide-white/10 overflow-hidden">
-                        {visibleItems.map((item) => (
-                          <button
-                            key={item.key}
-                            onClick={item.onClick}
-                            className="w-full flex items-center gap-3 px-4 py-3 text-left transition-colors duration-150 ease-out active:scale-[0.99] hover:bg-white/5"
-                          >
-                            <span className="w-9 h-9 rounded-xl theme-soft flex items-center justify-center shrink-0">
-                              <Icon name={item.icon} className="text-lg theme-text-secondary" />
-                            </span>
-                            <span className="flex-1 text-sm font-semibold">{item.label}</span>
-                            <Icon name="chevron_right" className="text-lg theme-text-secondary shrink-0" />
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )
-                })}
-                <button
-                  onClick={() => {
-                    closeSettingsPanel()
-                    handleLogout()
-                  }}
-                  className="w-full flex items-center gap-3 px-4 py-3 rounded-2xl theme-surface border border-red-400/20 transition-all duration-200 ease-out active:scale-[0.985] hover:bg-white/5 text-red-300"
-                >
-                  <span className="w-9 h-9 rounded-xl bg-red-500/10 flex items-center justify-center shrink-0">
-                    <Icon name="logout" className="text-lg text-red-300" />
-                  </span>
-                  <span className="flex-1 text-sm font-semibold text-left">Cerrar sesión</span>
-                </button>
+                    <span className="flex-1 text-sm font-semibold">{item.label}</span>
+                    <Icon name="chevron_right" className="text-lg theme-text-secondary shrink-0" />
+                  </button>
+                ))}
               </div>
             </div>
+          )
+        })}
+        <button
+          onClick={() => {
+            closeSettingsPanel()
+            handleLogout()
+          }}
+          className="w-full flex items-center gap-3 px-4 py-3 rounded-2xl theme-surface border border-red-400/20 transition-all duration-200 ease-out active:scale-[0.985] hover:bg-white/5 text-red-300"
+        >
+          <span className="w-9 h-9 rounded-xl bg-red-500/10 flex items-center justify-center shrink-0">
+            <Icon name="logout" className="text-lg text-red-300" />
+          </span>
+          <span className="flex-1 text-sm font-semibold text-left">Cerrar sesión</span>
+        </button>
+      </div>
+    </div>
   )
 
   const renderSettingsThemes = () => (
-            <div className="space-y-2 p-3 pb-28">
-              <button
-                onClick={() => navigate(-1)}
-                className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
+    <div className="space-y-2 p-3 pb-28">
+      <button
+        onClick={() => navigate(-1)}
+        className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
+      >
+        <Icon name="arrow_back" className="text-base" />
+        Atrás
+      </button>
+      {THEMES.map((t) => {
+        const preview = THEME_PREVIEW[t.id]
+        const isSelected = theme === t.id
+        return (
+          <button
+            key={t.id}
+            onClick={() => {
+              setTheme(t.id)
+              closeSettingsPanel()
+            }}
+            className={`w-full flex items-center gap-3 px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] ${isSelected ? 'bg-white/10 text-white' : 'theme-text-secondary hover:bg-white/5 hover:text-white'}`}
+          >
+            <span
+              className="relative w-16 h-11 rounded-lg shrink-0 overflow-hidden flex items-end justify-center pb-1"
+              style={{
+                background: preview.bgApp,
+                boxShadow: isSelected ? `0 0 0 2px ${preview.accent}` : '0 0 0 1px rgba(255,255,255,0.08)',
+              }}
+            >
+              <span
+                className="absolute top-1.5 right-1.5 w-3 h-3 rounded-full flex items-center justify-center"
+                style={{ background: preview.bgElevated }}
               >
-                <Icon name="arrow_back" className="text-base" />
-                Atrás
-              </button>
-              {THEMES.map((t) => {
-                const preview = THEME_PREVIEW[t.id]
-                const isSelected = theme === t.id
-                return (
-                  <button
-                    key={t.id}
-                    onClick={() => {
-                      setTheme(t.id)
-                      closeSettingsPanel()
-                    }}
-                    className={`w-full flex items-center gap-3 px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] ${isSelected ? 'bg-white/10 text-white' : 'theme-text-secondary hover:bg-white/5 hover:text-white'}`}
-                  >
-                    <span
-                      className="relative w-16 h-11 rounded-lg shrink-0 overflow-hidden flex items-end justify-center pb-1"
-                      style={{
-                        background: preview.bgApp,
-                        boxShadow: isSelected ? `0 0 0 2px ${preview.accent}` : '0 0 0 1px rgba(255,255,255,0.08)',
-                      }}
-                    >
-                      <span
-                        className="absolute top-1.5 right-1.5 w-3 h-3 rounded-full flex items-center justify-center"
-                        style={{ background: preview.bgElevated }}
-                      >
-                        <span className="w-1 h-1 rounded-full" style={{ background: preview.accent }} />
-                      </span>
-                      <span
-                        className="flex items-center gap-1 rounded-full px-1.5 py-1"
-                        style={{ background: preview.bgElevated }}
-                      >
-                        <span className="w-1.5 h-1.5 rounded-full" style={{ background: preview.accent }} />
-                        <span className="w-1.5 h-1.5 rounded-full" style={{ background: preview.accent2 }} />
-                        <span className="w-1.5 h-1.5 rounded-full opacity-40" style={{ background: preview.text }} />
-                      </span>
-                    </span>
-                    <span className="flex-1 text-left text-sm font-medium">{t.label}</span>
-                    {isSelected && <Icon name="check_circle" className="text-lg" style={{ color: preview.accent }} />}
-                  </button>
-                )
-              })}
-            </div>
+                <span className="w-1 h-1 rounded-full" style={{ background: preview.accent }} />
+              </span>
+              <span
+                className="flex items-center gap-1 rounded-full px-1.5 py-1"
+                style={{ background: preview.bgElevated }}
+              >
+                <span className="w-1.5 h-1.5 rounded-full" style={{ background: preview.accent }} />
+                <span className="w-1.5 h-1.5 rounded-full" style={{ background: preview.accent2 }} />
+                <span className="w-1.5 h-1.5 rounded-full opacity-40" style={{ background: preview.text }} />
+              </span>
+            </span>
+            <span className="flex-1 text-left text-sm font-medium">{t.label}</span>
+            {isSelected && <Icon name="check_circle" className="text-lg" style={{ color: preview.accent }} />}
+          </button>
+        )
+      })}
+    </div>
   )
 
   const renderSettingsMfa = () => (
-            <div className="w-full min-w-0 space-y-3 overflow-x-hidden p-3 pb-28">
-              <button
-                onClick={() => {
-                  setMfaError('')
-                  navigate(-1)
-                }}
-                className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
-              >
-                <Icon name="arrow_back" className="text-base" />
-                Atrás
-              </button>
-              <div className="px-3">
-                <h3 className="font-bold text-lg">Seguridad MFA</h3>
-                <p className="text-xs theme-text-muted mt-1">
-                  Usa Google Authenticator para proteger login, cambio y recuperación de contraseña.
-                </p>
+    <div className="w-full min-w-0 space-y-3 overflow-x-hidden p-3 pb-28">
+      <button
+        onClick={() => {
+          setMfaError('')
+          navigate(-1)
+        }}
+        className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
+      >
+        <Icon name="arrow_back" className="text-base" />
+        Atrás
+      </button>
+      <div className="px-3">
+        <h3 className="font-bold text-lg">Seguridad MFA</h3>
+        <p className="text-xs theme-text-muted mt-1">
+          Usa Google Authenticator para proteger login, cambio y recuperación de contraseña.
+        </p>
+      </div>
+      {mfaLoading && (
+        <div className="mx-3 rounded-xl theme-soft p-4 flex items-center gap-2 text-sm">
+          <div className="w-4 h-4 border-2 border-xtreme-green border-t-transparent rounded-full animate-spin" />
+          Procesando...
+        </div>
+      )}
+      {mfaError && <p className="mx-3 text-sm text-red-300">{mfaError}</p>}
+      {!mfaLoading && (
+        <div className="mx-3 rounded-2xl theme-soft border border-white/10 p-4 space-y-3">
+          <div className="flex items-center justify-between">
+            <span className="text-sm font-semibold">Estado</span>
+            <span className={`text-xs font-bold px-2 py-1 rounded-full ${mfaEnabled ? 'bg-xtreme-green/20 text-xtreme-green' : 'bg-amber-400/15 text-amber-300'}`}>
+              {mfaEnabled ? 'Activo' : 'Inactivo'}
+            </span>
+          </div>
+
+          {!mfaEnabled && !mfaQrDataUrl && (
+            <button
+              onClick={() => void handleStartMfaSetup()}
+              className="w-full btn-base btn-primary py-3 rounded-xl"
+            >
+              Generar QR
+            </button>
+          )}
+
+          {!mfaEnabled && mfaQrDataUrl && (
+            <div className="space-y-3">
+              <div className="bg-white rounded-2xl p-3">
+                <img src={mfaQrDataUrl} alt="QR MFA" className="w-full rounded-xl" />
               </div>
-              {mfaLoading && (
-                <div className="mx-3 rounded-xl theme-soft p-4 flex items-center gap-2 text-sm">
-                  <div className="w-4 h-4 border-2 border-xtreme-green border-t-transparent rounded-full animate-spin" />
-                  Procesando...
-                </div>
+              <p className="text-[11px] theme-text-muted text-center">
+                Abre Google Authenticator y escanea el QR. Si no puedes escanear,
+                copia la clave y añádela manualmente (entrada manual).
+              </p>
+              {mfaManualSecret && (
+                <button
+                  type="button"
+                  onClick={() => void copyMfaSecret()}
+                  className="w-full btn-base btn-secondary py-3 rounded-xl flex items-center justify-center gap-2"
+                >
+                  <Icon name={mfaSecretCopied ? 'check' : 'content_copy'} />
+                  {mfaSecretCopied ? 'Clave copiada' : 'Copiar clave'}
+                </button>
               )}
-              {mfaError && <p className="mx-3 text-sm text-red-300">{mfaError}</p>}
-              {!mfaLoading && (
-                <div className="mx-3 rounded-2xl theme-soft border border-white/10 p-4 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <span className="text-sm font-semibold">Estado</span>
-                    <span className={`text-xs font-bold px-2 py-1 rounded-full ${mfaEnabled ? 'bg-xtreme-green/20 text-xtreme-green' : 'bg-amber-400/15 text-amber-300'}`}>
-                      {mfaEnabled ? 'Activo' : 'Inactivo'}
-                    </span>
-                  </div>
-
-                  {!mfaEnabled && !mfaQrDataUrl && (
-                    <button
-                      onClick={() => void handleStartMfaSetup()}
-                      className="w-full btn-base btn-primary py-3 rounded-xl"
-                    >
-                      Generar QR
-                    </button>
-                  )}
-
-                  {!mfaEnabled && mfaQrDataUrl && (
-                    <div className="space-y-3">
-                      <div className="bg-white rounded-2xl p-3">
-                        <img src={mfaQrDataUrl} alt="QR MFA" className="w-full rounded-xl" />
-                      </div>
-                      <p className="text-[11px] theme-text-muted text-center">
-                        Abre Google Authenticator y escanea el QR. Si no puedes escanear,
-                        copia la clave y añádela manualmente (entrada manual).
-                      </p>
-                      {mfaManualSecret && (
-                        <button
-                          type="button"
-                          onClick={() => void copyMfaSecret()}
-                          className="w-full btn-base btn-secondary py-3 rounded-xl flex items-center justify-center gap-2"
-                        >
-                          <Icon name={mfaSecretCopied ? 'check' : 'content_copy'} />
-                          {mfaSecretCopied ? 'Clave copiada' : 'Copiar clave'}
-                        </button>
-                      )}
-                      <input
-                        value={mfaCode}
-                        onChange={(e) => setMfaCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                        inputMode="numeric"
-                        maxLength={6}
-                        placeholder="Código 123456"
-                        className="w-full theme-surface border rounded-xl px-4 py-3 text-sm outline-none focus:border-xtreme-green transition-colors tracking-[0.35em]"
-                      />
-                      <button
-                        onClick={() => void handleVerifyMfaSetup()}
-                        className="w-full btn-base btn-primary py-3 rounded-xl"
-                      >
-                        Activar MFA
-                      </button>
-                    </div>
-                  )}
-
-                  {mfaEnabled && (
-                    <div className="space-y-3">
-                      <p className="text-xs theme-text-muted">
-                        Para desactivar MFA confirma tu contraseña y el código actual.
-                      </p>
-                      <input
-                        type="password"
-                        value={mfaPassword}
-                        onChange={(e) => setMfaPassword(e.target.value)}
-                        placeholder="Contraseña"
-                        className="w-full theme-surface border rounded-xl px-4 py-3 text-sm outline-none focus:border-xtreme-green transition-colors"
-                      />
-                      <input
-                        value={mfaCode}
-                        onChange={(e) => setMfaCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                        inputMode="numeric"
-                        maxLength={6}
-                        placeholder="Código 123456"
-                        className="w-full theme-surface border rounded-xl px-4 py-3 text-sm outline-none focus:border-xtreme-green transition-colors tracking-[0.35em]"
-                      />
-                      <button
-                        onClick={() => void handleDisableMfa()}
-                        className="w-full rounded-xl py-3 font-bold text-red-200 bg-red-500/15 border border-red-400/20"
-                      >
-                        Desactivar MFA
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
+              <input
+                value={mfaCode}
+                onChange={(e) => setMfaCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                inputMode="numeric"
+                maxLength={6}
+                placeholder="Código 123456"
+                className="w-full theme-surface border rounded-xl px-4 py-3 text-sm outline-none focus:border-xtreme-green transition-colors tracking-[0.35em]"
+              />
+              <button
+                onClick={() => void handleVerifyMfaSetup()}
+                className="w-full btn-base btn-primary py-3 rounded-xl"
+              >
+                Activar MFA
+              </button>
             </div>
+          )}
+
+          {mfaEnabled && (
+            <div className="space-y-3">
+              <p className="text-xs theme-text-muted">
+                Para desactivar MFA confirma tu contraseña y el código actual.
+              </p>
+              <input
+                type="password"
+                value={mfaPassword}
+                onChange={(e) => setMfaPassword(e.target.value)}
+                placeholder="Contraseña"
+                className="w-full theme-surface border rounded-xl px-4 py-3 text-sm outline-none focus:border-xtreme-green transition-colors"
+              />
+              <input
+                value={mfaCode}
+                onChange={(e) => setMfaCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                inputMode="numeric"
+                maxLength={6}
+                placeholder="Código 123456"
+                className="w-full theme-surface border rounded-xl px-4 py-3 text-sm outline-none focus:border-xtreme-green transition-colors tracking-[0.35em]"
+              />
+              <button
+                onClick={() => void handleDisableMfa()}
+                className="w-full rounded-xl py-3 font-bold text-red-200 bg-red-500/15 border border-red-400/20"
+              >
+                Desactivar MFA
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
   )
 
   const renderSettingsSessions = () => (
-            <div className="space-y-3 p-3 pb-28">
-              <button
-                onClick={() => {
-                  setSessionsError('')
-                  navigate(-1)
-                }}
-                className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
-              >
-                <Icon name="arrow_back" className="text-base" />
-                Atrás
-              </button>
-              <div className="px-3">
-                <h3 className="font-bold text-lg">Sesiones activas</h3>
-                <p className="text-xs theme-text-muted mt-1">
-                  Revisa dónde está iniciada tu cuenta y cierra accesos que no reconozcas.
-                </p>
+    <div className="space-y-3 p-3 pb-28">
+      <button
+        onClick={() => {
+          setSessionsError('')
+          navigate(-1)
+        }}
+        className="w-full text-left px-3 py-3 rounded-lg transition-all duration-200 ease-out active:scale-[0.985] theme-text-secondary hover:bg-white/5 hover:text-white flex items-center gap-2"
+      >
+        <Icon name="arrow_back" className="text-base" />
+        Atrás
+      </button>
+      <div className="px-3">
+        <h3 className="font-bold text-lg">Sesiones activas</h3>
+        <p className="text-xs theme-text-muted mt-1">
+          Revisa dónde está iniciada tu cuenta y cierra accesos que no reconozcas.
+        </p>
+      </div>
+      {sessionsLoading && (
+        <div className="mx-3 rounded-xl theme-soft p-4 flex items-center gap-2 text-sm">
+          <div className="w-4 h-4 border-2 border-xtreme-green border-t-transparent rounded-full animate-spin" />
+          Cargando sesiones...
+        </div>
+      )}
+      {sessionsError && <p className="mx-3 text-sm text-red-300">{sessionsError}</p>}
+      {!sessionsLoading && (
+        <>
+          <div className="mx-3 space-y-2 max-h-[calc(100dvh-250px)] overflow-y-auto no-scrollbar pr-1">
+            {sessionDevices.length === 0 ? (
+              <div className="rounded-2xl theme-soft border border-white/10 p-4 text-sm theme-text-muted">
+                No hay sesiones activas para mostrar.
               </div>
-              {sessionsLoading && (
-                <div className="mx-3 rounded-xl theme-soft p-4 flex items-center gap-2 text-sm">
-                  <div className="w-4 h-4 border-2 border-xtreme-green border-t-transparent rounded-full animate-spin" />
-                  Cargando sesiones...
-                </div>
-              )}
-              {sessionsError && <p className="mx-3 text-sm text-red-300">{sessionsError}</p>}
-              {!sessionsLoading && (
-                <>
-                  <div className="mx-3 space-y-2 max-h-[calc(100dvh-250px)] overflow-y-auto no-scrollbar pr-1">
-                    {sessionDevices.length === 0 ? (
-                      <div className="rounded-2xl theme-soft border border-white/10 p-4 text-sm theme-text-muted">
-                        No hay sesiones activas para mostrar.
-                      </div>
-                    ) : (
-                      sessionDevices.map((session) => (
-                        <div key={session.id} className="rounded-2xl theme-soft border border-white/10 p-3">
-                          <div className="flex items-start gap-3">
-                            <div className="w-10 h-10 rounded-xl bg-white/5 flex items-center justify-center shrink-0">
-                              <Icon name={session.current ? 'phone_iphone' : 'devices'} className="text-xtreme-green text-[20px]" />
-                            </div>
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-2">
-                                <p className="font-semibold text-sm truncate">{summarizeUserAgent(session.userAgent)}</p>
-                                {session.current && (
-                                  <span className="text-[10px] px-2 py-0.5 rounded-full bg-xtreme-green/15 text-xtreme-green font-bold">
-                                    Actual
-                                  </span>
-                                )}
-                              </div>
-                              <p className="text-[11px] theme-text-muted truncate">{session.ipAddress || 'IP no disponible'}</p>
-                              <p className="text-[11px] theme-text-muted">Creada: {formatSessionDate(session.createdAt)}</p>
-                              <p className="text-[11px] theme-text-muted">Expira: {formatSessionDate(session.expiresAt)}</p>
-                            </div>
-                          </div>
-                          <button
-                            onClick={() => void handleRevokeSession(session.id)}
-                            disabled={!!revokingSessionId || session.current}
-                            className={`mt-3 w-full rounded-xl py-2 text-xs font-bold border transition-colors disabled:opacity-60 ${session.current
-                              ? 'text-xtreme-green bg-xtreme-green/10 border-xtreme-green/20 cursor-not-allowed'
-                              : 'text-gray-200 bg-white/5 border-white/10'
-                              }`}
-                          >
-                            {revokingSessionId === session.id
-                              ? 'Cerrando...'
-                              : session.current
-                                ? 'Sesión actual'
-                                : 'Cerrar sesión'}
-                          </button>
-                        </div>
-                      ))
-                    )}
-                  </div>
-                  {sessionDevices.some((item) => !item.current) && (
-                    <div className="mx-3 pt-1">
-                      <button
-                        onClick={() => void handleRevokeOtherSessions()}
-                        disabled={!!revokingSessionId}
-                        className="w-full rounded-xl py-3 font-bold text-red-200 bg-red-500/15 border border-red-400/20 disabled:opacity-60"
-                      >
-                        {revokingSessionId === '__others__' ? 'Cerrando...' : 'Cerrar otras sesiones'}
-                      </button>
+            ) : (
+              sessionDevices.map((session) => (
+                <div key={session.id} className="rounded-2xl theme-soft border border-white/10 p-3">
+                  <div className="flex items-start gap-3">
+                    <div className="w-10 h-10 rounded-xl bg-white/5 flex items-center justify-center shrink-0">
+                      <Icon name={session.current ? 'phone_iphone' : 'devices'} className="text-xtreme-green text-[20px]" />
                     </div>
-                  )}
-                </>
-              )}
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <p className="font-semibold text-sm truncate">{summarizeUserAgent(session.userAgent)}</p>
+                        {session.current && (
+                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-xtreme-green/15 text-xtreme-green font-bold">
+                            Actual
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] theme-text-muted truncate">{session.ipAddress || 'IP no disponible'}</p>
+                      <p className="text-[11px] theme-text-muted">Creada: {formatSessionDate(session.createdAt)}</p>
+                      <p className="text-[11px] theme-text-muted">Expira: {formatSessionDate(session.expiresAt)}</p>
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => void handleRevokeSession(session.id)}
+                    disabled={!!revokingSessionId || session.current}
+                    className={`mt-3 w-full rounded-xl py-2 text-xs font-bold border transition-colors disabled:opacity-60 ${session.current
+                      ? 'text-xtreme-green bg-xtreme-green/10 border-xtreme-green/20 cursor-not-allowed'
+                      : 'text-gray-200 bg-white/5 border-white/10'
+                      }`}
+                  >
+                    {revokingSessionId === session.id
+                      ? 'Cerrando...'
+                      : session.current
+                        ? 'Sesión actual'
+                        : 'Cerrar sesión'}
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+          {sessionDevices.some((item) => !item.current) && (
+            <div className="mx-3 pt-1">
+              <button
+                onClick={() => void handleRevokeOtherSessions()}
+                disabled={!!revokingSessionId}
+                className="w-full rounded-xl py-3 font-bold text-red-200 bg-red-500/15 border border-red-400/20 disabled:opacity-60"
+              >
+                {revokingSessionId === '__others__' ? 'Cerrando...' : 'Cerrar otras sesiones'}
+              </button>
             </div>
+          )}
+        </>
+      )}
+    </div>
   )
 
   const renderSettingsPanel = () => (
-      <div
-        className={`fixed top-[56px] left-0 right-0 bottom-0 z-[45] theme-app-bg transition-transform duration-300 ease-out ${settingsOpen ? 'translate-x-0' : 'translate-x-full pointer-events-none'}`}
-      >
-        <aside className="h-full overflow-y-auto no-scrollbar">
-          {settingsView === 'main'
-            ? renderSettingsMain()
-            : settingsView === 'themes'
-              ? renderSettingsThemes()
-              : settingsView === 'mfa'
-                ? renderSettingsMfa()
-                : renderSettingsSessions()}
-        </aside>
-      </div>
+    <div
+      className={`fixed top-[56px] left-0 right-0 bottom-0 z-[45] theme-app-bg transition-transform duration-300 ease-out ${settingsOpen ? 'translate-x-0' : 'translate-x-full pointer-events-none'}`}
+    >
+      <aside className="h-full overflow-y-auto no-scrollbar">
+        {settingsView === 'main'
+          ? renderSettingsMain()
+          : settingsView === 'themes'
+            ? renderSettingsThemes()
+            : settingsView === 'mfa'
+              ? renderSettingsMfa()
+              : renderSettingsSessions()}
+      </aside>
+    </div>
   )
 
   const renderSessionExpiredDialog = () => (
-        <div
-          className="fixed inset-0 z-[2000] flex items-center justify-center bg-black/78 px-5 backdrop-blur-md"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="session-expired-title"
-          onPointerDown={() => void completeExpiredSessionLogout()}
-        >
-          <div
-            className="w-full max-w-sm rounded-2xl border border-white/10 bg-[#111317] p-6 text-center shadow-2xl"
-            onPointerDown={(event) => event.stopPropagation()}
-          >
-            <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-full bg-red-500/15 text-red-300">
-              <Icon name="lock_clock" className="text-[30px]" />
-            </div>
-            <h2 id="session-expired-title" className="text-xl font-black text-white">
-              Sesión expirada
-            </h2>
-            <p className="mt-2 text-sm leading-6 text-gray-300">
-              Esta sesión fue cerrada o invalidada. Por seguridad debes iniciar sesión nuevamente.
-            </p>
-            <button
-              type="button"
-              onClick={() => void completeExpiredSessionLogout()}
-              className="mt-6 w-full rounded-xl bg-xtreme-green px-4 py-3 text-sm font-black text-black transition-transform active:scale-[0.98]"
-            >
-              Cerrar e ir al login
-            </button>
-          </div>
+    <div
+      className="fixed inset-0 z-[2000] flex items-center justify-center bg-black/78 px-5 backdrop-blur-md"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="session-expired-title"
+      onPointerDown={() => void completeExpiredSessionLogout()}
+    >
+      <div
+        className="w-full max-w-sm rounded-2xl border border-white/10 bg-[#111317] p-6 text-center shadow-2xl"
+        onPointerDown={(event) => event.stopPropagation()}
+      >
+        <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-full bg-red-500/15 text-red-300">
+          <Icon name="lock_clock" className="text-[30px]" />
         </div>
+        <h2 id="session-expired-title" className="text-xl font-black text-white">
+          Sesión expirada
+        </h2>
+        <p className="mt-2 text-sm leading-6 text-gray-300">
+          Esta sesión fue cerrada o invalidada. Por seguridad debes iniciar sesión nuevamente.
+        </p>
+        <button
+          type="button"
+          onClick={() => void completeExpiredSessionLogout()}
+          className="mt-6 w-full rounded-xl bg-xtreme-green px-4 py-3 text-sm font-black text-black transition-transform active:scale-[0.98]"
+        >
+          Cerrar e ir al login
+        </button>
+      </div>
+    </div>
   )
 
   // Extraídos del .map de renderBottomNav: envolver esa sección en su propio
@@ -2569,49 +2642,49 @@ export default function App() {
   }
 
   const renderBottomNav = () => (
-        <nav
-          className={`fixed left-0 right-0 z-[60] px-6 pb-0 liquid-nav bottom-[max(calc(env(safe-area-inset-bottom)+14px),18px)] transition-opacity ${downloadBusy ? 'opacity-50 pointer-events-none' : ''}`}
-          onContextMenu={(e) => e.preventDefault()}
-        >
-          <div key={navBounceKey} className="mx-auto max-w-[460px] h-[60px] rounded-full theme-nav-panel theme-nav-floating nav-bounce-anim flex items-center">
-            {NAV.map(item => {
-              const isSettingsTab = item.to === SETTINGS_NAV_KEY
-              const isNavActive = isSettingsTab
-                ? settingsOpen
-                : !settingsOpen && (item.to === '/' ? activeNavPath === '/' : activeNavPath.startsWith(item.to))
-              const sharedClassName = `mx-0.5 flex-1 flex flex-col items-center justify-center rounded-full h-[48px] transition-all duration-250 ease-out active:scale-90
+    <nav
+      className={`fixed left-0 right-0 z-[60] px-6 pb-0 liquid-nav bottom-[max(calc(env(safe-area-inset-bottom)+14px),18px)] transition-opacity ${downloadBusy ? 'opacity-50 pointer-events-none' : ''}`}
+      onContextMenu={(e) => e.preventDefault()}
+    >
+      <div key={navBounceKey} className="mx-auto max-w-[460px] h-[60px] rounded-full theme-nav-panel theme-nav-floating nav-bounce-anim flex items-center">
+        {NAV.map(item => {
+          const isSettingsTab = item.to === SETTINGS_NAV_KEY
+          const isNavActive = isSettingsTab
+            ? settingsOpen
+            : !settingsOpen && (item.to === '/' ? activeNavPath === '/' : activeNavPath.startsWith(item.to))
+          const sharedClassName = `mx-0.5 flex-1 flex flex-col items-center justify-center rounded-full h-[48px] transition-all duration-250 ease-out active:scale-90
                    ${isNavActive
-                  ? 'theme-nav-active'
-                  : 'text-gray-500 hover:text-gray-200 hover:bg-white/[0.04]'}`
-              const iconClassName = 'text-[21px]'
-              if (isSettingsTab) {
-                return (
-                  <button
-                    key={item.to}
-                    type="button"
-                    onClick={handleSettingsTabClick}
-                    className={sharedClassName}
-                  >
-                    <Icon name={item.icon} className={iconClassName} />
-                    <span className="text-[10px] font-semibold">{item.label}</span>
-                  </button>
-                )
-              }
-              return (
-                <Link key={item.to} to={item.to}
-                  draggable={false}
-                  onContextMenu={(e) => e.preventDefault()}
-                  onMouseUp={(e) => (e.currentTarget as HTMLAnchorElement).blur()}
-                  onTouchEnd={handleNavLinkTouchEnd}
-                  onClick={handleNavLinkClick}
-                  className={sharedClassName}>
-                  <Icon name={item.icon} className={iconClassName} />
-                  <span className="text-[10px] font-semibold">{item.label}</span>
-                </Link>
-              )
-            })}
-          </div>
-        </nav>
+              ? 'theme-nav-active'
+              : 'text-gray-500 hover:text-gray-200 hover:bg-white/[0.04]'}`
+          const iconClassName = 'text-[21px]'
+          if (isSettingsTab) {
+            return (
+              <button
+                key={item.to}
+                type="button"
+                onClick={handleSettingsTabClick}
+                className={sharedClassName}
+              >
+                <Icon name={item.icon} className={iconClassName} />
+                <span className="text-[10px] font-semibold">{item.label}</span>
+              </button>
+            )
+          }
+          return (
+            <Link key={item.to} to={item.to}
+              draggable={false}
+              onContextMenu={(e) => e.preventDefault()}
+              onMouseUp={(e) => (e.currentTarget as HTMLAnchorElement).blur()}
+              onTouchEnd={handleNavLinkTouchEnd}
+              onClick={handleNavLinkClick}
+              className={sharedClassName}>
+              <Icon name={item.icon} className={iconClassName} />
+              <span className="text-[10px] font-semibold">{item.label}</span>
+            </Link>
+          )
+        })}
+      </div>
+    </nav>
   )
 
   return (
@@ -2625,6 +2698,10 @@ export default function App() {
           }`}
       >
         <div key={location.pathname} className="fade-in-up">
+          {/* Suspense para las vistas lazy (admin/poco frecuentes): mientras se descarga el
+              chunk de la ruta, se muestra un fallback mínimo. Las vistas de navegación
+              principal siguen siendo estáticas, así que su render no espera nada. */}
+          <Suspense fallback={<div className="min-h-[50vh]" aria-busy="true" />}>
           <Routes>
             <Route path="/login" element={publicOnly(authedHomePath, <Login />)} />
             <Route path="/terms" element={publicOnly('/', <Terms />)} />
@@ -2712,6 +2789,14 @@ export default function App() {
               }
             />
             <Route
+              path="/admin/online-users"
+              element={
+                <RequireAuth>
+                  {guard(hasPermission('gen_users_sessions'), <OnlineUsersAdmin />, '/')}
+                </RequireAuth>
+              }
+            />
+            <Route
               path="/admin/users/create"
               element={
                 <RequireAuth>
@@ -2748,6 +2833,14 @@ export default function App() {
               element={
                 <RequireAuth>
                   {guard(hasPermission('gen_billing_rate_automatic'), <BillingRateSyncAdmin />, '/')}
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/admin/settings/general"
+              element={
+                <RequireAuth>
+                  {guard(hasPermission('gen_validate_payment_membership'), <SettingXbMusicAdmin />, '/')}
                 </RequireAuth>
               }
             />
@@ -2897,6 +2990,7 @@ export default function App() {
             />
             <Route path="*" element={<Navigate to={isAuthenticated ? '/' : '/login'} replace />} />
           </Routes>
+          </Suspense>
         </div>
       </main>
 

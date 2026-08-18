@@ -12,7 +12,22 @@ const PASSWORD_COMPLEXITY_REGEX = /^(?=.*[A-Za-z])(?=.*\d)(?=.*[^A-Za-z0-9]).{8,
 export default function ResetPassword() {
   const [searchParams] = useSearchParams()
   const navigate = useNavigate()
-  const token = useMemo(() => String(searchParams.get('token') || '').trim(), [searchParams])
+
+  // El token llega en el FRAGMENTO (#token=…), que el navegador no envía al
+  // servidor ni filtra por Referer. Se acepta también `?token=` como respaldo por
+  // los correos que ya estaban enviados con el formato anterior: duran 5 minutos,
+  // pero no hay razón para romperlos.
+  //
+  // Se lee UNA sola vez y se limpia la barra de direcciones, para que el token no
+  // quede en el historial del navegador ni en una captura de pantalla.
+  const token = useMemo(() => {
+    const fromHash = new URLSearchParams(window.location.hash.replace(/^#/, '')).get('token')
+    const value = String(fromHash || searchParams.get('token') || '').trim()
+    if (value) {
+      window.history.replaceState(null, '', window.location.pathname)
+    }
+    return value
+  }, [searchParams])
   const [nextPassword, setNextPassword] = useState('')
   const [confirmPassword, setConfirmPassword] = useState('')
   const [showNext, setShowNext] = useState(false)

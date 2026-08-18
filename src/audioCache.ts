@@ -65,7 +65,8 @@ const getTokenHeader = () => {
 // cuenta entera. Se pide a xtm-backend un token acotado a ESA pista, que caduca en
 // minutos y no lleva permisos.
 //
-// Solo aplica a dj-sold: el stream de YouTube es contenido público.
+// Aplica a dj-sold y a las pistas SUBIDAS. El stream de YouTube no: es contenido
+// público y no lleva credencial.
 const isDjSoldStreamUrl = (url: string) => url.includes('/stream/dj-sold')
 
 const extractDjSoldKey = (url: string): string | null => {
@@ -78,6 +79,20 @@ const extractDjSoldKey = (url: string): string | null => {
   }
 }
 
+// Las pistas subidas tienen el mismo problema que las de dj-sold: el endpoint debe
+// comprobar que quien pide la pista es su dueño o alguien a quien se la compartieron,
+// y el `<audio>` no puede mandar cabeceras. Antes esta ruta se servía SIN ninguna
+// credencial, así que cualquiera podía descargar cualquier pista privada iterando el
+// trackId; ahora pide un token acotado a esa pista, igual que dj-sold.
+const UPLOADED_TRACK_PATH_REGEX = /\/library\/uploaded-tracks\/([^/?#]+)\/stream/
+
+const isUploadedTrackStreamUrl = (url: string) => UPLOADED_TRACK_PATH_REGEX.test(url)
+
+const extractUploadedTrackId = (url: string): string | null => {
+  const match = UPLOADED_TRACK_PATH_REGEX.exec(url)
+  return match?.[1] ? decodeURIComponent(match[1]) : null
+}
+
 // Los tokens se reutilizan mientras sigan vigentes: una sola pista genera muchas
 // peticiones (metadata, rangos, seeks, reconexiones de iOS) y el `src` se reasigna en
 // cada una. Pedir un token por asignación sería una llamada de red antes de cada byte.
@@ -88,24 +103,31 @@ const djStreamTokenCache = new Map<string, { url: string; expiresAt: number }>()
 const inFlightTokenRequest = new Map<string, Promise<string | null>>()
 const TOKEN_EXPIRY_MARGIN_MS = 60 * 1000
 
-const requestDjStreamUrl = async (key: string): Promise<string | null> => {
-  const cached = djStreamTokenCache.get(key)
+/**
+ * Pide (o reutiliza) el token acotado de una pista.
+ *
+ * `cacheKey` lleva prefijo de ámbito (`dj:` / `up:`) porque los dos tipos de pista
+ * comparten este mapa y sus identificadores podrían colisionar: un objectKey de
+ * dj-sold y un trackId numérico son espacios de nombres distintos.
+ */
+const requestScopedStreamUrl = async (cacheKey: string, endpoint: string): Promise<string | null> => {
+  const cached = djStreamTokenCache.get(cacheKey)
   if (cached && cached.expiresAt > now() + TOKEN_EXPIRY_MARGIN_MS) return cached.url
 
-  const pending = inFlightTokenRequest.get(key)
+  const pending = inFlightTokenRequest.get(cacheKey)
   if (pending) return pending
 
   const task = (async () => {
     try {
-      const response = await fetch(
-        getApiUrl(`/library/dj-sold/stream-token?key=${encodeURIComponent(key)}`),
-        { headers: getTokenHeader(), signal: AbortSignal.timeout(10000) }
-      )
+      const response = await fetch(getApiUrl(endpoint), {
+        headers: getTokenHeader(),
+        signal: AbortSignal.timeout(10000),
+      })
       if (!response.ok) return null
       const data = (await response.json()) as { url?: string; expiresIn?: number }
       if (!data.url) return null
       const url = getApiUrl(data.url)
-      djStreamTokenCache.set(key, {
+      djStreamTokenCache.set(cacheKey, {
         url,
         expiresAt: now() + Math.max(0, Number(data.expiresIn) || 0) * 1000,
       })
@@ -113,18 +135,29 @@ const requestDjStreamUrl = async (key: string): Promise<string | null> => {
     } catch {
       return null
     } finally {
-      inFlightTokenRequest.delete(key)
+      inFlightTokenRequest.delete(cacheKey)
     }
   })()
 
-  inFlightTokenRequest.set(key, task)
+  inFlightTokenRequest.set(cacheKey, task)
   return task
 }
 
+const requestDjStreamUrl = (key: string) =>
+  requestScopedStreamUrl(`dj:${key}`, `/library/dj-sold/stream-token?key=${encodeURIComponent(key)}`)
+
+const requestUploadedTrackUrl = (trackId: string) =>
+  requestScopedStreamUrl(
+    `up:${trackId}`,
+    `/library/uploaded-tracks/${encodeURIComponent(trackId)}/stream-token`
+  )
+
 /** Invalida el token de una pista para forzar uno nuevo (p. ej. tras un 403 por caducidad). */
 export const invalidateDjStreamToken = (url: string) => {
-  const key = extractDjSoldKey(url)
-  if (key) djStreamTokenCache.delete(key)
+  const djKey = extractDjSoldKey(url)
+  if (djKey) djStreamTokenCache.delete(`dj:${djKey}`)
+  const uploadedId = extractUploadedTrackId(url)
+  if (uploadedId) djStreamTokenCache.delete(`up:${uploadedId}`)
 }
 
 // OJO: esto NO va dentro de getTrackStreamUrl. Esa URL se usa como CLAVE de caché
@@ -132,12 +165,25 @@ export const invalidateDjStreamToken = (url: string) => {
 // sesiones: si formara parte de la clave, la misma pista generaría claves distintas y se
 // perdería la deduplicación. El token se añade solo al asignar el `src` real.
 export const withStreamAuth = async (url: string): Promise<string> => {
-  if (!url || !isDjSoldStreamUrl(url)) return url
-  const key = extractDjSoldKey(url)
-  if (!key) return url
+  if (!url) return url
+
   // Si el token no llega, se devuelve la URL sin credencial: el backend responderá 401 y
   // el reproductor lo tratará como cualquier otro fallo de pista, en vez de romperse aquí.
-  return (await requestDjStreamUrl(key)) || url
+  if (isDjSoldStreamUrl(url)) {
+    const key = extractDjSoldKey(url)
+    return key ? (await requestDjStreamUrl(key)) || url : url
+  }
+
+  if (isUploadedTrackStreamUrl(url)) {
+    // Se respeta un `?token=` que ya venga en la URL en vez de pedir otro: así una
+    // URL ya firmada (p. ej. reasignada por el reproductor) no gasta una llamada de
+    // red por cada asignación del `src`.
+    if (/[?&]token=/.test(url)) return url
+    const trackId = extractUploadedTrackId(url)
+    return trackId ? (await requestUploadedTrackUrl(trackId)) || url : url
+  }
+
+  return url
 }
 
 const buildAlternateStreamSrc = (src: string): string | null => {

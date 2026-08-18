@@ -249,6 +249,8 @@ export interface BankAccountItem {
   isDigital: boolean
   email?: string
   isForeign: boolean
+  isPagoMovil: boolean
+  isCaja: boolean
   providerName?: string
   currencyId?: string
   currency?: CurrencyItem
@@ -344,6 +346,7 @@ export interface PromotionPaymentInfo {
   bankAccount: {
     isDigital: boolean
     isForeign: boolean
+    isPagoMovil: boolean
     bankName: string | null
     accountType: string
     accountNumber: string | null
@@ -617,6 +620,8 @@ interface LibraryState {
     isDigital?: boolean
     email?: string
     isForeign?: boolean
+    isPagoMovil?: boolean
+    isCaja?: boolean
     providerName?: string
     currencyId?: string
     active?: boolean
@@ -633,6 +638,8 @@ interface LibraryState {
     isDigital?: boolean
     email?: string
     isForeign?: boolean
+    isPagoMovil?: boolean
+    isCaja?: boolean
     providerName?: string
     currencyId?: string
     active?: boolean
@@ -1059,6 +1066,8 @@ const mapBankAccountFromApi = (item: any): BankAccountItem => ({
   isDigital: !!item?.isDigital,
   email: item?.email ? String(item.email) : undefined,
   isForeign: !!item?.isForeign,
+  isPagoMovil: !!item?.isPagoMovil,
+  isCaja: !!item?.isCaja,
   providerName: item?.providerName ? String(item.providerName) : undefined,
   currencyId: item?.currencyId ? String(item.currencyId) : undefined,
   currency: mapCurrencyFromApi(item?.currency) || undefined,
@@ -1179,6 +1188,7 @@ const mapPaymentInfoFromApi = (raw: any): PromotionPaymentInfo | null =>
         ? {
           isDigital: !!raw.bankAccount.isDigital,
           isForeign: !!raw.bankAccount.isForeign,
+          isPagoMovil: !!raw.bankAccount.isPagoMovil,
           bankName: raw.bankAccount.bankName || null,
           accountType: String(raw.bankAccount.accountType || ''),
           accountNumber: raw.bankAccount.accountNumber || null,

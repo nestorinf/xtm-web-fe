@@ -18,6 +18,9 @@ interface AuthUser {
   mfaEnabled?: boolean
   menus?: MenuItem[]
   membershipCurrentDueDate?: string | null
+  // Estado de membresía calculado por el backend (payload de /me): 'grace'/'expired' disparan
+  // la alerta "Tu cuenta está por vencer".
+  membershipStatus?: 'none' | 'solvent' | 'grace' | 'expired'
   termsAccepted?: boolean
 }
 type AuthRole = AuthUser['role']
@@ -61,9 +64,14 @@ const persistMenus = (menus: MenuItem[]) => {
   }
 }
 
-const notifyAuthExpired = () => {
+// `extra` permite marcar el aviso como ya confirmado (`confirmed: true`) cuando quien
+// avisa ya comprobó dos veces que /auth/refresh devuelve 401. App.tsx usa esa marca
+// para no volver a confirmar por su cuenta y mostrar el modal en el acto.
+export const notifyAuthExpired = (reason?: string, extra?: Record<string, unknown>) => {
   if (typeof window === 'undefined') return
-  window.dispatchEvent(new CustomEvent('xtm:auth-expired', { detail: { source: 'auth' } }))
+  window.dispatchEvent(
+    new CustomEvent('xtm:auth-expired', { detail: { source: 'auth', reason, ...extra } })
+  )
 }
 
 // Single-flight: many triggers can ask for a refresh at once (interval, pre-expiry
@@ -224,6 +232,19 @@ export const useAuthStore = create<AuthState>()(
           if (!res) return true
           if (res.status === 401) {
             if (options.notifyOnUnauthorized) notifyAuthExpired()
+            return false
+          }
+          // 403 = cuenta bloqueada (membresía vencida o rol inválido). El backend ya
+          // revocó la sesión al detectarlo, así que es DEFINITIVO: no tiene sentido
+          // conservarla ni reintentar. Lo normal es que el socket
+          // (auth.session.revoked) ya haya expulsado al usuario; esto es la red de
+          // seguridad para cuando el socket no está conectado.
+          //
+          // Va antes del `!res.ok` a propósito: ese trata 429 y 5xx como
+          // transitorios y CONSERVA la sesión, que es lo correcto para ellos.
+          if (res.status === 403) {
+            const blocked = await res.json().catch(() => null)
+            notifyAuthExpired(blocked?.error)
             return false
           }
           if (!res.ok) return true
@@ -444,8 +465,14 @@ export const useAuthStore = create<AuthState>()(
       },
 
       validatePasswordRecoveryToken: async (token) => {
-        const url = `${getAuthApiUrl('/auth/password-recovery/validate')}?token=${encodeURIComponent(token)}`
-        const res = await fetch(url)
+        // POST con el token en el CUERPO, no en la query: la query acaba escrita en
+        // los logs del servidor y del ingress, y el token basta para cambiar la
+        // contraseña de esa cuenta.
+        const res = await fetch(getAuthApiUrl('/auth/password-recovery/validate'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token }),
+        })
         const data = await res.json().catch(() => ({}))
         if (!res.ok) throw new Error(data.error || 'El link de recuperación es inválido o expiró')
         return {

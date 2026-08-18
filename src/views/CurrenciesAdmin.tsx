@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { confirmDialog } from '../components/ConfirmModal'
 import { useNavigate } from 'react-router-dom'
 import { useLibraryStore, formatCurrencySelectorLabel, type CurrencyItem } from '../stores/libraryStore'
 import { useAuthStore } from '../stores/authStore'
@@ -96,7 +97,7 @@ export default function CurrenciesAdmin() {
 
   const handleDelete = async () => {
     if (!editing) return
-    if (!window.confirm('¿Eliminar esta moneda? Dejará de estar disponible.')) return
+    if (!(await confirmDialog({ message: '¿Eliminar esta moneda? Dejará de estar disponible.', danger: true }))) return
     setSubmitting(true)
     try {
       await updateCurrency(editing.id, { active: false })

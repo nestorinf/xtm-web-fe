@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { confirmDialog } from '../components/ConfirmModal'
 import { useNavigate } from 'react-router-dom'
 import { useLibraryStore, type BankAccountItem, type BankAccountClassification, formatCurrencySelectorLabel } from '../stores/libraryStore'
 import { useAuthStore } from '../stores/authStore'
@@ -18,6 +19,8 @@ type AccountForm = {
   isDigital: boolean
   email: string
   isForeign: boolean
+  isPagoMovil: boolean
+  isCaja: boolean
   providerName: string
   currencyId: string
   classification: BankAccountClassification
@@ -62,12 +65,45 @@ const validatePaymentMethodFields = (form: AccountForm, errors: FieldErrors) => 
 // Validación pura del formulario de cuenta bancaria. Devuelve el mapa de errores
 // (vacío si es válido). Extraída de handleSubmit y dividida por grupo de campos
 // para acotar su complejidad; las reglas son idénticas a las originales.
-const validateBankAccountForm = (form: AccountForm, phoneNumber: string): FieldErrors => {
+// Pago Móvil solo pide banco, documento y teléfono: se paga desde la app del banco contra un
+// número de teléfono, así que no hay número ni tipo de cuenta, y el titular se identifica por
+// el documento en vez de por la razón social.
+const validatePagoMovilFields = (form: AccountForm, phoneNumber: string): FieldErrors => {
   const errors: FieldErrors = {}
-  const isForeignDigital = form.isDigital && form.isForeign
-  if (!form.companyName.trim()) errors.companyName = 'La razón social es requerida'
+  if (!form.bankId) errors.bankId = 'Selecciona un banco'
+  if (!form.accountDocument.trim()) errors.accountDocument = 'El número de documento es requerido'
   if (phoneNumber.length !== 7) errors.phone = 'El número de teléfono debe tener 7 dígitos'
-  if (!isForeignDigital) validateNonForeignDigitalFields(form, errors)
+  if (form.classification === 'MEMBERSHIP' && !form.paymentTypeIds.length) {
+    errors.paymentTypeIds = 'Selecciona al menos un tipo de pago'
+  }
+  return errors
+}
+
+// Una cuenta de Caja no tiene NINGÚN dato bancario: es una referencia interna para pagos en
+// efectivo, no una cuenta a la que alguien transfiera. Lo único que se le pide es la
+// clasificación y, si es de membresía, el tipo de pago con el que se enlaza.
+const validateCajaFields = (form: AccountForm): FieldErrors => {
+  const errors: FieldErrors = {}
+  if (form.classification === 'MEMBERSHIP' && !form.paymentTypeIds.length) {
+    errors.paymentTypeIds = 'Selecciona al menos un tipo de pago'
+  }
+  return errors
+}
+
+const validateBankAccountForm = (form: AccountForm, phoneNumber: string): FieldErrors => {
+  // Sale por su propio camino en vez de ir restando reglas al de abajo: sus obligatorios son
+  // una lista corta y cerrada, y mezclarlos haría ilegibles ambos.
+  if (form.isCaja) return validateCajaFields(form)
+  if (form.isPagoMovil) return validatePagoMovilFields(form, phoneNumber)
+
+  const errors: FieldErrors = {}
+  if (!form.companyName.trim()) errors.companyName = 'La razón social es requerida'
+  // El teléfono no aplica a una cuenta digital: se recibe contra un email o un usuario del
+  // proveedor, no contra un número.
+  if (!form.isDigital && phoneNumber.length !== 7) errors.phone = 'El número de teléfono debe tener 7 dígitos'
+  // Tipo de cuenta y documento tampoco aplican a una digital: el tipo es siempre "Digital" y
+  // al proveedor no se le paga contra una cédula. Antes solo se saltaban en las extranjeras.
+  if (!form.isDigital) validateNonForeignDigitalFields(form, errors)
   validatePaymentMethodFields(form, errors)
   if (form.classification === 'MEMBERSHIP' && !form.paymentTypeIds.length) {
     errors.paymentTypeIds = 'Selecciona al menos un tipo de pago'
@@ -85,6 +121,8 @@ const EMPTY_FORM: AccountForm = {
   isDigital: false,
   email: '',
   isForeign: false,
+  isPagoMovil: false,
+  isCaja: false,
   providerName: '',
   currencyId: '',
   classification: 'PROMOTION',
@@ -199,6 +237,8 @@ export default function BankAccountsAdmin() {
       accountDocument: account.accountDocument,
       active: account.active,
       isDigital: account.isDigital,
+      isPagoMovil: account.isPagoMovil,
+      isCaja: account.isCaja,
       email: account.email || '',
       isForeign: account.isForeign,
       providerName: account.providerName || '',
@@ -220,19 +260,30 @@ export default function BankAccountsAdmin() {
     if (Object.keys(errors).length > 0) return
     setSubmitting(true)
     try {
+      // En Pago Móvil los campos que no aplican se mandan vacíos a propósito: si la cuenta se
+      // convirtió desde una tradicional, hay que BORRAR el número y la razón social viejos, no
+      // dejarlos ocultos en la base mostrándose luego al comprador.
       const payload = {
-        bankId: form.isDigital ? '' : form.bankId,
-        accountType: isForeignDigital ? 'Digital' : form.accountType.trim(),
-        accountNumber: form.isDigital ? '' : form.accountNumber.trim(),
-        companyName: form.companyName.trim(),
-        accountDocument: isForeignDigital ? '' : form.accountDocument.trim(),
-        phone: phonePrefix + phoneNumber,
+        // Una Caja no manda ningún dato bancario: si la cuenta se convirtió desde una normal,
+        // hay que BORRAR banco, número, razón social, documento y teléfono, no dejarlos
+        // ocultos en la base.
+        bankId: form.isDigital || form.isCaja ? '' : form.bankId,
+        // Una cuenta digital es siempre de tipo "Digital" y no lleva documento: el tipo deja de
+        // ser una elección del admin y el documento no aplica al proveedor.
+        accountType: form.isCaja ? '' : (form.isDigital ? 'Digital' : (form.isPagoMovil ? '' : form.accountType.trim())),
+        // En digital, este campo es el ID del usuario dentro del proveedor y es opcional.
+        accountNumber: form.isPagoMovil || form.isCaja ? '' : form.accountNumber.trim(),
+        companyName: form.isPagoMovil || form.isCaja ? '' : form.companyName.trim(),
+        accountDocument: form.isDigital || form.isCaja ? '' : form.accountDocument.trim(),
+        phone: form.isDigital || form.isCaja ? '' : phonePrefix + phoneNumber,
         active: form.active,
         isDigital: form.isDigital,
         email: form.isDigital ? form.email.trim() : '',
         isForeign: form.isForeign,
+        isPagoMovil: form.isPagoMovil,
+        isCaja: form.isCaja,
         providerName: form.isDigital ? form.providerName.trim() : '',
-        currencyId: form.currencyId,
+        currencyId: form.isDigital ? '' : form.currencyId,
         classification: form.classification,
         paymentTypeIds: form.classification === 'MEMBERSHIP' ? form.paymentTypeIds : [],
       }
@@ -256,7 +307,7 @@ export default function BankAccountsAdmin() {
   // el flujo natural para dar de baja una cuenta, y sigue siendo reversible.
   const handleDelete = async () => {
     if (!editing) return
-    if (!window.confirm('¿Eliminar esta cuenta bancaria? Dejará de estar disponible para pagos.')) return
+    if (!(await confirmDialog({ message: '¿Eliminar esta cuenta bancaria? Dejará de estar disponible para pagos.', danger: true }))) return
     setSubmitting(true)
     try {
       await updateBankAccount(editing.id, { active: false })
@@ -373,16 +424,74 @@ export default function BankAccountsAdmin() {
             <option value="foreign">Extranjera</option>
           </select>
 
+          {/* Excluyentes entre sí: una cuenta digital no tiene banco, y Pago Móvil es
+              precisamente un pago contra un banco nacional. Marcar una desmarca la otra. */}
           <label className="flex items-center gap-2 py-1">
             <input
               type="checkbox"
               checked={form.isDigital}
-              onChange={(e) => setForm((prev) => ({ ...prev, isDigital: e.target.checked }))}
+              onChange={(e) =>
+                setForm((prev) => ({
+                  ...prev,
+                  isDigital: e.target.checked,
+                  isPagoMovil: e.target.checked ? false : prev.isPagoMovil,
+                  isCaja: e.target.checked ? false : prev.isCaja,
+                }))
+              }
             />
             <span className="text-sm">Cuenta digital (ej. Binance, sin banco ni número de cuenta)</span>
           </label>
 
-          {form.isDigital ? (
+          <label className="flex items-center gap-2 py-1">
+            <input
+              type="checkbox"
+              checked={form.isPagoMovil}
+              onChange={(e) => {
+                setForm((prev) => ({
+                  ...prev,
+                  isPagoMovil: e.target.checked,
+                  isDigital: e.target.checked ? false : prev.isDigital,
+                  isCaja: e.target.checked ? false : prev.isCaja,
+                }))
+                // Se limpian los errores de los campos que dejan de pedirse, para que no
+                // queden mensajes en rojo bajo campos que ya no se ven.
+                setFieldErrors((prev) => ({
+                  ...prev,
+                  companyName: undefined,
+                  accountType: undefined,
+                  accountNumber: undefined,
+                }))
+              }}
+            />
+            <span className="text-sm">Pago Móvil (solo banco, documento y teléfono)</span>
+          </label>
+
+          {/* Caja: cuenta interna para pagos en efectivo. Nunca se le muestra al comprador —
+              existe para que un pago en efectivo tenga a qué apuntar. Se enlaza con el tipo de
+              pago Efectivo desde el selector de tipos de pago de abajo. */}
+          <label className="flex items-center gap-2 py-1">
+            <input
+              type="checkbox"
+              checked={form.isCaja}
+              onChange={(e) => {
+                setForm((prev) => ({
+                  ...prev,
+                  isCaja: e.target.checked,
+                  // Excluyente con las otras dos: una Caja no es una cuenta digital ni un
+                  // Pago Móvil, no tiene datos bancarios de ningún tipo.
+                  isDigital: e.target.checked ? false : prev.isDigital,
+                  isPagoMovil: e.target.checked ? false : prev.isPagoMovil,
+                }))
+                // Al marcarla no queda ningún campo bancario a la vista: se limpian sus
+                // errores para no dejar mensajes en rojo bajo campos que ya no existen.
+                setFieldErrors({})
+              }}
+            />
+            <span className="text-sm">Caja (efectivo — no se le muestra al comprador)</span>
+          </label>
+
+          {/* Una Caja no tiene datos bancarios: ni banco, ni número, ni proveedor. */}
+          {!form.isCaja && (form.isDigital ? (
             <>
               <div>
                 <input
@@ -409,6 +518,16 @@ export default function BankAccountsAdmin() {
                 />
                 {fieldErrors.email && <p className="text-xs text-red-400 mt-1">{fieldErrors.email}</p>}
               </div>
+              {/* El ID del usuario dentro del proveedor (ej. el ID de Binance). Opcional:
+                  en varios proveedores basta el email para recibir. */}
+              <div>
+                <input
+                  className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
+                  placeholder="ID (opcional)"
+                  value={form.accountNumber}
+                  onChange={(e) => setForm((prev) => ({ ...prev, accountNumber: e.target.value }))}
+                />
+              </div>
             </>
           ) : (
             <>
@@ -428,21 +547,24 @@ export default function BankAccountsAdmin() {
                 </select>
                 {fieldErrors.bankId && <p className="text-xs text-red-400 mt-1">{fieldErrors.bankId}</p>}
               </div>
-              <div>
-                <input
-                  className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
-                  placeholder="Número de cuenta"
-                  value={form.accountNumber}
-                  onChange={(e) => {
-                    setForm((prev) => ({ ...prev, accountNumber: e.target.value }))
-                    setFieldErrors((prev) => ({ ...prev, accountNumber: undefined }))
-                  }}
-                />
-                {fieldErrors.accountNumber && <p className="text-xs text-red-400 mt-1">{fieldErrors.accountNumber}</p>}
-              </div>
+              {/* Pago Móvil no tiene número de cuenta: se paga contra el teléfono. */}
+              {!form.isPagoMovil && (
+                <div>
+                  <input
+                    className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
+                    placeholder="Número de cuenta"
+                    value={form.accountNumber}
+                    onChange={(e) => {
+                      setForm((prev) => ({ ...prev, accountNumber: e.target.value }))
+                      setFieldErrors((prev) => ({ ...prev, accountNumber: undefined }))
+                    }}
+                  />
+                  {fieldErrors.accountNumber && <p className="text-xs text-red-400 mt-1">{fieldErrors.accountNumber}</p>}
+                </div>
+              )}
             </>
-          )}
-          {!isForeignDigital && (
+          ))}
+          {!form.isDigital && !form.isPagoMovil && !form.isCaja && (
             <div>
               <select
                 className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
@@ -460,29 +582,37 @@ export default function BankAccountsAdmin() {
               {fieldErrors.accountType && <p className="text-xs text-red-400 mt-1">{fieldErrors.accountType}</p>}
             </div>
           )}
-          <select
-            className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
-            value={form.currencyId}
-            onChange={(e) => setForm((prev) => ({ ...prev, currencyId: e.target.value }))}
-          >
-            <option value="">Selecciona la moneda</option>
-            {currencies.map((c) => (
-              <option key={c.id} value={c.id}>{isForeignDigital ? c.iso4217 : formatCurrencySelectorLabel(c)}</option>
-            ))}
-          </select>
-          <div>
-            <input
+          {/* La moneda la define el proveedor (Binance, Zelle), así que no se pide en digital. */}
+          {!form.isDigital && (
+            <select
               className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
-              placeholder="Razón social"
-              value={form.companyName}
-              onChange={(e) => {
-                setForm((prev) => ({ ...prev, companyName: e.target.value }))
-                setFieldErrors((prev) => ({ ...prev, companyName: undefined }))
-              }}
-            />
-            {fieldErrors.companyName && <p className="text-xs text-red-400 mt-1">{fieldErrors.companyName}</p>}
-          </div>
-          {!isForeignDigital && (
+              value={form.currencyId}
+              onChange={(e) => setForm((prev) => ({ ...prev, currencyId: e.target.value }))}
+            >
+              <option value="">Selecciona la moneda</option>
+              {currencies.map((c) => (
+                <option key={c.id} value={c.id}>{formatCurrencySelectorLabel(c)}</option>
+              ))}
+            </select>
+          )}
+          {/* En Pago Móvil el titular se identifica por el documento, no por la razón social.
+              En Caja no hay titular: es una referencia interna. */}
+          {!form.isPagoMovil && !form.isCaja && (
+            <div>
+              <input
+                className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
+                placeholder="Razón social"
+                value={form.companyName}
+                onChange={(e) => {
+                  setForm((prev) => ({ ...prev, companyName: e.target.value }))
+                  setFieldErrors((prev) => ({ ...prev, companyName: undefined }))
+                }}
+              />
+              {fieldErrors.companyName && <p className="text-xs text-red-400 mt-1">{fieldErrors.companyName}</p>}
+            </div>
+          )}
+          {/* El documento no aplica a una digital ni a una Caja. */}
+          {!form.isDigital && !form.isCaja && (
             <div>
               <input
                 className="w-full theme-soft border border-white/10 rounded-lg px-3 py-2 text-sm"
@@ -496,6 +626,8 @@ export default function BankAccountsAdmin() {
               {fieldErrors.accountDocument && <p className="text-xs text-red-400 mt-1">{fieldErrors.accountDocument}</p>}
             </div>
           )}
+          {/* El teléfono no aplica a una digital ni a una Caja. */}
+          {!form.isDigital && !form.isCaja && (
           <div>
             <div className="flex items-center gap-2">
               <select
@@ -521,6 +653,7 @@ export default function BankAccountsAdmin() {
             </div>
             {fieldErrors.phone && <p className="text-xs text-red-400 mt-1">{fieldErrors.phone}</p>}
           </div>
+          )}
           <label className="flex items-center gap-2 py-1 opacity-60">
             <input type="checkbox" checked={form.active} disabled />
             <span className="text-sm">Activa</span>
@@ -590,11 +723,27 @@ export default function BankAccountsAdmin() {
                     {account.classification === 'MEMBERSHIP' ? 'Membresía' : 'Promoción'}
                   </span>
                 </p>
+                {/* Pago Móvil no tiene tipo ni número de cuenta: mostrar esa línea dejaría
+                    " · " suelto. Se sustituye por la etiqueta del método. */}
                 <p className="text-xs theme-text-secondary">
-                  {account.isDigital ? `${account.accountType} · ${account.email}` : `${account.accountType} · ${account.accountNumber}`}
+                  {account.isCaja
+                    ? 'Caja (efectivo)'
+                    : account.isPagoMovil
+                      ? 'Pago Móvil'
+                      : account.isDigital
+                        ? `${account.accountType} · ${account.email}`
+                        : `${account.accountType} · ${account.accountNumber}`}
                 </p>
-                <p className="text-xs theme-text-secondary">{account.companyName} · {account.accountDocument}</p>
-                <p className="text-xs theme-text-secondary">{account.phone?.slice(0, 4)}-{account.phone?.slice(4)}</p>
+                {/* Una Caja no tiene titular ni teléfono: se omiten ambas líneas en vez de
+                    dejarlas vacías o con separadores sueltos. */}
+                {!account.isCaja && (
+                  <p className="text-xs theme-text-secondary">
+                    {account.companyName ? `${account.companyName} · ` : ''}{account.accountDocument}
+                  </p>
+                )}
+                {!account.isCaja && !!account.phone && (
+                  <p className="text-xs theme-text-secondary">{account.phone.slice(0, 4)}-{account.phone.slice(4)}</p>
+                )}
                 {account.currency && (
                   <p className="text-xs theme-text-secondary">Moneda: {account.currency.iso4217}</p>
                 )}

@@ -4,6 +4,7 @@ import { useAuthStore } from '../stores/authStore'
 import { getApiUrl } from '../config'
 import Avatar from '../components/Avatar'
 import { Skeleton } from '../components/Skeleton'
+import { AVATAR_ACCEPT_ATTR, avatarValidationMessage, validateAvatarFile } from '../utils/imageFile'
 
 const Icon = ({ name, className = '' }: { name: string; className?: string }) => (
   <span className={`material-icons ${className}`}>{name}</span>
@@ -123,6 +124,11 @@ export default function Profile() {
 
   const handleAvatarPick = async (file: File | null) => {
     if (!file || !canEditProfile) return
+    const validationError = validateAvatarFile(file)
+    if (validationError) {
+      showToast(avatarValidationMessage(validationError))
+      return
+    }
     setUploadingAvatar(true)
     try {
       await uploadAvatar(file)
@@ -229,7 +235,7 @@ export default function Profile() {
         <input
           ref={fileInputRef}
           type="file"
-          accept="image/*"
+          accept={AVATAR_ACCEPT_ATTR}
           className="hidden"
           onChange={(e) => void handleAvatarPick(e.target.files?.[0] || null)}
         />

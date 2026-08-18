@@ -213,12 +213,39 @@ export default function MembershipPaymentForm(props: Props) {
   const selectedCurrency = currencies.find((c) => c.id === currencyId) || null
   const selectedAccount = bankAccounts.find((a) => a.id === bankAccountId) || null
   const detailAccount = bankAccounts.find((a) => a.id === detailAccountId) || null
+  // Qué tipos de pago se cobran por Caja se deduce del vínculo cuenta <-> tipo que ya
+  // existía, NO de un código 'EF'/'EFECTIVO' hardcodeado: si el tipo se renombra o se crea
+  // otro equivalente, esto sigue funcionando solo con marcar la cuenta como Caja.
+  const cashPaymentTypeIds = new Set(
+    bankAccounts.filter((a) => a.isCaja && a.active).flatMap((a) => a.paymentTypes.map((t) => t.id)),
+  )
+  const isCashPaymentType = !!paymentTypeId && cashPaymentTypeIds.has(paymentTypeId)
+  // Mismo criterio para Pago Móvil: qué tipo ES el de Pago Móvil se deduce de las cuentas que
+  // llevan el check `isPagoMovil`, no de un código 'PM' hardcodeado.
+  const pagoMovilPaymentTypeIds = new Set(
+    bankAccounts.filter((a) => a.isPagoMovil && a.active).flatMap((a) => a.paymentTypes.map((t) => t.id)),
+  )
+  const isPagoMovilPaymentType = !!paymentTypeId && pagoMovilPaymentTypeIds.has(paymentTypeId)
+  // Cuentas que se le ofrecen al comprador: las del tipo de pago elegido, sin las de Caja
+  // (internas: no hay nada que copiar ni a dónde transferir). Va DESPUÉS de los derivados de
+  // arriba porque los usa — declararla antes rompía en runtime con "Cannot access
+  // 'isPagoMovilPaymentType' before initialization", y `tsc` no lo ve porque la referencia
+  // está dentro del callback de `.filter()`.
+  const selectableAccounts = bankAccounts.filter(
+    (a) =>
+      !a.isCaja &&
+      (!paymentTypeId || a.paymentTypes.some((pt) => pt.id === paymentTypeId)) &&
+      // Con Pago Móvil elegido, el check manda: solo se ofrecen las cuentas marcadas como
+      // tal. El vínculo con el tipo no basta — una cuenta normal asociada por error a ese
+      // tipo aparecería como si se pudiera pagar por Pago Móvil, y no se puede.
+      (!isPagoMovilPaymentType || a.isPagoMovil),
+  )
   const showPayerBank = !!selectedAccount && !selectedAccount.isDigital && selectedAccount.accountType !== 'Digital' && !selectedAccount.isForeign
 
-  const availablePaymentTypes = (selectedAccount
-    ? membershipPaymentTypes.filter((t) => t.active && selectedAccount.paymentTypes.some((pt) => pt.id === t.id))
-    : membershipPaymentTypes.filter((t) => t.active)
-  )
+  // El tipo de pago ya no se filtra por la cuenta elegida: ahora va ANTES que la cuenta y es
+  // él quien decide qué cuentas se ofrecen. La dependencia está invertida respecto a la
+  // versión anterior, donde primero se elegía cuenta y eso acotaba los tipos.
+  const availablePaymentTypes = membershipPaymentTypes.filter((t) => t.active)
 
   // Comparación por String: el id llega como número en el JSON del backend, mientras
   // que un initialUserId tomado de la query string es texto. Con === estricto, entrar
@@ -327,9 +354,8 @@ export default function MembershipPaymentForm(props: Props) {
     setBankAccountId(account.id)
     setPayerBank('')
     setFieldErrors((prev) => ({ ...prev, bankAccountId: undefined }))
-    if (paymentTypeId && !account.paymentTypes.some((pt) => pt.id === paymentTypeId)) {
-      setPaymentTypeId('')
-    }
+    // Antes, elegir una cuenta que no soportara el tipo ya elegido lo borraba. Con el orden
+    // invertido eso no puede pasar: las cuentas que se muestran ya son las de ese tipo.
   }
 
   const openAccountDetail = (accountId: string) => {
@@ -410,7 +436,9 @@ export default function MembershipPaymentForm(props: Props) {
     const errors: FieldErrors = {}
     if (mode === 'admin' && !userId) errors.userId = 'Selecciona el usuario'
     if (!currencyId) errors.currencyId = 'Selecciona la moneda'
-    if (!bankAccountId) errors.bankAccountId = 'Selecciona la cuenta a la que pagaste'
+    // En efectivo no se eligió cuenta porque no se mostró ninguna: el backend resuelve la
+    // cuenta interna de Caja a partir del tipo de pago.
+    if (!isCashPaymentType && !bankAccountId) errors.bankAccountId = 'Selecciona la cuenta a la que pagaste'
     if (!paymentTypeId) errors.paymentTypeId = 'Selecciona el tipo de pago'
     if (showPayerBank && !payerBank.trim()) errors.payerBank = 'Selecciona el banco emisor del pago'
     if (!referenceNo.trim()) errors.referenceNo = 'Indica el número de referencia'
@@ -431,9 +459,14 @@ export default function MembershipPaymentForm(props: Props) {
   }
 
   const submitAdminPaymentFlow = async () => {
-    const bankName = selectedAccount?.isDigital
-      ? (selectedAccount.providerName || 'Cuenta digital')
-      : (selectedAccount?.bank?.bankName || '')
+    // `bankName` es la etiqueta de DÓNDE salió el pago, y se muestra tal cual en el historial
+    // ("Banesco · 100"). En efectivo no hay cuenta seleccionada, así que sin esto quedaba
+    // vacío y el historial mostraba " · 100". La columna es NOT NULL.
+    const bankName = isCashPaymentType
+      ? 'Efectivo'
+      : selectedAccount?.isDigital
+        ? (selectedAccount.providerName || 'Cuenta digital')
+        : (selectedAccount?.bank?.bankName || '')
     const payload = {
       paymentDate,
       referenceNo: referenceNo.trim(),
@@ -650,11 +683,11 @@ export default function MembershipPaymentForm(props: Props) {
   const renderBankAccountPicker = () => (
     <div>
       <p className="text-xs theme-text-muted font-semibold uppercase tracking-wider mb-2">Cuenta destino</p>
-      {bankAccounts.length === 0 ? (
+      {selectableAccounts.length === 0 ? (
         <p className="text-xs text-amber-300">No hay cuentas configuradas para esa moneda.</p>
       ) : (
         <div className="space-y-2">
-          {bankAccounts.map((a) => {
+          {selectableAccounts.map((a) => {
             const isSelected = bankAccountId === a.id
             return (
               <div
@@ -699,6 +732,10 @@ export default function MembershipPaymentForm(props: Props) {
   const renderAccountDetailSheet = (account: NonNullable<typeof detailAccount>) => {
     const detailRows = [
       { label: 'Banco', value: accountLabel(account) },
+      // En Pago Móvil el comprador teclea banco + documento + teléfono en su app bancaria, así
+      // que conviene decirle explícitamente que es ese método. Las filas de tipo y número de
+      // cuenta se caen solas por el `.filter` del final: llegan vacías.
+      ...(account.isPagoMovil ? [{ label: 'Método', value: 'Pago Móvil' }] : []),
       { label: 'Tipo', value: account.accountType },
       ...(!account.isDigital ? [{ label: 'Número de cuenta', value: account.accountNumber }] : []),
       ...(account.isDigital && account.email ? [{ label: 'Email', value: account.email }] : []),
@@ -996,8 +1033,6 @@ export default function MembershipPaymentForm(props: Props) {
 
       {mode === 'admin' && renderUserSearchField()}
 
-      {renderAmountPreview()}
-
       <div>
         <p className="text-xs theme-text-muted font-semibold uppercase tracking-wider mb-2">Moneda</p>
         <div className="flex flex-wrap gap-2">
@@ -1015,8 +1050,8 @@ export default function MembershipPaymentForm(props: Props) {
         {fieldErrors.currencyId && <p className="text-xs text-red-400 mt-1">{fieldErrors.currencyId}</p>}
       </div>
 
-      {currencyId && renderBankAccountPicker()}
-
+      {/* ORDEN: moneda -> tipo de pago -> cuenta -> monto. El tipo va antes que la cuenta
+          porque es el que decide qué cuentas se ofrecen. */}
       <div>
         <p className="text-xs theme-text-muted font-semibold uppercase tracking-wider mb-2">Tipo de pago</p>
         <div className="flex flex-wrap gap-2">
@@ -1026,7 +1061,14 @@ export default function MembershipPaymentForm(props: Props) {
               type="button"
               onClick={() => {
                 setPaymentTypeId(t.id)
-                setFieldErrors((prev) => ({ ...prev, paymentTypeId: undefined }))
+                // Si el tipo se cobra por Caja, el selector de cuentas desaparece: hay que
+                // soltar la cuenta que se hubiera elegido antes para que no viaje en el
+                // payload de un pago en efectivo.
+                // Cambiar de tipo cambia las cuentas ofrecidas, así que la elegida antes deja
+                // de ser válida. En efectivo además no se muestra ninguna.
+                setBankAccountId('')
+                setPayerBank('')
+                setFieldErrors((prev) => ({ ...prev, paymentTypeId: undefined, bankAccountId: undefined }))
               }}
               className={`px-4 py-2 rounded-full text-sm font-bold border transition-colors ${paymentTypeId === t.id ? 'bg-xtreme-green text-black border-transparent' : 'theme-soft border-white/10 theme-text-secondary'}`}
             >
@@ -1036,6 +1078,15 @@ export default function MembershipPaymentForm(props: Props) {
         </div>
         {fieldErrors.paymentTypeId && <p className="text-xs text-red-400 mt-1">{fieldErrors.paymentTypeId}</p>}
       </div>
+
+      {/* La cuenta solo aparece con moneda Y tipo ya elegidos. En efectivo no se muestra
+          ninguna: la resuelve el backend contra la cuenta interna de Caja. */}
+      {currencyId && paymentTypeId && !isCashPaymentType && renderBankAccountPicker()}
+
+      {/* El monto va después de la cuenta: es lo que el comprador debe pagar a ESA cuenta.
+          Condicionado a la moneda porque su estado vacío dice "Selecciona una moneda", y ahí
+          abajo ese aviso ya no orienta a nadie: el selector de moneda está arriba del todo. */}
+      {currencyId && renderAmountPreview()}
 
       {showPayerBank && (
         <div>

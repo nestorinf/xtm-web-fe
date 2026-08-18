@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { confirmDialog } from '../components/ConfirmModal'
 import { useNavigate } from 'react-router-dom'
 import WheelDatePicker from '../components/WheelDatePicker'
 import { useLibraryStore, formatCurrencySelectorLabel, type BillingRateItem } from '../stores/libraryStore'
@@ -167,7 +168,7 @@ export default function BillingRatesAdmin() {
 
   const handleDelete = async () => {
     if (!editing) return
-    if (!window.confirm('¿Eliminar esta tasa de cambio? Dejará de estar disponible.')) return
+    if (!(await confirmDialog({ message: '¿Eliminar esta tasa de cambio? Dejará de estar disponible.', danger: true }))) return
     setSubmitting(true)
     try {
       await updateBillingRate(editing.id, { active: false })

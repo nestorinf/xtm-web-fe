@@ -484,6 +484,23 @@ input[type='date']::-webkit-calendar-picker-indicator {
 
 /* Material Icons helper */
 .material-icons {
+  /* Reglas que antes traía el CSS del CDN de Google junto con la fuente. Al auto-hospedar
+     la fuente vía @fontsource (solo aporta el @font-face 'Material Icons'), la clase debe
+     declarar aquí el font-family y el renderizado de LIGATURES: los iconos se escriben como
+     texto (`<span class="material-icons">play_arrow</span>`) y la fuente convierte esa palabra
+     en el símbolo mediante ligatures. Sin estas reglas se vería el texto literal. */
+  font-family: 'Material Icons';
+  font-weight: normal;
+  font-style: normal;
+  line-height: 1;
+  letter-spacing: normal;
+  text-transform: none;
+  white-space: nowrap;
+  word-wrap: normal;
+  direction: ltr;
+  -webkit-font-feature-settings: 'liga';
+  font-feature-settings: 'liga';
+  -webkit-font-smoothing: antialiased;
   font-size: inherit;
   user-select: none;
 }

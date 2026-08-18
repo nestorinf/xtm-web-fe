@@ -101,8 +101,10 @@ export default function PurchasePromotionSheet({
   // extranjeras (una misma moneda puede tener cuentas de ambos tipos); cada
   // cuenta lleva su propia etiqueta y solo las nacionales piden "Banco emisor".
   useEffect(() => {
+    // Mismo filtro que `activeAccounts`: sin las de Caja, para que no se preseleccione una
+    // cuenta interna que el comprador nunca llega a ver.
     const scopedAccounts = bankAccounts.filter(
-      (a) => a.active && a.currency?.id === selectedCurrencyId
+      (a) => a.active && !a.isCaja && a.currency?.id === selectedCurrencyId
     )
     // Preseleccionar la primera cuenta disponible (no solo cuando hay una
     // única) para que el monto a pagar quede reflejado apenas se entra a la
@@ -174,8 +176,10 @@ export default function PurchasePromotionSheet({
     }
   }
 
+  // Las cuentas de Caja quedan fuera: son internas para pagos en efectivo y no hay nada que
+  // mostrarle al comprador (ni número que copiar ni banco a donde transferir).
   const activeAccounts = bankAccounts.filter(
-    (a) => a.active && a.currency?.id === selectedCurrencyId
+    (a) => a.active && !a.isCaja && a.currency?.id === selectedCurrencyId
   )
   const selectedCurrencyEntry = promotion.currencies.find((c) => c.currency.id === selectedCurrencyId) || null
 
@@ -298,7 +302,17 @@ export default function PurchasePromotionSheet({
 
             <div className="space-y-2 mb-4">
               {activeAccounts.map((account) => {
-                const fields: { label: string; value: string }[] = account.isDigital
+                // Pago Móvil va en su propia rama: es EXACTAMENTE lo que el comprador teclea en
+                // su app bancaria (banco, documento, teléfono). Reutilizar la lista de abajo
+                // dejaría "Tipo de cuenta", "Número de cuenta" y "Razón social" en blanco,
+                // porque en estas cuentas esos campos no existen.
+                const fields: { label: string; value: string }[] = account.isPagoMovil
+                  ? [
+                    { label: 'Banco', value: account.bank?.bankName || '' },
+                    { label: 'Documento', value: account.accountDocument },
+                    { label: 'Teléfono', value: account.phone },
+                  ]
+                  : account.isDigital
                   ? [
                     { label: 'Email', value: account.email || '' },
                     { label: 'Tipo de cuenta', value: account.accountType },

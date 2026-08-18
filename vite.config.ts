@@ -3,6 +3,48 @@ import react from '@vitejs/plugin-react'
 import { VitePWA } from 'vite-plugin-pwa'
 
 export default defineConfig({
+  build: {
+    // El chunk de arranque restante (~580 kB) es código propio de la app (Library.tsx es
+    // grande), no librerías: ya se separaron los vendors y se difirieron las vistas admin.
+    // Se sube el umbral del aviso para no ensuciar el CI; reducirlo más requiere partir
+    // componentes, que es refactor de código, no de build.
+    chunkSizeWarningLimit: 700,
+    rollupOptions: {
+      output: {
+        // Vendor chunks separados: las librerías de terceros casi nunca cambian entre
+        // despliegues, así que al aislarlas el navegador las conserva en caché y solo
+        // re-descarga el código propio cuando publicas. Antes todo iba en un único bundle
+        // de ~1 MB que se re-bajaba entero en cada deploy.
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return
+          if (id.includes('@sentry')) return 'vendor-sentry'
+          if (id.includes('@dnd-kit')) return 'vendor-dnd'
+          // `@remix-run/router` va OBLIGATORIAMENTE aquí: es dependencia de
+          // react-router, así que si cae en vendor-misc se forma un ciclo entre
+          // chunks — vendor-react importa vendor-misc (por el router) y
+          // vendor-misc importa vendor-react (zustand y demás usan React). Con un
+          // ciclo, uno de los dos se evalúa antes de que el otro esté
+          // inicializado y React llega `undefined`, con el error en tiempo de
+          // ejecución "Cannot read properties of undefined (reading 'useState')".
+          // Este grupo debe quedar AUTOCONTENIDO: nada de lo que hay aquí puede
+          // depender de vendor-misc.
+          if (
+            id.includes('react-router') ||
+            id.includes('@remix-run/router') ||
+            id.includes('/react/') ||
+            id.includes('/react-dom/') ||
+            id.includes('/scheduler/')
+          ) {
+            return 'vendor-react'
+          }
+          if (id.includes('react-datepicker') || id.includes('date-fns')) return 'vendor-datepicker'
+          // socket.io arrastra dependencias que se referencian entre sí; agruparlo con el
+          // resto de vendor evita chunks circulares.
+          return 'vendor-misc'
+        },
+      },
+    },
+  },
   plugins: [
     react(),
     VitePWA({
@@ -18,8 +60,8 @@ export default defineConfig({
         name: 'XB Music',
         short_name: 'XB Music',
         description: 'Tu música, en cualquier momento',
-        theme_color: '#000000',
-        background_color: '#000000',
+        theme_color: '#0a0f1a',
+        background_color: '#0a0f1a',
         display: 'standalone',
         orientation: 'portrait',
         scope: '/',

@@ -1,5 +1,5 @@
 import { API_URL, AUTH_API_URL, NOTIFICATION_API_URL } from './config'
-import { useAuthStore } from './stores/authStore'
+import { notifyAuthExpired, useAuthStore } from './stores/authStore'
 
 /**
  * Reintento automático ante un 401 en CUALQUIER llamada a nuestra API.
@@ -138,14 +138,6 @@ export function installAuthFetchInterceptor() {
     if (!useAuthStore.getState().isAuthenticated) return res
     if (!canSafelyRetry(input, init)) return res
 
-    // SIN notifyOnUnauthorized: este interceptor recupera, no decide si la sesión murió.
-    // Cerrar sesión es potestad exclusiva de dos caminos que ya existen: el evento del
-    // socket (revocación explícita del server — login en otro dispositivo, cambio de
-    // contraseña) y `ensureFreshSessionOrRecover`, que confirma contra la cookie de 30
-    // días antes de mostrar el modal. Si acá se notificara, un 401 pasajero —radio
-    // despertando de segundo plano, red inestable, rotación de token a mitad de vuelo—
-    // podría sacar al usuario de la app.
-    //
     // refreshSession ya es single-flight: varias llamadas que fallan a la vez comparten
     // un único POST /auth/refresh.
     const tryRefresh = () =>
@@ -161,7 +153,28 @@ export function installAuthFetchInterceptor() {
       await delay(2000)
       refreshed = await tryRefresh()
     }
-    if (!refreshed) return neutralizeAuthErrorBody(res, url)
+
+    if (!refreshed) {
+      // Sesión muerta CONFIRMADA. Antes esto no avisaba a nadie, a propósito: la idea era
+      // que el interceptor recuperara y que decidir el cierre de sesión fuera potestad del
+      // evento del socket. Pero eso dejaba un agujero: si el socket no está conectado en
+      // ese momento (pestaña congelada, móvil dormido, red cortada, o socket.io agotó sus
+      // reintentos), NADIE mostraba el modal. El usuario se quedaba en una app que
+      // devolvía "No se pudo cargar" en cada pantalla hasta que refrescaba el navegador a
+      // mano.
+      //
+      // Avisar aquí es seguro, y no contradice la resiliencia que motivó el diseño
+      // original: `refreshSession` devuelve false SÓLO ante un 401/403 explícito del
+      // servidor — un error de red o un 5xx devuelven true y conservan la sesión. Así que
+      // llegar aquí significa que el servidor dijo dos veces, con 2 s de separación, que
+      // esta sesión ya no vale. Es exactamente el mismo criterio que aplica
+      // confirmSessionExpiredWithRetry antes de abrir el modal.
+      //
+      // `confirmed: true` le dice a App.tsx que no hace falta volver a comprobarlo: ya
+      // están hechos los dos intentos, y repetirlos sólo retrasaría el modal otros 2 s.
+      notifyAuthExpired('refresh_unauthorized', { confirmed: true })
+      return neutralizeAuthErrorBody(res, url)
+    }
 
     // Un Request se consume al usarse: para reintentar hay que partir de su URL, no del
     // objeto original.

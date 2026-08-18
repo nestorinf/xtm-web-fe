@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { confirmDialog } from '../components/ConfirmModal'
 import { useNavigate } from 'react-router-dom'
 import { useLibraryStore, type MembershipPaymentTypeItem } from '../stores/libraryStore'
 import { useAuthStore } from '../stores/authStore'
@@ -67,7 +68,7 @@ export default function MembershipPaymentTypesAdmin() {
 
   const handleDelete = async () => {
     if (!editing) return
-    if (!window.confirm('¿Eliminar este tipo de pago?')) return
+    if (!(await confirmDialog({ message: '¿Eliminar este tipo de pago?', danger: true }))) return
     setSubmitting(true)
     try {
       await updateMembershipPaymentType(editing.id, { active: false })

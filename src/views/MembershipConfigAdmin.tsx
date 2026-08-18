@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { confirmDialog } from '../components/ConfirmModal'
 import { useNavigate } from 'react-router-dom'
 import { useLibraryStore, type MembershipPriceConfigItem } from '../stores/libraryStore'
 import { useAuthStore } from '../stores/authStore'
@@ -97,7 +98,7 @@ export default function MembershipConfigAdmin() {
   }
 
   const handleDeletePrice = async (config: MembershipPriceConfigItem) => {
-    if (!window.confirm('¿Eliminar este precio de membresía?')) return
+    if (!(await confirmDialog({ message: '¿Eliminar este precio de membresía?', danger: true }))) return
     try {
       await updateMembershipPriceConfig(config.id, { active: false })
       showToast('Precio eliminado')

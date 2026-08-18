@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { confirmDialog } from '../components/ConfirmModal'
 import { useNavigate } from 'react-router-dom'
 import { useLibraryStore } from '../stores/libraryStore'
 import { useAuthStore } from '../stores/authStore'
@@ -75,7 +76,7 @@ export default function CustomLibraryAdmin() {
   }
 
   const handleDelete = async (id: string) => {
-    if (!window.confirm('¿Eliminar esta categoría? Las playlists dentro de ella volverán a "Playlists".')) return
+    if (!(await confirmDialog({ message: '¿Eliminar esta categoría? Las playlists dentro de ella volverán a "Playlists".', danger: true }))) return
     try {
       await deleteLibraryCategory(id)
       if (editingId === id) cancelEditing()

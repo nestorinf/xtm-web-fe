@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { confirmDialog } from '../components/ConfirmModal'
 import { useNavigate } from 'react-router-dom'
 import { useLibraryStore, type BankItem } from '../stores/libraryStore'
 import { useAuthStore } from '../stores/authStore'
@@ -79,7 +80,7 @@ export default function BanksAdmin() {
 
   const handleDelete = async () => {
     if (!editing) return
-    if (!window.confirm('¿Eliminar este banco? Dejará de estar disponible.')) return
+    if (!(await confirmDialog({ message: '¿Eliminar este banco? Dejará de estar disponible.', danger: true }))) return
     setSubmitting(true)
     try {
       await updateBank(editing.id, { active: false })
